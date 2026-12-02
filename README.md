@@ -1,7 +1,19 @@
-> Fork Aerya : image Docker `ghcr.io/aerya/hydranos:latest`.
-> Ce fork ajoute l’identité du client par moteur dans `/#config` et corrige
-> l’actualisation de la liste après un ajout externe (API qBittorrent, PornScout,
-> cross-seed). [Réglages et migration](docs/CLIENT-IDENTITY.md).
+# Hydranos — fork Aerya
+
+Ce fork est basé sur [Hydranos, créé par Kheopsian](https://github.com/Kheopsian/Hydranos). Voici les ajouts propres à cette version par rapport au projet d’origine :
+
+| Ajout du fork | Ce que cela apporte |
+| --- | --- |
+| **Client spoofing par moteur** | Dans `/#config`, choisir indépendamment pour chaque moteur local l’identité Hydranos ou qBittorrent et sa version. Le réglage est enregistré et appliqué après un redémarrage propre ; l’identité active reste visible. [Options et configuration](docs/CLIENT-IDENTITY.md). |
+| **Actualisation des ajouts externes** | Les torrents ajoutés par l’API compatible qBittorrent, PornScout ou cross-seed apparaissent automatiquement dans les listes Race et Hoard, sans recharger la page. |
+| **Images et mises à jour du fork** | Image Docker dédiée `ghcr.io/aerya/hydranos:latest`, publiée pour AMD64 et ARM64 depuis `main`. Les outils d’installation et de mise à jour du fork pointent vers `Aerya/Hydranos`. |
+| **Synchronisation automatique avec le projet d’origine** | Tous les trois jours, les nouveautés de `Kheopsian/Hydranos:main` sont fusionnées après vérification, en conservant les modifications du fork. Un conflit ou un échec des contrôles arrête la publication. [Fonctionnement et lancement manuel](docs/FORK-SYNC.md). |
+
+Pour installer cette version avec les exemples Docker ci-dessous, utilisez **`ghcr.io/aerya/hydranos:latest`** à la place de l’image `ghcr.io/kheopsian/hydranos`. Le tag `latest` du fork suit sa branche `main`.
+
+La présentation et la documentation du projet d’origine sont conservées ci-dessous ; leurs liens et exemples peuvent désigner les versions publiées par Kheopsian.
+
+---
 
 # Hydranos
 
