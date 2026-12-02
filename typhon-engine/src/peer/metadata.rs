@@ -69,7 +69,7 @@ pub async fn fetch_from_peer(
     //
     // No metadata_size: we are the one asking. The id we advertise is what the
     // peer must use to send blocks back to us.
-    let hs = extension::build_extension_handshake(listen_port, None, &extension::DEFAULT_POLICY);
+    let hs = extension::build_extension_handshake(listen_port, None, &policy);
     framed
         .send(Message::Extended {
             ext_id: 0,

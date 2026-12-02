@@ -43,7 +43,9 @@ jobs:
     # never receives it, so a workflow changed there cannot print it. Writing
     # the values into a public workflow would publish exactly what this job
     # defends.
-    if: github.ref == 'refs/heads/main'
+    # The upstream environment contains its owner's private denylist.
+    # Forks still run the generic leak guard above.
+    if: github.ref == 'refs/heads/main' && github.repository == 'Kheopsian/Hydranos'
     environment: leaks
     runs-on: ubuntu-latest
     steps:

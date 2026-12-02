@@ -1,3 +1,8 @@
+> Fork Aerya : image Docker `ghcr.io/aerya/hydranos:latest`.
+> Ce fork ajoute l’identité du client par moteur dans `/#config` et corrige
+> l’actualisation de la liste après un ajout externe (API qBittorrent, PornScout,
+> cross-seed). [Réglages et migration](docs/CLIENT-IDENTITY.md).
+
 # Hydranos
 
 **Seed over a million torrents from one box.** Hydranos is a self-hosted BitTorrent client built for that scale on a single machine, with a live web UI, a native REST API and a qBittorrent-compatible API, so your `*arr` / autobrr / cross-seed setup keeps working unchanged.

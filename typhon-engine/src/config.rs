@@ -355,6 +355,10 @@ pub fn user_agent() -> String {
     if let Some(identity) = crate::client_identity::current() {
         return identity.user_agent.clone();
     }
+    native_user_agent()
+}
+
+pub fn native_user_agent() -> String {
     format!(
         "Hydranos/{}",
         VERSION.get().map(String::as_str).unwrap_or("0.0.0")
@@ -365,6 +369,10 @@ fn default_peer_fingerprint() -> String {
     if let Some(identity) = crate::client_identity::current() {
         return identity.fingerprint.clone();
     }
+    native_peer_fingerprint()
+}
+
+pub fn native_peer_fingerprint() -> String {
     peer_fingerprint_for(VERSION.get().map(String::as_str).unwrap_or("0.0.0"))
 }
 

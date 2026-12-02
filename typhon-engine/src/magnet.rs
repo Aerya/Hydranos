@@ -205,6 +205,7 @@ impl MagnetJobs {
                         &http_proxy,
                         ip_mode,
                         refuse_cleartext_key,
+                        &policy.user_agent(),
                     )
                     .await
                     {
@@ -294,6 +295,7 @@ async fn discover(
     // `announce_cleartext_passkey = "refuse"`: a plain http:// tracker whose
     // URL carries a key is not contacted.
     refuse_cleartext_key: bool,
+    user_agent: &str,
 ) -> Vec<SocketAddr> {
     let mut out: Vec<SocketAddr> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -332,7 +334,7 @@ async fn discover(
             };
             crate::tracker::udp::send_announce_on(&a, ip_mode, device, proxy).await
         } else if url.starts_with("http://") || url.starts_with("https://") {
-            crate::tracker::http::announce_on_mode(
+            crate::tracker::http::announce_on_mode_with_identity(
                 url,
                 &info_hash,
                 peer_id,
@@ -344,6 +346,7 @@ async fn discover(
                 device,
                 proxy,
                 ip_mode,
+                user_agent,
             )
             .await
         } else {

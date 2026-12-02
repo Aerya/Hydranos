@@ -253,10 +253,10 @@ fetch_binary() {
     # be spelled without knowing it. This asked for hydranos-$ARCH.tar.gz,
     # which no release has ever published: the binary install path answered
     # 404 from the day it was written. The tag comes from the API first.
-    [ -n "$VER" ] || VER="$(curl -fsSL https://api.github.com/repos/Kheopsian/Hydranos/releases/latest | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)"
+    [ -n "$VER" ] || VER="$(curl -fsSL https://api.github.com/repos/Aerya/Hydranos/releases/latest | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)"
     [ -n "$VER" ] || { echo "could not resolve the latest release tag" >&2; exit 1; }
     # HYDRANOS_RELEASE_BASE points at a mirror of the release downloads.
-    URL="${HYDRANOS_RELEASE_BASE:-https://github.com/Kheopsian/Hydranos/releases/download}/$VER/hydranos-$VER-linux-$ARCH.tar.gz"
+    URL="${HYDRANOS_RELEASE_BASE:-https://github.com/Aerya/Hydranos/releases/download}/$VER/hydranos-$VER-linux-$ARCH.tar.gz"
     echo "==> fetching $URL" >&2
     tmp=$(mktemp -d)
     if ! curl -fsSL "$URL" -o "$tmp/hydranos.tar.gz"; then
@@ -301,7 +301,7 @@ place_binary() {
 case "$MODE" in
 docker)
     echo "==> installing with docker"
-    [ -n "$IMAGE" ] || IMAGE="ghcr.io/kheopsian/hydranos:${VER:-latest}"
+    [ -n "$IMAGE" ] || IMAGE="ghcr.io/aerya/hydranos:${VER:-latest}"
     echo "==> image  : $IMAGE"
     # Only a container this script made is replaced. 4.3 ran `docker rm -f
     # hydranos` whatever it was -- on the controller's own machine, that was

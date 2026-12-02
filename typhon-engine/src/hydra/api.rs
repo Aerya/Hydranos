@@ -2420,17 +2420,16 @@ async fn latest_release(state: &AppState) -> (String, String) {
     // Any failure -- no network, rate limit, malformed answer, a kill switch
     // with no way out -- keeps whatever was cached and reports no update. An
     // update check must never be the reason the endpoint fails.
-    let tags: Vec<serde_json::Value> = match fetch_release_tags(
-        "https://api.github.com/repos/Kheopsian/Hydranos/tags?per_page=100",
-    )
-    .await
-    {
-        Ok(body) => match serde_json::from_str(&body) {
-            Ok(v) => v,
+    let tags: Vec<serde_json::Value> =
+        match fetch_release_tags("https://api.github.com/repos/Aerya/Hydranos/tags?per_page=100")
+            .await
+        {
+            Ok(body) => match serde_json::from_str(&body) {
+                Ok(v) => v,
+                Err(_) => return (String::new(), String::new()),
+            },
             Err(_) => return (String::new(), String::new()),
-        },
-        Err(_) => return (String::new(), String::new()),
-    };
+        };
 
     let mut best = String::new();
     for tag in &tags {
@@ -2446,7 +2445,7 @@ async fn latest_release(state: &AppState) -> (String, String) {
     let url = if best.is_empty() {
         String::new()
     } else {
-        format!("https://github.com/Kheopsian/Hydranos/releases/tag/{best}")
+        format!("https://github.com/Aerya/Hydranos/releases/tag/{best}")
     };
 
     let mut cached = state.update_check.lock().await;
@@ -7318,6 +7317,7 @@ async fn stream_events(
                 // dropping either would leave the page wrong until a reload.
                 use typhon_engine::rpc::events::{Event, TorrentStatsMini};
                 let mut held_rows: std::collections::HashMap<String, TorrentStatsMini> = Default::default();
+                let mut held_library = false;
                 let mut held_removed: std::collections::BTreeSet<String> = Default::default();
                 let stats = |rows: Vec<TorrentStatsMini>| {
                     serde_json::json!({"event": "stats_snapshot", "data": {"mode": mode, "torrents": rows}})
@@ -7341,13 +7341,16 @@ async fn stream_events(
                         "data": {"mode": mode, "agent": agent, "added": added, "removed": gone, "count": count}})
                 };
                 loop {
-                    let holding = !held_rows.is_empty()
+                    let holding = held_library || !held_rows.is_empty()
                         || !held_removed.is_empty()
                         || held_active.is_some();
                     tokio::select! {
                         permit = tx.reserve(), if holding => {
                             let Ok(permit) = permit else { return };
-                            if let Some((add, gone, count)) = held_active.take() {
+                            if held_library {
+                                held_library = false;
+                                permit.send(serde_json::json!({"event": "library_changed", "data": {"mode": mode, "agent": agent}}));
+                            } else if let Some((add, gone, count)) = held_active.take() {
                                 permit.send(active_frame(
                                     add.into_values().collect(),
                                     gone.into_iter().collect(),
@@ -7360,6 +7363,7 @@ async fn stream_events(
                             }
                         }
                         ev = bus.recv() => match ev {
+                            Ok(Event::TorrentAdded { .. }) => { held_library = true; }
                             Ok(Event::StatsSnapshot { torrents }) => {
                                 if torrents.is_empty() {
                                     continue;
@@ -7409,11 +7413,8 @@ async fn stream_events(
                                     Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => return,
                                 }
                             }
-                            // Other events carry no field the list reads.
-                            Ok(_) => {}
-                            // Lagged means the bus overran this relay; the next
-                            // snapshot carries what moved since.
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            // A lag may have lost an add: ask the page to reconcile.
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => { held_library = true; }
                             Err(_) => return,
                         },
                     }
@@ -11679,6 +11680,11 @@ async fn post_settings(
         }
         // Refused at startup, so refused here: the next start would fail.
         Ok(c) => {
+            for value in c.client_identities.values() {
+                if let Err(e) = typhon_engine::client_identity::parse(value) {
+                    return bad_request(e);
+                }
+            }
             if let Some(e) = c
                 .daemon
                 .recheck_limits_error()
@@ -17899,6 +17905,10 @@ fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .route("/api/update-check", get(get_update_check))
         .route("/api/vpn-speedtest/latest", get(get_vpn_speedtest_latest))
         .route("/api/vpn-speedtest/history", get(get_vpn_speedtest_history))
+        .route(
+            "/api/client-identities",
+            get(get_client_identities).post(post_client_identity),
+        )
         .route("/api/settings", get(get_settings).post(post_settings))
         .route("/api/startup-pause", get(get_startup_pause))
         .route("/api/categories", get(get_categories))
@@ -18860,4 +18870,86 @@ mod fleet_row_numeric_fields {
         assert_eq!(rows[1]["swarm_seeds"], 7);
         assert_eq!(rows[1]["swarm_leechers"], 2.0);
     }
+}
+
+/// Identity changes are persisted, never applied to live peer sessions.
+async fn get_client_identities(
+    State(state): State<AppState>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let query = query.unwrap_or_default();
+    guard!(state, headers, query);
+    let cfg = state.cfg();
+    let rows: Vec<_> = cfg
+        .local_engines()
+        .into_iter()
+        .map(|engine| {
+            let saved = cfg
+                .client_identities
+                .get(&engine.id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    typhon_engine::client_identity::current()
+                        .map(|i| i.user_agent.clone())
+                        .unwrap_or_else(|| "native".into())
+                });
+            let wanted = typhon_engine::client_identity::parse(&saved)
+                .ok()
+                .flatten()
+                .map(|i| i.user_agent)
+                .unwrap_or_else(typhon_engine::config::native_user_agent);
+            let running = state
+                .engines
+                .get(&engine.id)
+                .and_then(|e| e.engine_config.get())
+                .map(|c| c.user_agent.clone());
+            serde_json::json!({"engine": engine.id, "role": engine.role, "identity": saved,
+            "restart_required": running.as_ref() != Some(&wanted), "running": running})
+        })
+        .collect();
+    Json(serde_json::json!({"engines": rows})).into_response()
+}
+
+async fn post_client_identity(
+    State(state): State<AppState>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let query = query.unwrap_or_default();
+    guard!(state, headers, query);
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Change {
+        engine: String,
+        identity: String,
+    }
+    let Ok(change) = serde_json::from_str::<Change>(&body) else {
+        return bad_request("invalid identity change");
+    };
+    if !state
+        .cfg()
+        .local_engines()
+        .iter()
+        .any(|e| e.id == change.engine)
+    {
+        return bad_request("unknown local engine");
+    }
+    if let Err(e) = typhon_engine::client_identity::parse(&change.identity) {
+        return bad_request(e);
+    }
+    let identity = if change.identity.is_empty() {
+        "native"
+    } else {
+        &change.identity
+    };
+    if !set_host_entry(&state, "client_identities", &change.engine, identity) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "cannot save client identity",
+        )
+            .into_response();
+    }
+    Json(serde_json::json!({"saved": true, "restart_required": true})).into_response()
 }

@@ -1,38 +1,34 @@
-# Optional client identity
+# Identité du client par moteur
 
-Hydranos uses its native identity unless the operator explicitly sets
-`HYDRANOS_CLIENT_IDENTITY`. This is a startup-only environment variable,
-not an automatic response to tracker rejection.
+Dans `/#config`, la carte **Identité du client par moteur** propose Hydranos ou
+qBittorrent, avec une version stable `X.Y.Z` (un chiffre par composante).
+Chaque moteur local, y compris les moteurs supplémentaires, dispose de son réglage.
+L’identité active et la nécessité d’un redémarrage sont affichées séparément.
+Enregistrer conserve les connexions actuelles ; **Redémarrer** arrête proprement
+le daemon puis reprend les torrents avec leurs nouvelles identités.
 
-```yaml
-services:
-  hydranos:
-    environment:
-      HYDRANOS_CLIENT_IDENTITY: qBittorrent/5.2.2
+```toml
+[client_identities]
+race = "native"
+hoard = "qBittorrent/5.3.1"
+vpn2 = "qBittorrent/4.6.7"
 ```
 
-Recreate the container after changing its environment. This example produces
-the peer-id prefix `-qB5220-` and `qBittorrent/5.2.2` as the HTTP User-Agent
-and BEP 10 version string. The suffix of the peer id remains randomly generated
-and stable for the engine session. Trackers (HTTP and UDP), inbound/outbound
-peer handshakes and extended handshakes therefore share the same selection.
-The shared User-Agent also applies to the client's other HTTP requests.
-The application UI and release version still identify the real Hydranos build.
+Le peer ID, le User-Agent des annonces HTTP et la version BEP 10 sont cohérents
+pour chaque moteur. Cela couvre les connexions entrantes et sortantes, les
+annonces UDP, les webseeds et la résolution de magnets. L’interface et la version
+du programme continuent d’identifier Hydranos. Les moteurs distants se règlent
+sur leur propre instance.
 
-The setting applies to **all engines and torrents in this process**. There is
-no per-tracker override and no live switch. Stop gracefully before changing
-identity so existing tracker sessions can receive their `stopped` announces.
-Remote agents are separate processes: configure their environment separately.
+L’ancienne variable `HYDRANOS_CLIENT_IDENTITY` reste un défaut de compatibilité
+pour les moteurs sans entrée dans cette table. Une entrée explicite, y compris
+`native`, est prioritaire. Pour utiliser uniquement les réglages de l’interface,
+retirez cette variable après avoir enregistré les identités souhaitées.
 
-Unset the variable, or use `native`, to restore Hydranos identity at the next
-start. An empty value is also native. The only other accepted form is
-`qBittorrent/X.Y.Z`, with three single decimal digits (stable releases only).
-Malformed values fail startup before any listener or engine starts. Raw
-peer ids, arbitrary headers and the old `[announce_clients]` configuration
-are not accepted. Existing legacy migration behavior is unchanged.
+Changer l’identité ne change pas l’implémentation BitTorrent et ne garantit pas
+l’acceptation par un tracker. Respectez les règles de vos trackers.
 
-This changes identification, not the underlying BitTorrent implementation.
-It does not guarantee tracker acceptance. Impersonation may violate a private
-tracker's rules and expose the account to sanctions; requesting approval for
-Hydranos or using an approved client remains the reliable option. A warning
-in the startup logs makes an active override visible.
+Ce fork publie son image Docker dans `ghcr.io/aerya/hydranos`. Les mises à jour
+Docker se font avec le gestionnaire de conteneurs, en conservant `/config` et
+les volumes de données. Le dépôt d’origine reste
+[Kheopsian/Hydranos](https://github.com/Kheopsian/Hydranos).

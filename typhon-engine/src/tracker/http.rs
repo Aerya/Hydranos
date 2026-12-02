@@ -295,6 +295,38 @@ pub async fn announce_on_mode(
     proxy: &str,
     mode: IpMode,
 ) -> Result<AnnounceResponse, String> {
+    announce_on_mode_with_identity(
+        tracker_url,
+        info_hash,
+        peer_id,
+        port,
+        uploaded,
+        downloaded,
+        left,
+        event,
+        device,
+        proxy,
+        mode,
+        &crate::config::user_agent(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn announce_on_mode_with_identity(
+    tracker_url: &str,
+    info_hash: &[u8; 20],
+    peer_id: &[u8; 20],
+    port: u16,
+    uploaded: u64,
+    downloaded: u64,
+    left: u64,
+    event: &str,
+    device: &str,
+    proxy: &str,
+    mode: IpMode,
+    user_agent: &str,
+) -> Result<AnnounceResponse, String> {
     // URL-encode info_hash and peer_id (binary -> %XX)
     let ih_encoded = url_encode_binary(info_hash);
     let pid_encoded = url_encode_binary(peer_id);
@@ -344,7 +376,7 @@ pub async fn announce_on_mode(
             // Same rule as `family_client`: the URL carries the passkey, a
             // forged Location must not replay it to another host.
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent(crate::config::user_agent()),
+            .user_agent(user_agent),
         device,
     )?;
     let px = proxy_for(proxy)?;

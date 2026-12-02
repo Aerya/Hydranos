@@ -8715,6 +8715,11 @@ function _openHoardSSE() {
             if (data.mode === "hoard") _applyFacets(data.facets);
             return;
         }
+        if (type === "library_changed") {
+            if (data.mode === "race") _scheduleRaceRefetch();
+            if (data.mode === "hoard") _scheduleHoardMembership(300);
+            return;
+        }
         if (type === "active_changed") {
             if (data.mode === "hoard") _applyActiveChanged(data);
             return;
@@ -8996,6 +9001,7 @@ function _scheduleHoardMembership(gap) {
     const wait = Math.max(150, gap - (Date.now() - _hoardMembershipAt));
     _hoardMembershipTimer = setTimeout(() => {
         _hoardMembershipTimer = null;
+        if (_hoardPageBusy) { _scheduleHoardMembership(300); return; }
         _hoardMembershipAt = Date.now();
         fetchHoardPage(true);
     }, wait);
@@ -9463,6 +9469,40 @@ async function changePassword() {
     }
 }
 
+async function loadClientIdentities() {
+    const box = document.getElementById("client-identities");
+    if (!box) return;
+    try {
+        const result = await api("/api/client-identities");
+        box.innerHTML = result.engines.map((e, i) => `<div class="settings-row">
+            <div class="sr-label"><strong>${esc(e.engine)} (${esc(e.role)})</strong>
+            <div class="sr-desc">${esc(t("Active identity"))}: ${esc(e.running || "—")}${e.restart_required ? " · " + esc(t("Restart required")) : ""}</div></div><div class="sr-field dd-field">
+            <select id="identity-kind-${i}" class="sr-input" onchange="document.getElementById('identity-version-${i}').disabled=this.value==='native'">
+                <option value="native"${e.identity === "native" ? " selected" : ""}>Hydranos</option>
+                <option value="qBittorrent"${e.identity.startsWith("qBittorrent/") ? " selected" : ""}>qBittorrent</option>
+            </select>
+            <input id="identity-version-${i}" class="sr-input sr-input-num" aria-label="${esc(t("Client version"))}" placeholder="5.3.1"
+                value="${esc(e.identity.startsWith("qBittorrent/") ? e.identity.slice(12) : "5.3.1")}"${e.identity === "native" ? " disabled" : ""}>
+            <button class="btn-small" data-engine="${esc(e.engine)}" onclick="saveClientIdentity(this.dataset.engine, ${i})">${esc(t("Save"))}</button>
+            </div></div>`).join("");
+    } catch (e) { box.textContent = t("Error: {msg}", { msg: e.message }); }
+}
+async function saveClientIdentity(engine, i) {
+    const result = document.getElementById("client-identity-result");
+    const kind = document.getElementById(`identity-kind-${i}`).value;
+    const version = document.getElementById(`identity-version-${i}`).value.trim();
+    if (kind !== "native" && !/^\d\.\d\.\d$/.test(version)) {
+        result.textContent = t("Use a stable version X.Y.Z with one digit per component.");
+        return;
+    }
+    try {
+        await api("/api/client-identities", { method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ engine, identity: kind === "native" ? "native" : `qBittorrent/${version}` }) });
+        result.textContent = t("Identity saved. Restart the daemon to apply it; running torrents resume on boot.");
+        await loadClientIdentities();
+    } catch (e) { result.textContent = t("Error: {msg}", { msg: e.message }); }
+}
+
 async function updateSettings() {
     const editor = document.getElementById("settings-editor");
     if (!editor) return;
@@ -9470,6 +9510,7 @@ async function updateSettings() {
     // rather than on a timer: the counts only move when torrents are added.
     loadDedup();
     loadPreallocate();
+    loadClientIdentities();
     try {
         const cfg = _withLiveEngineKeys(await api("/api/settings"));
         _settingsOrig = {};
@@ -9478,6 +9519,7 @@ async function updateSettings() {
         // Bucketise les sections par domaine.
         const buckets = {};
         for (const [sec, v] of Object.entries(cfg)) {
+            if (sec === "client_identities") continue;
             if (!_isObj(v)) continue;
             const dom = _domainForTop(sec);
             const out = [];

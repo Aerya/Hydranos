@@ -1585,5 +1585,11 @@
   "{up} uploaded over {base} downloaded, all time, by this engine": "{up} envoyés pour {base} téléchargés, depuis toujours, par ce moteur",
   "Torrents with at least one connected peer": "Torrents avec au moins un pair connecté",
   "Our ratio spread over the other seeds in the swarm, averaged over the seeding torrents": "Notre ratio réparti sur les autres seeds du swarm, en moyenne sur les torrents en partage",
-  "Torrents added since the daemon started": "Torrents ajoutés depuis le démarrage du démon"
+  "Torrents added since the daemon started": "Torrents ajoutés depuis le démarrage du démon",
+  "Client identity per engine": "Identité du client par moteur",
+  "Active identity": "Identité active",
+  "Client version": "Version du client",
+  "Choose Hydranos or a qBittorrent identity independently for each engine. Changes apply after restarting the daemon.": "Choisissez Hydranos ou une identité qBittorrent pour chaque moteur. Les changements prennent effet après le redémarrage du daemon.",
+  "Use a stable version X.Y.Z with one digit per component.": "Utilisez une version stable X.Y.Z avec un chiffre par composante.",
+  "Identity saved. Restart the daemon to apply it; running torrents resume on boot.": "Identité enregistrée. Redémarrez le daemon pour l’appliquer ; les torrents en cours reprendront au démarrage."
 }

@@ -228,7 +228,7 @@ pub fn build_extension_handshake_with(
     // different things.
     root.insert(
         b"v".to_vec(),
-        Bencode::Bytes(crate::config::user_agent().into_bytes()),
+        Bencode::Bytes(policy.user_agent().into_bytes()),
     );
     root.insert(b"reqq".to_vec(), Bencode::Int(250));
     if upload_only {
@@ -415,6 +415,7 @@ impl Encryption {
 /// sharing an address space the last engine to start would have set them for
 /// both, silently overriding a per-engine setting the operator had chosen.
 pub struct PeerPolicy {
+    user_agent: std::sync::OnceLock<String>,
     pex: AtomicBool,
     ipv6: AtomicBool,
     block_mse: AtomicBool,
@@ -465,6 +466,7 @@ impl Default for PeerPolicy {
     /// PEX on, IPv6 off: what every install has run with.
     fn default() -> Self {
         Self {
+            user_agent: std::sync::OnceLock::new(),
             pex: AtomicBool::new(true),
             ipv6: AtomicBool::new(false),
             block_mse: AtomicBool::new(false),
@@ -480,6 +482,18 @@ impl Default for PeerPolicy {
 }
 
 impl PeerPolicy {
+    /// Set once before connections start; hot policy updates never change identity.
+    pub fn set_user_agent(&self, value: String) {
+        let _ = self.user_agent.set(value);
+    }
+
+    pub fn user_agent(&self) -> String {
+        self.user_agent
+            .get()
+            .cloned()
+            .unwrap_or_else(crate::config::user_agent)
+    }
+
     pub fn set_pex(&self, on: bool) {
         self.pex.store(on, Ordering::Relaxed);
     }

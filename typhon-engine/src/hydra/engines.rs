@@ -1420,6 +1420,7 @@ fn announce_policy(
     );
     // The same derivation the engine's webseeds and magnets use, so the
     // three cannot leave by different doors.
+    first.user_agent = engine_cfg.user_agent.clone();
     first.proxy = engine_cfg.http_proxy();
     // Per engine, from its own section: one engine can keep
     // to HTTP trackers while another announces everywhere.
@@ -1528,7 +1529,20 @@ fn engine_config(
     if let Some(secs) = session.resume_fast_secs {
         v["resume_fast_secs"] = serde_json::json!(secs);
     }
-    serde_json::from_value(v).ok()
+    let mut cfg: typhon_engine::config::EngineConfig = serde_json::from_value(v).ok()?;
+    if let Some(value) = &session.client_identity {
+        match typhon_engine::client_identity::parse(value).ok()? {
+            Some(identity) => {
+                cfg.peer_fingerprint = identity.fingerprint;
+                cfg.user_agent = identity.user_agent;
+            }
+            None => {
+                cfg.peer_fingerprint = typhon_engine::config::native_peer_fingerprint();
+                cfg.user_agent = typhon_engine::config::native_user_agent();
+            }
+        }
+    }
+    Some(cfg)
 }
 
 #[cfg(test)]
@@ -2066,5 +2080,37 @@ mod network_wiring_tests {
             "a dial socket pinned to nothing"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod engine_identity_tests {
+    use super::*;
+    #[test]
+    fn engines_keep_independent_peer_tracker_and_extension_identities() {
+        let cfg: Config = toml::from_str("[client_identities]\nrace = 'native'\nhoard = 'qBittorrent/5.3.1'\nextra = 'qBittorrent/4.6.7'\n[[engine]]\nname = 'extra'\nrole = 'hoard'\n").unwrap();
+        let configs: Vec<_> = cfg
+            .local_engines()
+            .into_iter()
+            .map(|e| {
+                let ec = engine_config_for_test(&e.session);
+                let policy = announce_policy(&cfg, &e.session, &ec);
+                assert_eq!(policy.user_agent, ec.user_agent);
+                assert_eq!(policy.peer_id.as_bytes(), &ec.peer_id());
+                let peers = typhon_engine::peer::extension::PeerPolicy::default();
+                peers.set_user_agent(ec.user_agent.clone());
+                let handshake =
+                    typhon_engine::peer::extension::build_extension_handshake(59864, None, &peers);
+                let decoded = typhon_engine::peer::bencode::decode(&handshake).unwrap();
+                assert_eq!(
+                    decoded.dict_get(b"v").unwrap().as_bytes().unwrap(),
+                    ec.user_agent.as_bytes()
+                );
+                ec
+            })
+            .collect();
+        assert!(configs[0].peer_id().starts_with(b"-HY"));
+        assert!(configs[1].peer_id().starts_with(b"-qB5310-"));
+        assert!(configs[2].peer_id().starts_with(b"-qB4670-"));
     }
 }

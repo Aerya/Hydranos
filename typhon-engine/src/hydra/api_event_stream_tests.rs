@@ -304,3 +304,70 @@ fn sse_torrent(name: &str) -> Vec<u8> {
     out.push(b'e');
     out
 }
+
+#[tokio::test]
+async fn an_external_add_invalidates_the_visible_library_without_reload() {
+    let s = state_from(
+        "sse-external-add",
+        &format!("[daemon]\napi_key = \"{KEY}\"\n"),
+    );
+    let resp = stream_events(
+        State(s.state.clone()),
+        RawQuery(Some("hydrate=0".into())),
+        keyed(KEY),
+    )
+    .await;
+    let mut body = resp.into_body().into_data_stream();
+    read_until(&mut body, &["\"status_snapshot\""], 5).await;
+    read_until(&mut body, &["\"status_snapshot\""], 5).await;
+    let engine = s.state.engines.get("hoard").unwrap();
+    engine
+        .manager
+        .add_torrent_bytes(&sse_torrent("external-add"), "/tmp", true, true)
+        .unwrap();
+    let received = read_until(&mut body, &["\"library_changed\""], 5).await;
+    assert!(received.contains("\"library_changed\""), "{received}");
+    assert!(received.contains("\"mode\":\"hoard\""), "{received}");
+    assert!(received.contains("\"agent\":\"local-hoard\""), "{received}");
+}
+
+#[tokio::test]
+async fn engine_identity_settings_validate_and_persist_without_mutating_live_sessions() {
+    let s = state_from(
+        "identity-settings",
+        &format!("[daemon]\napi_key = \"{KEY}\"\n"),
+    );
+    let original = std::fs::read_to_string(&s.state.config_path).unwrap();
+    for body in [
+        r#"{"engine":"hoard","identity":"qBittorrent/5.3.1\r\nX: y"}"#,
+        r#"{"engine":"missing","identity":"native"}"#,
+    ] {
+        let response = post_client_identity(
+            State(s.state.clone()),
+            RawQuery(None),
+            keyed(KEY),
+            body.into(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            std::fs::read_to_string(&s.state.config_path).unwrap(),
+            original
+        );
+    }
+    let response = post_client_identity(
+        State(s.state.clone()),
+        RawQuery(None),
+        keyed(KEY),
+        r#"{"engine":"hoard","identity":"qBittorrent/5.3.1"}"#.into(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let loaded = Config::load(&s.state.config_path).unwrap();
+    assert_eq!(
+        loaded.client_identities.get("hoard").unwrap(),
+        "qBittorrent/5.3.1"
+    );
+    assert!(!loaded.client_identities.contains_key("race"));
+    assert_eq!(loaded.daemon.api_key, KEY);
+}

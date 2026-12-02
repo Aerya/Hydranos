@@ -1,18 +1,16 @@
 name: docker
 on:
-  # Tags only. Building on every push to main meant a wiki edit, a README
-  # fix or a changelog line each produced a multi-architecture Rust release
-  # build and pushed an image nobody asked for -- minutes of runner time and
-  # a GHCR version per documentation commit. An image belongs to a release.
+  # The fork publishes main so Dockge can follow its own image.
   push:
     tags: ["v*"]
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
   packages: write
 
 env:
-  IMAGE: ghcr.io/kheopsian/hydranos
+  IMAGE: ghcr.io/aerya/hydranos
 
 jobs:
   # One job per architecture, on a native runner for that architecture.

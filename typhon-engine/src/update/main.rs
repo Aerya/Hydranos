@@ -21,7 +21,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-const REPO: &str = "Kheopsian/Hydranos";
+const REPO: &str = "Aerya/Hydranos";
 const UA: &str = "hydranos-update";
 
 fn main() -> std::process::ExitCode {
@@ -771,14 +771,14 @@ mod tests {
 
     #[test]
     fn an_asset_is_only_taken_from_github() {
-        let ok = "https://github.com/Kheopsian/Hydranos/releases/download/v4.4.4/x";
+        let ok = "https://github.com/Aerya/Hydranos/releases/download/v4.4.4/x";
         assert!(pick_asset(&release_with(ok)).is_ok());
         for bad in [
             "https://192.168.99.7/hydranos.tar.gz",
             "https://evil.example/releases/download/v4.4.4/x",
             "https://github.com.evil.example/x",
             "https://github.com@evil.example/x",
-            "http://github.com/Kheopsian/Hydranos/releases/download/v4.4.4/x",
+            "http://github.com/Aerya/Hydranos/releases/download/v4.4.4/x",
             "file:///etc/passwd",
             "not a url",
         ] {
@@ -1475,9 +1475,7 @@ mod tests {
                 .iter()
                 .map(|n| Asset {
                     name: n.to_string(),
-                    url: format!(
-                        "https://github.com/Kheopsian/Hydranos/releases/download/v4.4.4/{n}"
-                    ),
+                    url: format!("https://github.com/Aerya/Hydranos/releases/download/v4.4.4/{n}"),
                     size: 10,
                 })
                 .collect(),

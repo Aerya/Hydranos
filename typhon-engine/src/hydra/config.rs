@@ -307,6 +307,9 @@ impl LiveAnnounceSort {
 /// and is served verbatim by /api/settings, which re-reads it.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Session {
+    /// Effective identity, resolved from the engine-keyed table at startup.
+    #[serde(skip)]
+    pub client_identity: Option<String>,
     /// Order in which torrents not announced yet join the schedule. Applied live.
     #[serde(default)]
     pub announce_sort: AnnounceSort,
@@ -834,6 +837,9 @@ fn default_max_dials_per_sec() -> f64 {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Config {
+    /// Explicit identity per local engine; absent keeps the startup default.
+    #[serde(default)]
+    pub client_identities: BTreeMap<String, String>,
     #[serde(default)]
     pub daemon: Daemon,
 
@@ -965,6 +971,10 @@ impl Config {
             .map_err(|e| anyhow::anyhow!("reading {}: {}", path.display(), e))?;
         let cfg: Config = toml::from_str(&text)
             .map_err(|e| anyhow::anyhow!("parsing {}: {}", path.display(), e))?;
+        for (engine, value) in &cfg.client_identities {
+            typhon_engine::client_identity::parse(value)
+                .map_err(|e| anyhow::anyhow!("client_identities.{engine}: {e}"))?;
+        }
         if cfg.daemon.memory_alert_mb < 0 {
             anyhow::bail!(
                 "{}: [daemon] memory_alert_mb = {} is negative; use 0 to turn the memory alert off, or a ceiling in MiB",
@@ -1317,6 +1327,9 @@ impl Config {
     /// engine without restating the rest.
     pub fn local_engines(&self) -> Vec<LocalEngine> {
         let mut out = self.local_engines_as_written();
+        for engine in &mut out {
+            engine.session.client_identity = self.client_identities.get(&engine.id).cloned();
+        }
         // A tunnelled engine is pinned to its device and, for a provider that
         // hands the port out by hand, listens there. Before the port check
         // below, so a typed-in port that collides is caught like any other.

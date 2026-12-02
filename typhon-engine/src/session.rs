@@ -30,6 +30,7 @@ pub async fn start(
     // trackers can switch either off per engine.
     // Per engine, not per process: the manager hands this to every torrent it
     // owns, so two engines in one process keep opposite settings.
+    mgr.policy().set_user_agent(config.user_agent.clone());
     mgr.policy().set_pex(config.pex_enabled);
     mgr.policy().set_ipv6(config.enable_ipv6);
     mgr.policy().set_idle_timeout_secs(config.peer_timeout);

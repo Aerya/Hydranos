@@ -1,3 +1,11 @@
+## Unreleased
+
+Fork Aerya — 2026-12-02
+
+- Identité Hydranos ou qBittorrent configurable par moteur local dans `/#config`, avec validation, affichage de l’identité active et application après redémarrage.
+- Actualisation de la liste après les ajouts externes : le flux transmet les changements de bibliothèque et la WebUI relit la page filtrée, y compris après saturation du relais.
+- Publication Docker depuis Aerya/Hydranos vers `ghcr.io/aerya/hydranos`.
+
 # Changelog
 
 All notable changes to Hydranos are documented here.

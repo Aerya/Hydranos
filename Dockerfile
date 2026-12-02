@@ -82,3 +82,5 @@ RUN groupadd -g 1000 hydranos \
 
 WORKDIR /app
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+
+LABEL org.opencontainers.image.source="https://github.com/Aerya/Hydranos"
