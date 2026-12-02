@@ -9477,13 +9477,13 @@ async function loadClientIdentities() {
         box.innerHTML = result.engines.map((e, i) => `<div class="settings-row">
             <div class="sr-label"><strong>${esc(e.engine)} (${esc(e.role)})</strong>
             <div class="sr-desc">${esc(t("Active identity"))}: ${esc(e.running || "—")}${e.restart_required ? " · " + esc(t("Restart required")) : ""}</div></div><div class="sr-field dd-field">
-            <select id="identity-kind-${i}" class="sr-input" onchange="document.getElementById('identity-version-${i}').disabled=this.value==='native'">
+            <select id="identity-kind-${i}" class="sr-input" data-index="${i}" onchange="document.getElementById('identity-version-' + this.dataset.index).disabled=this.value==='native'">
                 <option value="native"${e.identity === "native" ? " selected" : ""}>Hydranos</option>
                 <option value="qBittorrent"${e.identity.startsWith("qBittorrent/") ? " selected" : ""}>qBittorrent</option>
             </select>
             <input id="identity-version-${i}" class="sr-input sr-input-num" aria-label="${esc(t("Client version"))}" placeholder="5.3.1"
                 value="${esc(e.identity.startsWith("qBittorrent/") ? e.identity.slice(12) : "5.3.1")}"${e.identity === "native" ? " disabled" : ""}>
-            <button class="btn-small" data-engine="${esc(e.engine)}" onclick="saveClientIdentity(this.dataset.engine, ${i})">${esc(t("Save"))}</button>
+            <button class="btn-small" data-engine="${esc(e.engine)}" data-index="${i}" onclick="saveClientIdentity(this.dataset.engine, this.dataset.index)">${esc(t("Save"))}</button>
             </div></div>`).join("");
     } catch (e) { box.textContent = t("Error: {msg}", { msg: e.message }); }
 }

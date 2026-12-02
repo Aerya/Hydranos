@@ -1380,16 +1380,21 @@
                     <div id="prealloc-result" class="result-msg" style="display:none;margin-top:8px"></div>
                 </div>
             </div>
-                    <div class="card" id="cfg-client-identity"><div class="card-header-row"><h3 data-i18n="Client identity per engine">Client identity per engine</h3></div><div class="card-body">
-<p class="sr-desc" data-i18n="Choose Hydranos or a qBittorrent identity independently for each engine. Changes apply after restarting the daemon.">Choose Hydranos or a qBittorrent identity independently for each engine. Changes apply after restarting the daemon.</p>
-<div id="client-identities"></div><p id="client-identity-result" role="status"></p>
-<button class="btn-small" onclick="restartDaemon()" data-i18n="Restart">Restart</button></div></div>
+            <div class="card" id="cfg-client-identity">
+                <div class="card-header-row"><h3>Client identity per engine</h3></div>
+                <div class="card-body">
+                    <p class="sr-desc">Choose Hydranos or a qBittorrent identity independently for each engine. Changes apply after restarting the daemon.</p>
+                    <div id="client-identities"></div>
+                    <p id="client-identity-result" role="status"></p>
+                    <button class="btn-small" onclick="restartDaemon()">Restart</button>
+                </div>
+            </div>
             <div class="card" id="cfg-advanced">
                 <div class="card-header-row">
                     <h3>Advanced settings (default.toml)</h3>
                 </div>
                 <div class="card-body">
-<div id="settings-editor">Loading…</div>
+                    <div id="settings-editor">Loading…</div>
                 </div>
                 <div id="settings-restart-banner" class="result-msg" style="display:none;margin:8px 0"></div>
             </div>
