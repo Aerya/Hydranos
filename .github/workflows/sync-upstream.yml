@@ -1,0 +1,69 @@
+name: Synchroniser le dépôt d’origine
+on:
+  schedule:
+    # Daily check, but merge only every third UTC day (including month boundaries).
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sync-upstream-main
+  cancel-in-progress: false
+jobs:
+  sync:
+    if: github.repository == 'Aerya/Hydranos' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Vérifier la cadence de trois jours
+        id: cadence
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: python3 .github/scripts/sync_upstream.py due >> "$GITHUB_OUTPUT"
+      - name: Préparer la fusion sans écraser les modifications du fork
+        if: steps.cadence.outputs.due == 'true'
+        id: merge
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          python3 .github/scripts/sync_upstream.py merge
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, pinned compiler
+        if: steps.merge.outputs.changed == 'true'
+        with:
+          toolchain: 1.99.1
+          components: rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.merge.outputs.changed == 'true'
+        with:
+          workspaces: typhon-engine
+      - name: Vérifier le résultat avant publication
+        if: steps.merge.outputs.changed == 'true'
+        env:
+          RUSTFLAGS: '--cfg tokio_unstable'
+        run: |
+          python3 .github/scripts/sync_upstream_test.py
+          python3 .github/scripts/leak_guard.py
+          python3 .github/scripts/pin_guard.py
+          python3 .github/scripts/version_guard.py
+          cargo fmt --manifest-path typhon-engine/Cargo.toml -- --check
+          cargo test --locked --manifest-path typhon-engine/Cargo.toml --workspace
+          for test in web/tests/*.test.js; do node "$test"; done
+      - name: Publier la fusion puis lancer la CI et l’image du fork
+        if: steps.merge.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # A concurrent push is rejected normally: never force-push main.
+          git push origin HEAD:main
+          # GITHUB_TOKEN pushes do not trigger other push workflows.
+          gh workflow run ci.yml --ref main
+          gh workflow run docker.yml --ref main
+          echo 'Fusion publiée ; CI et image Docker lancées sur main.' >> "$GITHUB_STEP_SUMMARY"
