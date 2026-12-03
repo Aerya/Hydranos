@@ -4,6 +4,7 @@ Ce fork est basé sur [Hydranos, créé par Kheopsian](https://github.com/Kheops
 
 | Ajout du fork | Ce que cela apporte |
 | --- | --- |
+| **Gluetun par moteur, dans une seule instance** | Un moteur peut utiliser le tunnel Gluetun existant via une interface dédiée, avec son DNS et ses connexions entrantes TCP/UDP, tandis que les autres restent en direct. [Installation et limites](packaging/gluetun-gateway/README.md). |
 | **Client spoofing par moteur** | Dans `/#config`, choisir indépendamment pour chaque moteur local l’identité Hydranos ou qBittorrent et sa version. Le réglage est enregistré et appliqué après un redémarrage propre ; l’identité active reste visible. [Options et configuration](docs/CLIENT-IDENTITY.md). |
 | **Actualisation des ajouts externes** | Les torrents ajoutés par l’API compatible qBittorrent, PornScout ou cross-seed apparaissent automatiquement dans les listes Race et Hoard, sans recharger la page. |
 | **Images et mises à jour du fork** | Image Docker dédiée `ghcr.io/aerya/hydranos:latest`, publiée pour AMD64 et ARM64 depuis `main`. Les outils d’installation et de mise à jour du fork pointent vers `Aerya/Hydranos`. |

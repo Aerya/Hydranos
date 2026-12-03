@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Passerelle Gluetun externe par moteur : contrôleur réseau isolé, DNS lié à l’interface, redirection TCP/UDP et reprise après recréation de Gluetun, sans seconde instance Hydranos.
+
 Fork Aerya — 2026-12-02
 
 - Identité Hydranos ou qBittorrent configurable par moteur local dans `/#config`, avec validation, affichage de l’identité active et application après redémarrage.
