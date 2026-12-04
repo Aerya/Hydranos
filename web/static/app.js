@@ -6497,7 +6497,7 @@ async function refreshAddEngines() {
         const engines = await api("/api/engines");
         if (request !== _addEnginesRequest) return;
         const selected = select.value;
-        select.innerHTML = `<option value="">${esc(t("Choose an engine"))}</option>` +
+        select.innerHTML = `<option value="">${esc(t("From category"))}</option>` +
             engines.map(e => `<option value="${esc(e.id)}">${esc(e.id)} (${esc(e.role)})</option>`).join("");
         select.value = engines.some(e => e.id === selected) ? selected : "";
         document.getElementById("add-engine-error").textContent = engines.length ? "" : t("No engine available.");
@@ -6577,13 +6577,13 @@ document.getElementById("add-torrent-form").addEventListener("submit", async (e)
     const btn = document.getElementById("add-btn");
     const target = document.getElementById("torrent-engine");
     const engine = target.value;
-    if (!engine || target.disabled) {
+    if (target.disabled) {
         hydraNotify(t("Choose an engine before adding."));
         target.focus();
         return;
     }
     const pathInput = document.getElementById("save-path");
-    if (!pathInput.value.trim()) {
+    if (!pathInput.value.trim() && !document.getElementById("torrent-category").value) {
         hydraNotify(t("Choose a destination folder before adding."));
         pathInput.focus();
         return;
@@ -6609,7 +6609,7 @@ document.getElementById("add-torrent-form").addEventListener("submit", async (e)
                 // Upload simple
                 const formData = new FormData();
                 formData.append("file", files[0]);
-                formData.append("engine", engine);
+                if (engine) formData.append("engine", engine);
                 formData.append("save_path", savePath);
                 if (category) formData.append("category", category);
                 const ov = _addOverrides();
@@ -6633,7 +6633,7 @@ document.getElementById("add-torrent-form").addEventListener("submit", async (e)
                     try {
                         const formData = new FormData();
                         formData.append("file", files[i]);
-                        formData.append("engine", engine);
+                        if (engine) formData.append("engine", engine);
                         formData.append("save_path", savePath);
                         if (category) formData.append("category", category);
                         const ov = _addOverrides();
@@ -6672,7 +6672,7 @@ document.getElementById("add-torrent-form").addEventListener("submit", async (e)
             // Path or magnet mode
             const ov = _addOverrides();
             const body = {
-                engine: engine,
+                engine: engine || undefined,
                 save_path: document.getElementById("save-path").value,
                 category: category || undefined,
                 create_subfolder: ov.create_subfolder,
@@ -7365,21 +7365,9 @@ async function deleteCategory(name) {
     }
 }
 
-// Auto-fill the save path; the explicit destination engine stays selected.
-document.getElementById("torrent-category").addEventListener("change", async (e) => {
-    const name = e.target.value;
-    if (!name) return;
-    try {
-        const cats = await api("/api/categories");
-        // /api/categories returns an ARRAY of {name, save_path, mode, ...}.
-        const cat = Array.isArray(cats) ? cats.find(c => c.name === name) : (cats || {})[name];
-        if (cat) {
-            // Always replaced: keeping the previous category's path when the
-            // new one has none sent the torrent to the wrong folder.
-            document.getElementById("save-path").value = cat.save_path || "";
-            // Category changes never override the explicitly selected engine.
-        }
-    } catch {}
+// Keep category placement server-side, including each remote node's own folder.
+document.getElementById("torrent-category").addEventListener("change", (e) => {
+    document.getElementById("save-path").required = !e.target.value;
 });
 
 // ─── Benchmark ──────────────────────────────────────────
@@ -9801,31 +9789,65 @@ async function saveClientIdentity(engine, i) {
     } catch (e) { result.textContent = t("Error: {msg}", { msg: e.message }); }
 }
 
-function _configEngineNetworkMarkup(engines, measured, cfg) {
-    return engines.map(e => {
+function _configEngineNetworkMarkup(engines, measured, cfg, interfaces = [], supported = true, killSwitchArmed = false) {
+    return engines.map((e, i) => {
         const probe = measured.find(p => p.engine === e.id) || {};
         const extra = (cfg.engine || []).find(x => x.name === e.id);
         const session = extra ? extra.session || {} : cfg[e.id] || {};
-        const route = e.bind_interface
-            ? t("Dedicated interface: {iface}", { iface: e.bind_interface })
-            : t("No dedicated interface; see network routing settings.");
-        const policy = session.allow_direct === false ? t("Direct fallback forbidden (configuration)") : "";
-        return `<div class="settings-row"><div class="sr-label"><strong>${esc(e.id)} · ${esc(e.role)}</strong>
-            <div class="sr-desc">${esc(route)}</div><div class="sr-desc">${esc(policy)}</div></div>
-            <div class="sr-field"><strong>${esc(_netStateWord(probe.state || "unknown"))}</strong>
-            <div>${esc(t("Exit IP"))}: ${esc(probe.exit_ip ? incoExitIP(probe.exit_ip) : "—")}</div></div></div>`;
+        const configured = session.bind_interface || "";
+        const names = [...new Set([configured, ...interfaces.map(n => n.name)].filter(Boolean))];
+        const options = ["", ...names].map(n => `<option value="${esc(n)}"${n === configured ? " selected" : ""}>${esc(n || t("Default interface"))}</option>`).join("");
+        const policy = killSwitchArmed && session.allow_direct !== true ? t("Direct fallback forbidden (configuration)") : "";
+        const pending = configured !== (e.bind_interface || "");
+        const status = probe.state === "ok" && probe.exit_ip ? "" : `<span class="sr-desc">${esc(_netStateWord(probe.state || "unknown"))}</span>`;
+        return `<div class="settings-row" style="flex-wrap:wrap;gap:12px">
+            <div class="sr-label"><strong>${esc(e.id)} · ${esc(e.role)}</strong>
+                <div class="sr-desc">${esc(t("Active interface"))}: ${esc(e.bind_interface || t("Default interface"))}</div>
+                <div class="sr-desc">${esc(policy)}</div></div>
+            <div class="sr-field" style="display:flex;flex-wrap:wrap;gap:12px;align-items:center">
+                <select id="config-net-${i}" style="width:auto;min-width:180px;max-width:100%;flex:0 1 240px" aria-label="${esc(t("Network interface"))} ${esc(e.id)}"${supported ? "" : " disabled"}>${options}</select>
+                <button class="btn-small" data-engine="${esc(e.id)}" data-index="${i}" onclick="saveConfigEngineNetwork(this.dataset.engine, this.dataset.index)"${supported ? "" : " disabled"}>${t("Save")}</button>
+                <span>${esc(t("Exit IP"))}: ${esc(probe.exit_ip ? incoExitIP(probe.exit_ip) : "—")}</span>${status}
+            </div>
+            <div id="config-net-result-${i}" role="status" class="sr-desc" style="flex-basis:100%">${pending ? esc(t("Saved interface differs from the active one. Restart to apply.")) : ""}</div>
+        </div>`;
     }).join("");
 }
-async function loadConfigEngineNetwork() {
+async function saveConfigEngineNetwork(engine, index) {
+    const result = document.getElementById(`config-net-result-${index}`);
+    const iface = document.getElementById(`config-net-${index}`).value;
+    try {
+        const r = await api(`/api/engines/${encodeURIComponent(engine)}/network`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ bind_interface: iface })
+        });
+        result.textContent = t(r.restart_required ? "Saved. Restart required; the active route is unchanged until then." : "Saved.");
+        if (r.restart_required) _setRestartBanner(t("Saved. The engines need a restart to apply the new network settings.") +
+            ` <button class="btn-small" onclick="restartDaemon()">${t("Apply &amp; restart")}</button>`);
+    } catch (e) { result.textContent = t("Error: {msg}", { msg: e.message }); }
+}
+async function loadConfigEngineNetwork(refresh = false) {
     const box = document.getElementById("config-engine-network");
     if (!box) return;
     box.textContent = t("Loading…");
     try {
-        const [engines, measured, cfg] = await Promise.all([
-            api("/api/engines"), api("/api/network/engines?refresh=1"), api("/api/settings")
+        const [engines, measured, cfg, interfaces, mode] = await Promise.all([
+            api("/api/engines"), api("/api/network/engines" + (refresh ? "?refresh=1" : "")), api("/api/settings"),
+            api("/api/network/interfaces"), api("/api/network/mode")
         ]);
-        box.innerHTML = _configEngineNetworkMarkup(engines, measured.engines || [], cfg);
+        box.innerHTML = _configEngineNetworkMarkup(engines, measured.engines || [], cfg, interfaces.interfaces || [], !(mode.bind_interface && mode.bind_interface.supported === false), !!(mode.kill_switch && mode.kill_switch.armed));
     } catch (_) { box.textContent = t("Network status unavailable. Retry."); }
+}
+function openEngineCreation() {
+    const open = async () => {
+        _activateTabNow("nodes");
+        await showEngineForm();
+        document.getElementById("engine-form").scrollIntoView({ block: "center", behavior: "smooth" });
+        document.getElementById("en-id").focus();
+    };
+    const dirty = _settingsDirtyCount();
+    if (dirty > 0) _confirmLeaveSettings(dirty, open);
+    else open();
 }
 
 async function updateSettings() {

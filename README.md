@@ -10,7 +10,7 @@ Les tableaux ci-dessous décrivent les fonctionnalités de ce fork et ses contri
 | **DNS propre au moteur VPN** | Résolution des trackers par le DNS du tunnel associé au moteur. |
 | **Coupe-circuit par interface** | Liaison du moteur à son interface dédiée ; une coupure du tunnel ne doit pas provoquer un repli vers la connexion directe. |
 | **Connexions entrantes VPN** | Acheminement TCP et UDP vers le port du moteur ; réconciliation de la passerelle après recréation des conteneurs. [Installation, prérequis et limites](packaging/gluetun-gateway/README.md). |
-| **Diagnostic de sortie réseau** | Panneau Config par moteur : interface réellement liée, état réseau, IP de sortie mesurée et restriction de repli direct configurée. Le rôle Hoard est distingué du routage. |
+| **Diagnostic de sortie réseau** | Panneau Config par moteur : interface active, IP de sortie et restriction de repli direct ; choix de l’interface sur chaque ligne sans modifier le proxy, le DNS ni le coupe-circuit. Les changements nécessitent un redémarrage. Raccourci vers la création de moteurs Race/Hoard. |
 | **Clé API accessible dans la WebUI** | Dans Configuration → Compte, affichage à la demande et copie de la clé de la session connectée. Masquée par défaut et à la sortie du panneau ; copie compatible HTTP sur le LAN, y compris depuis les réglages avancés. |
 | **Identité client par moteur** | Choix Hydranos ou qBittorrent et version dans `/#config`, indépendamment pour chaque moteur local, y compris les moteurs supplémentaires. |
 | **Cohérence de l’identité annoncée** | Peer ID, User-Agent HTTP et version BEP 10 cohérents, y compris pour les magnets, webseeds et connexions entrantes/sortantes. Ce réglage ne transforme pas le protocole en qBittorrent. |
@@ -79,7 +79,7 @@ The destination folder is visible in the add form and must be supplied before up
 
 ## Adding torrents from the browser
 
-Drop one or more `.torrent` files anywhere on the WebUI to open **Add Torrent** with a local preview. Choose the **Destination engine** explicitly (Race, Hoard or an additional local engine such as VPN1), check the category and save path, then press **Add Torrent**. No file is uploaded on drop. All files in the selection go to that engine; its explicit choice takes priority over category placement. The same selector also applies to files chosen with the file picker, server paths and magnets. Remote nodes are not listed in this selector.
+Drop one or more `.torrent` files anywhere on the WebUI to open **Add Torrent** with a local preview. Keep **From category** to use the category placement (including targets, spread and remote nodes), or explicitly choose a local **Destination engine** to override it. Check the category and save path, then press **Add Torrent**. No file is uploaded on drop. When an engine is explicitly chosen, all files in the selection go to it; otherwise no engine is sent and the category controls placement. The same selector also applies to files chosen with the file picker, server paths and magnets. Remote nodes are not listed in this selector.
 
 ## What sets it apart
 
