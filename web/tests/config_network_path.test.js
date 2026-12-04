@@ -9,8 +9,8 @@ const text=render([{id:'VPN1',role:'hoard',bind_interface:'hgvpn1'},{id:'hoard',
 assert(text.includes('hgvpn1'));assert(text.includes('Direct fallback forbidden'));assert(text.includes('203.0.113.1'));assert(text.includes('Default interface'));assert(!text.includes('>ok<'));assert(text.includes('unknown'));
 assert(!render([{id:'test',role:'hoard',bind_interface:'<unsafe>'}],[],{}).includes('<unsafe>'));
 assert(html.indexOf('id="save-path"') < html.indexOf('<details class="add-advanced">'));
-assert(/id="save-path" required/.test(html));
-assert(src.indexOf('if (!pathInput.value.trim())') < src.indexOf('const savePath = document.getElementById("save-path").value;'));
+assert(!/id="save-path" required/.test(html));
+assert(src.indexOf('if (!pathInput.value.trim() &&') < src.indexOf('const savePath = document.getElementById("save-path").value;'));
 console.log('config network and visible destination: OK');
 
 const custom=render([{id:'custom-engine',role:'race',bind_interface:'vpn0'}],[{engine:'custom-engine',state:'ok',exit_ip:'203.0.113.8'}],{engine:[{name:'custom-engine',session:{bind_interface:'vpn1'}}]},[{name:'vpn0'},{name:'vpn1'}]);
