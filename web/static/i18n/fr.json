@@ -1615,5 +1615,14 @@
   "The chosen engine receives every selected torrent. Nothing is uploaded until you press Add.": "Le moteur choisi reçoit tous les torrents sélectionnés. Aucun fichier n’est envoyé avant de cliquer sur Ajouter.",
   "Sets the save path automatically. The destination engine chosen above takes priority.": "Définit automatiquement le dossier de destination. Le moteur choisi ci-dessus reste prioritaire.",
   "Advanced, override save path": "Options avancées : modifier le dossier de destination",
-  "Drop .torrent files to choose their destination": "Déposez les fichiers .torrent pour choisir leur destination"
+  "Drop .torrent files to choose their destination": "Déposez les fichiers .torrent pour choisir leur destination",
+  "Use this key to connect your applications to Hydranos.": "Utilisez cette clé pour connecter vos applications à Hydranos.",
+  "Show API key": "Afficher la clé API",
+  "Hide API key": "Masquer la clé API",
+  "Copy API key": "Copier la clé API",
+  "API key copied.": "Clé API copiée.",
+  "Could not copy the API key.": "Impossible de copier la clé API.",
+  "Sign in with the API key to copy it.": "Connectez-vous avec la clé API pour pouvoir la copier.",
+  "Copied": "Copié",
+  "Copying API key...": "Copie de la clé API en cours…"
 }
