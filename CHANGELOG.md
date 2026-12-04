@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Dépôt de fichiers `.torrent` sur toute la WebUI, aperçu local et choix explicite du moteur avant validation de l’ajout.
+
 - Passerelle Gluetun externe par moteur : contrôleur réseau isolé, DNS lié à l’interface, redirection TCP/UDP et reprise après recréation de Gluetun, sans seconde instance Hydranos.
 
 Fork Aerya — 2026-12-02
