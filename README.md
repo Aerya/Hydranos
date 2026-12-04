@@ -6,6 +6,7 @@ Basé sur [Hydranos de Kheopsian](https://github.com/Kheopsian/Hydranos). État 
 
 - **Passerelle vers un Gluetun existant, par moteur** : sans seconde instance VPN ni import de profil ; DNS du tunnel, isolation sans repli direct, port entrant TCP/UDP et réconciliation après recréation des conteneurs. Les autres moteurs peuvent rester en direct. [Installation et limites](packaging/gluetun-gateway/README.md) · [#188 refusée](https://github.com/Kheopsian/Hydranos/pull/188).
 - **Client spoofing par moteur** : identité Hydranos ou qBittorrent, version configurable, Peer ID/User-Agent/BEP 10 cohérents ; validation, identité active et application après redémarrage. Compatible avec `HYDRANOS_CLIENT_IDENTITY`, le réglage du moteur étant prioritaire. [Détails](docs/CLIENT-IDENTITY.md) · [#186 refusée](https://github.com/Kheopsian/Hydranos/pull/186).
+- **Alertes trackers lisibles** : compteurs « À corriger » et « Connexion » séparés, explications sur la page et au survol ; trackers masqués ou mis en sourdine exclus.
 - **Distribution et maintenance** : image `ghcr.io/aerya/hydranos:latest` AMD64/ARM64, installation et mises à jour depuis ce fork, [synchronisation amont tous les trois jours](docs/FORK-SYNC.md).
 
 **Également intégrés au projet d’origine**
@@ -68,6 +69,8 @@ The destination folder is visible in the add form. With a category selected, lea
 ## Adding torrents from the browser
 
 Drop one or more `.torrent` files anywhere on the WebUI to open **Add Torrent** with a local preview. Keep **From category** to use the category placement (including targets, spread and remote nodes), or explicitly choose a local **Destination engine** to override it. Check the category and save path, then press **Add Torrent**. No file is uploaded on drop. When an engine is explicitly chosen, all files in the selection go to it; otherwise no engine is sent and the category controls placement. The same selector also applies to files chosen with the file picker, server paths and magnets. Remote nodes are not listed in this selector.
+
+The Trackers tab separates **Action** alerts (passkey rejection or an IPv4/IPv6 discrepancy) from **Connection** warnings (reachability or rate limiting). Each badge counts distinct trackers, excluding hidden and muted hosts. The page explains the counts without requiring a hover: errors cover the last hour and address checks use the latest result. No badge appears when there are no alerts.
 
 ## What sets it apart
 
