@@ -8,6 +8,8 @@ Basé sur [Hydranos de Kheopsian](https://github.com/Kheopsian/Hydranos). État 
 - **Client spoofing par moteur** : identité Hydranos ou qBittorrent, version configurable, Peer ID/User-Agent/BEP 10 cohérents ; validation, identité active et application après redémarrage. Compatible avec `HYDRANOS_CLIENT_IDENTITY`, le réglage du moteur étant prioritaire. [Détails](docs/CLIENT-IDENTITY.md) · [#186 refusée](https://github.com/Kheopsian/Hydranos/pull/186).
 - **Distribution et maintenance** : image `ghcr.io/aerya/hydranos:latest` AMD64/ARM64, installation et mises à jour depuis ce fork, [synchronisation amont tous les trois jours](docs/FORK-SYNC.md).
 
+**Affichage des trackers** : annonces et présence dans les pairs distinguées ; présence non confirmée en état neutre ; noms réels des moteurs et courbes séparées, y compris pour les moteurs personnalisés.
+
 **Également intégrés au projet d’origine**
 
 - **Glisser-déposer de torrents** : aperçu local, aucun envoi avant confirmation, placement selon la catégorie ou moteur local explicite ; dossier facultatif avec catégorie, requis sans catégorie. Même sélection de moteur pour fichiers, chemins serveur et magnets. [#190](https://github.com/Kheopsian/Hydranos/pull/190).
@@ -43,6 +45,8 @@ Same machine, ~290,000 torrents, four clients ([method and caveats](docs/scale-2
 <!-- GIF: scrolling the 100k-row list -->
 
 Configuration shows each engine’s active interface and exit IP, with an interface selector and Save button on its row. Saving affects only that engine’s interface, preserves proxy/DNS/kill-switch policy and requires a restart to change its running route. A shortcut opens the engine creation form (name and Race/Hoard role) under Nodes. Names come from the engine list, never a fixed VPN name.
+
+The Trackers page distinguishes a successful announce from presence in the returned peer list: “presence unconfirmed” is neutral, because trackers may omit the requesting peer. Tracker statistics and chart legends show actual engine names, with a separate upload series for each engine (including custom engines).
 
 ## Quick start
 

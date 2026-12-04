@@ -1652,5 +1652,9 @@
   "different folders (including links)": "dossiers distincts (liens inclus)",
   "groups sharing the same files": "groupes partageant les mêmes fichiers",
   "cross-seed torrents in these groups": "torrents cross-seed dans ces groupes",
-  "groups awaiting file measurements": "groupes en attente de mesure des fichiers"
+  "groups awaiting file measurements": "groupes en attente de mesure des fichiers",
+  "announce OK": "annonce OK",
+  "presence unconfirmed": "présence non confirmée",
+  "The tracker did not confirm our address in its peer list. It may omit the requesting peer; this does not prove a seeding problem.": "Le tracker n’a pas confirmé notre adresse dans sa liste de pairs. Il peut exclure le demandeur de sa réponse ; cela ne prouve pas un problème de partage.",
+  "Our address in the tracker's peer list": "Notre adresse dans la liste des pairs du tracker"
 }
