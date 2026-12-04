@@ -1602,5 +1602,13 @@
   "Current announce URL": "URL d’annonce actuelle",
   "New announce URL": "Nouvelle URL d’annonce",
   "Enter two valid announce URLs.": "Saisissez deux URL d’annonce valides.",
-  "Only the exact source URL is replaced. Other trackers and tiers are preserved. Torrents without this URL are reported as failures and remain unchanged.": "Seule l’URL source exacte est remplacée. Les autres trackers et leurs niveaux sont conservés. Les torrents sans cette URL sont signalés en échec et restent inchangés."
+  "Only the exact source URL is replaced. Other trackers and tiers are preserved. Torrents without this URL are reported as failures and remain unchanged.": "Seule l’URL source exacte est remplacée. Les autres trackers et leurs niveaux sont conservés. Les torrents sans cette URL sont signalés en échec et restent inchangés.",
+  "Use this key to connect your applications to Hydranos.": "Utilisez cette clé pour connecter vos applications à Hydranos.",
+  "Show API key": "Afficher la clé API",
+  "Hide API key": "Masquer la clé API",
+  "Copy API key": "Copier la clé API",
+  "API key copied.": "Clé API copiée.",
+  "Could not copy the API key.": "Impossible de copier la clé API.",
+  "Sign in with the API key to copy it.": "Connectez-vous avec la clé API pour pouvoir la copier.",
+  "Copied": "Copié"
 }
