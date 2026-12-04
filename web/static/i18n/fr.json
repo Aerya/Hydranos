@@ -1591,5 +1591,16 @@
   "Client version": "Version du client",
   "Choose Hydranos or a qBittorrent identity independently for each engine. Changes apply after restarting the daemon.": "Choisissez Hydranos ou une identité qBittorrent pour chaque moteur. Les changements prennent effet après le redémarrage du daemon.",
   "Use a stable version X.Y.Z with one digit per component.": "Utilisez une version stable X.Y.Z avec un chiffre par composante.",
-  "Identity saved. Restart the daemon to apply it; running torrents resume on boot.": "Identité enregistrée. Redémarrez le daemon pour l’appliquer ; les torrents en cours reprendront au démarrage."
+  "Identity saved. Restart the daemon to apply it; running torrents resume on boot.": "Identité enregistrée. Redémarrez le daemon pour l’appliquer ; les torrents en cours reprendront au démarrage.",
+  "Right-click a torrent for actions. Ctrl+A selects all torrents matching the current filters.": "Clic droit sur un torrent pour les actions. Ctrl+A sélectionne tous les torrents correspondant aux filtres actuels.",
+  "Copy passkey ›": "Copier la passkey ›",
+  "Edit announce URL": "Modifier l’URL d’annonce",
+  "No passkey found in the announce URLs.": "Aucune passkey reconnue dans les URL d’annonce.",
+  "Passkey copied.": "Passkey copiée.",
+  "Could not copy the passkey.": "Impossible de copier la passkey.",
+  "Replace announce URL": "Remplacer l’URL d’annonce",
+  "Current announce URL": "URL d’annonce actuelle",
+  "New announce URL": "Nouvelle URL d’annonce",
+  "Enter two valid announce URLs.": "Saisissez deux URL d’annonce valides.",
+  "Only the exact source URL is replaced. Other trackers and tiers are preserved. Torrents without this URL are reported as failures and remain unchanged.": "Seule l’URL source exacte est remplacée. Les autres trackers et leurs niveaux sont conservés. Les torrents sans cette URL sont signalés en échec et restent inchangés."
 }
