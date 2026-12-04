@@ -2,14 +2,37 @@
 
 Ce fork est basé sur [Hydranos, créé par Kheopsian](https://github.com/Kheopsian/Hydranos). Voici les ajouts propres à cette version par rapport au projet d’origine :
 
-| Ajout du fork | Ce que cela apporte |
+Les tableaux ci-dessous recensent les modifications fonctionnelles développées dans le fork et les contributions proposées au projet d’origine. Une contribution en attente n’est pas présentée comme déjà disponible. Au 4 décembre 2026, la navigation et les fiches par moteur, les actions de trackers au clic droit et le remplacement en lot sont sur les branches de développement ; leur présence ici ne signifie pas encore leur intégration à `main` ou à l’image `latest`. Les détails réseau les plus récents suivent également la branche de passerelle.
+
+| Fonctionnalité développée dans le fork | Comportement |
 | --- | --- |
-| **Navigation et fiches par moteur** | Sous-onglets Hoard par moteur, noms lisibles, sélection limitée au moteur choisi et fiches détaillées attachées à la bonne session. Rappel du clic droit et de Ctrl+A dans les listes. Copie de la passkey et édition des URL d’annonce depuis le clic droit. |
-| **Gluetun par moteur, dans une seule instance** | Un moteur peut utiliser le tunnel Gluetun existant via une interface dédiée, avec son DNS et ses connexions entrantes TCP/UDP, tandis que les autres restent en direct. [Installation et limites](packaging/gluetun-gateway/README.md). |
-| **Client spoofing par moteur** | Dans `/#config`, choisir indépendamment pour chaque moteur local l’identité Hydranos ou qBittorrent et sa version. Le réglage est enregistré et appliqué après un redémarrage propre ; l’identité active reste visible. [Options et configuration](docs/CLIENT-IDENTITY.md). |
-| **Actualisation des ajouts externes** | Les torrents ajoutés par l’API compatible qBittorrent, PornScout ou cross-seed apparaissent automatiquement dans les listes Race et Hoard, sans recharger la page. |
-| **Images et mises à jour du fork** | Image Docker dédiée `ghcr.io/aerya/hydranos:latest`, publiée pour AMD64 et ARM64 depuis `main`. Les outils d’installation et de mise à jour du fork pointent vers `Aerya/Hydranos`. |
-| **Synchronisation automatique avec le projet d’origine** | Tous les trois jours, les nouveautés de `Kheopsian/Hydranos:main` sont fusionnées après vérification, en conservant les modifications du fork. Un conflit ou un échec des contrôles arrête la publication. [Fonctionnement et lancement manuel](docs/FORK-SYNC.md). |
+| **Connexion Gluetun indépendante par moteur** | Réutilisation d’un conteneur Gluetun existant, sans créer un second VPN ni importer son profil dans Hydranos. Les autres moteurs peuvent rester en connexion directe. |
+| **DNS propre au moteur VPN** | Résolution des trackers par le DNS du tunnel associé au moteur. |
+| **Coupe-circuit par interface** | Liaison du moteur à son interface dédiée ; une coupure du tunnel ne doit pas provoquer un repli vers la connexion directe. |
+| **Connexions entrantes VPN** | Acheminement TCP et UDP vers le port du moteur ; réconciliation de la passerelle après recréation des conteneurs. [Installation, prérequis et limites](packaging/gluetun-gateway/README.md). |
+| **Diagnostic de sortie réseau** | Vérification de la sortie des moteurs liés à une interface et des moteurs explicitement directs. |
+| **Identité client par moteur** | Choix Hydranos ou qBittorrent et version dans `/#config`, indépendamment pour chaque moteur local, y compris les moteurs supplémentaires. |
+| **Cohérence de l’identité annoncée** | Peer ID, User-Agent HTTP et version BEP 10 cohérents, y compris pour les magnets, webseeds et connexions entrantes/sortantes. Ce réglage ne transforme pas le protocole en qBittorrent. |
+| **Enregistrement et application de l’identité** | Validation des valeurs, affichage de l’identité active et du redémarrage nécessaire, application après arrêt propre. Compatibilité avec `HYDRANOS_CLIENT_IDENTITY`, avec priorité au réglage explicite du moteur. [Détails](docs/CLIENT-IDENTITY.md). |
+| **Navigation Hoard par moteur** | Sous-onglets pour tous les torrents ou un moteur précis ; noms lisibles sans le préfixe interne `local-`. |
+| **Sélection et compteurs par moteur** | Filtrage côté serveur, sélection limitée au moteur choisi, remise à zéro lors du changement de sous-onglet, compteurs et événements attachés au bon moteur. |
+| **Fiches torrent par moteur** | Détails, fichiers, trackers, erreurs d’annonce et identité annoncée lus dans la session sélectionnée, même si le même torrent existe dans plusieurs moteurs. |
+| **Raccourcis visibles** | Indication du clic droit et de Ctrl+A dans les listes Race et Hoard. |
+| **Copie de passkey** | Menu clic droit avec choix du tracker ; extraction depuis les paramètres reconnus ou le chemin d’annonce, sans afficher la clé dans le menu. Copie également disponible en HTTP sur le LAN. |
+| **Édition d’annonce individuelle** | Ouverture de l’éditeur depuis le clic droit ; lecture et écriture dans le moteur sélectionné, conservation des niveaux de trackers et persistance dans le fichier torrent. |
+| **Remplacement d’annonce en lot** | Remplacement d’une URL exacte sur plusieurs torrents sélectionnés, y compris une sélection filtrée avec Ctrl+A. Les autres URL et niveaux sont préservés ; progression, annulation et bilan par torrent. Une URL source absente est signalée sans modifier le torrent. |
+| **Actualisation après ajout externe** | Les ajouts via l’API compatible qBittorrent, PornScout ou cross-seed apparaissent sans F5. Relecture de la liste filtrée et récupération après saturation du relais d’événements. Également intégré à l’amont : [PR #187](https://github.com/Kheopsian/Hydranos/pull/187). |
+| **Distribution du fork** | Image `ghcr.io/aerya/hydranos:latest` pour AMD64 et ARM64, publication depuis `main`, installation et mise à jour dirigées vers `Aerya/Hydranos`. |
+| **Synchronisation avec l’amont** | Vérification tous les trois jours, fusion automatique des nouveautés compatibles, conservation des ajouts du fork ; un conflit ou un échec des contrôles arrête la publication. [Fonctionnement](docs/FORK-SYNC.md). |
+
+| Autres contributions proposées depuis ce fork | État vérifié le 4 décembre 2026 |
+| --- | --- |
+| **Bilan des doublons et cross-seed** : distinguer les fichiers reliés par hardlinks des copies qui occupent réellement plusieurs fois l’espace. | [PR #182](https://github.com/Kheopsian/Hydranos/pull/182) ouverte, non intégrée à cette branche. |
+| **Page d’accueil configurable** : choisir notamment `/#hoard` après connexion. | [PR #183](https://github.com/Kheopsian/Hydranos/pull/183) ouverte, non intégrée à cette branche. |
+| **Lisibilité des fiches Daylight** : correction du contraste des panneaux de détail. | [PR #184](https://github.com/Kheopsian/Hydranos/pull/184) intégrée au projet d’origine ; disponible dans le fork une fois les commits amont synchronisés. |
+| **uTP et familles d’adresses** : ne pas tenter une connexion IPv6 avec une socket IPv4. | [PR #185](https://github.com/Kheopsian/Hydranos/pull/185) ouverte, non intégrée à cette branche. |
+
+La passerelle Gluetun et les améliorations de navigation sont aussi proposées en amont : [PR #188](https://github.com/Kheopsian/Hydranos/pull/188) et [PR #189](https://github.com/Kheopsian/Hydranos/pull/189). L’identité client reste une modification du fork ; la [proposition amont #186](https://github.com/Kheopsian/Hydranos/pull/186) a été fermée sans fusion.
 
 Pour installer cette version avec les exemples Docker ci-dessous, utilisez **`ghcr.io/aerya/hydranos:latest`** à la place de l’image `ghcr.io/kheopsian/hydranos`. Le tag `latest` du fork suit sa branche `main`.
 
