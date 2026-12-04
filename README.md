@@ -2,7 +2,7 @@
 
 Ce fork est basé sur [Hydranos, créé par Kheopsian](https://github.com/Kheopsian/Hydranos). Voici les ajouts propres à cette version par rapport au projet d’origine :
 
-Les tableaux ci-dessous recensent les modifications fonctionnelles développées dans le fork et les contributions proposées au projet d’origine. Une contribution en attente n’est pas présentée comme déjà disponible. Au 4 décembre 2026, la navigation et les fiches par moteur, les actions de trackers au clic droit et le remplacement en lot sont sur les branches de développement ; leur présence ici ne signifie pas encore leur intégration à `main` ou à l’image `latest`. Les détails réseau les plus récents suivent également la branche de passerelle.
+Les tableaux ci-dessous décrivent les fonctionnalités de ce fork et ses contributions au projet d’origine.
 
 | Fonctionnalité développée dans le fork | Comportement |
 | --- | --- |
@@ -15,6 +15,7 @@ Les tableaux ci-dessous recensent les modifications fonctionnelles développées
 | **Identité client par moteur** | Choix Hydranos ou qBittorrent et version dans `/#config`, indépendamment pour chaque moteur local, y compris les moteurs supplémentaires. |
 | **Cohérence de l’identité annoncée** | Peer ID, User-Agent HTTP et version BEP 10 cohérents, y compris pour les magnets, webseeds et connexions entrantes/sortantes. Ce réglage ne transforme pas le protocole en qBittorrent. |
 | **Enregistrement et application de l’identité** | Validation des valeurs, affichage de l’identité active et du redémarrage nécessaire, application après arrêt propre. Compatibilité avec `HYDRANOS_CLIENT_IDENTITY`, avec priorité au réglage explicite du moteur. [Détails](docs/CLIENT-IDENTITY.md). |
+| **Ajout par glisser-déposer** | Dépôt d’un ou plusieurs `.torrent` sur toute la WebUI ; aperçu local et choix obligatoire du moteur de destination (Race, Hoard, VPN1 ou autre moteur local). Aucun envoi avant validation. |
 | **Navigation Hoard par moteur** | Sous-onglets pour tous les torrents ou un moteur précis ; noms lisibles sans le préfixe interne `local-`. |
 | **Sélection et compteurs par moteur** | Filtrage côté serveur, sélection limitée au moteur choisi, remise à zéro lors du changement de sous-onglet, compteurs et événements attachés au bon moteur. |
 | **Fiches torrent par moteur** | Détails, fichiers, trackers, erreurs d’annonce et identité annoncée lus dans la session sélectionnée, même si le même torrent existe dans plusieurs moteurs. |
@@ -73,6 +74,10 @@ Pin a release tag (`:v4.7.0`) instead if you want to choose when you upgrade, an
 - Scripts talk to the API with the key kept in `config/default.toml`, sent as `X-Api-Key` ([`docs/API.md`](docs/API.md)).
 - Bare metal: unpack the Linux tarball (amd64 or arm64) from the [releases](https://github.com/Kheopsian/Hydranos/releases) and run `sudo ./install.sh` (systemd, see [`packaging/install.sh`](packaging/install.sh)). Windows: the zip from the same page, see [`packaging/README-windows.md`](packaging/README-windows.md).
 - Full walkthrough: [Installation & First Run](https://github.com/Kheopsian/Hydranos/wiki/Installation-and-First-Run).
+
+## Adding torrents from the browser
+
+Drop one or more `.torrent` files anywhere on the WebUI to open **Add Torrent** with a local preview. Choose the **Destination engine** explicitly (Race, Hoard or an additional local engine such as VPN1), check the category and save path, then press **Add Torrent**. No file is uploaded on drop. All files in the selection go to that engine; its explicit choice takes priority over category placement. The same selector also applies to files chosen with the file picker, server paths and magnets. Remote nodes are not listed in this selector.
 
 ## What sets it apart
 
