@@ -1644,5 +1644,13 @@
   "Select the interface used by each engine. External VPNs must already be configured on the host. Saving preserves proxy, DNS and kill-switch settings; choosing the default interface does not authorize direct traffic.": "Choisissez l’interface de chaque moteur. Les VPN externes doivent déjà être configurés sur l’hôte. L’enregistrement conserve le proxy, le DNS et le coupe-circuit ; choisir l’interface par défaut n’autorise pas le trafic direct.",
   "From category": "Selon la catégorie",
   "By default, the category controls placement. Choosing an engine overrides it for every selected torrent. Nothing is uploaded until you press Add.": "Par défaut, la catégorie détermine le placement. Choisir un moteur le remplace pour tous les torrents sélectionnés. Aucun fichier n’est envoyé avant de cliquer sur Ajouter.",
-  "Optional with a category; otherwise enter a path": "Facultatif avec une catégorie ; sinon, saisir un chemin"
+  "Optional with a category; otherwise enter a path": "Facultatif avec une catégorie ; sinon, saisir un chemin",
+  "Landing page": "Page d’accueil",
+  "Page opened when no visible tab is specified in the URL. Saved in this browser only.": "Page ouverte lorsqu’aucun onglet visible n’est indiqué dans l’URL. Choix enregistré uniquement dans ce navigateur.",
+  "Seed only": "Partage seul",
+  "Every torrent added into this category from now on is born seed-only: it serves the pieces it verifiably holds and never downloads, even if it is added started. Torrents already in the category are not changed. An incomplete seed-only torrent is not credited by many private trackers, and stays incomplete until the flag is cleared.": "Tout torrent ajouté dans cette catégorie à partir de maintenant naît en partage seul : il sert les pièces qu'il possède et vérifiées, et ne télécharge jamais, même ajouté démarré. Les torrents déjà dans la catégorie ne changent pas. Un torrent en partage seul incomplet n'est pas crédité par beaucoup de trackers privés et reste incomplet tant que l'option n'est pas retirée.",
+  "different folders (including links)": "dossiers distincts (liens inclus)",
+  "groups sharing the same files": "groupes partageant les mêmes fichiers",
+  "cross-seed torrents in these groups": "torrents cross-seed dans ces groupes",
+  "groups awaiting file measurements": "groupes en attente de mesure des fichiers"
 }

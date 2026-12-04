@@ -7,15 +7,16 @@ Basé sur [Hydranos de Kheopsian](https://github.com/Kheopsian/Hydranos). État 
 - **Passerelle vers un Gluetun existant, par moteur** : sans seconde instance VPN ni import de profil ; DNS du tunnel, isolation sans repli direct, port entrant TCP/UDP et réconciliation après recréation des conteneurs. Les autres moteurs peuvent rester en direct. [Installation et limites](packaging/gluetun-gateway/README.md) · [#188 refusée](https://github.com/Kheopsian/Hydranos/pull/188).
 - **Client spoofing par moteur** : identité Hydranos ou qBittorrent, version configurable, Peer ID/User-Agent/BEP 10 cohérents ; validation, identité active et application après redémarrage. Compatible avec `HYDRANOS_CLIENT_IDENTITY`, le réglage du moteur étant prioritaire. [Détails](docs/CLIENT-IDENTITY.md) · [#186 refusée](https://github.com/Kheopsian/Hydranos/pull/186).
 - **Distribution et maintenance** : image `ghcr.io/aerya/hydranos:latest` AMD64/ARM64, installation et mises à jour depuis ce fork, [synchronisation amont tous les trois jours](docs/FORK-SYNC.md).
-- **Glisser-déposer de torrents — proposé en amont, pas encore intégré** : aperçu local, aucun envoi avant confirmation, placement selon la catégorie ou moteur local explicite ; dossier facultatif avec catégorie, requis sans catégorie. Même sélection de moteur pour fichiers, chemins serveur et magnets. [#190 ouverte](https://github.com/Kheopsian/Hydranos/pull/190).
 
 **Également intégrés au projet d’origine**
+
+- **Glisser-déposer de torrents** : aperçu local, aucun envoi avant confirmation, placement selon la catégorie ou moteur local explicite ; dossier facultatif avec catégorie, requis sans catégorie. Même sélection de moteur pour fichiers, chemins serveur et magnets. [#190](https://github.com/Kheopsian/Hydranos/pull/190).
 
 - **Navigation et fiches par moteur** : sous-onglets Hoard, noms lisibles, sélection/compteurs/événements isolés, détails/fichiers/trackers/erreurs du bon moteur ; aide clic droit et Ctrl+A. **Trackers** : copie de passkey, modification d’annonce individuelle ou en lot, conservation des autres URL et niveaux, progression/annulation/bilan. [#189](https://github.com/Kheopsian/Hydranos/pull/189).
 - **Actualisation sans F5 après ajout externe** : API qBittorrent, PornScout, cross-seed ; listes filtrées et récupération du flux d’événements. [#187](https://github.com/Kheopsian/Hydranos/pull/187).
 - **Clé API dans Config → Compte** : afficher/masquer/copier, copie compatible HTTP et attente du presse-papiers bornée. [#191](https://github.com/Kheopsian/Hydranos/pull/191) · [#192](https://github.com/Kheopsian/Hydranos/pull/192).
 - **Réseau par moteur dans Config** : interface active, IP de sortie, coupe-circuit effectif, actualisation sur demande ; sélection compacte de l’interface avec validation et redémarrage, sans changer proxy/DNS/protections ; raccourci de création Race/Hoard. [#193](https://github.com/Kheopsian/Hydranos/pull/193).
-- **Fusionnés en amont, encore à synchroniser dans `main` de ce fork** : [doublons physiques et hardlinks cross-seed #182](https://github.com/Kheopsian/Hydranos/pull/182), [page d’accueil configurable #183](https://github.com/Kheopsian/Hydranos/pull/183), [contraste des fiches Daylight #184](https://github.com/Kheopsian/Hydranos/pull/184), [correction uTP IPv4/IPv6 #185](https://github.com/Kheopsian/Hydranos/pull/185).
+- **Autres améliorations présentes dans les deux projets** : [doublons physiques et hardlinks cross-seed #182](https://github.com/Kheopsian/Hydranos/pull/182), [page d’accueil configurable #183](https://github.com/Kheopsian/Hydranos/pull/183), [contraste des fiches Daylight #184](https://github.com/Kheopsian/Hydranos/pull/184), [correction uTP IPv4/IPv6 #185](https://github.com/Kheopsian/Hydranos/pull/185).
 
 Ces statuts concernent le code des branches, pas les images publiées ou déployées. La passerelle externe #188 est propre au fork ; Hydranos possède aussi ses propres fonctions VPN/Gluetun.
 
@@ -29,6 +30,8 @@ La présentation et la documentation du projet d’origine sont conservées ci-d
 
 **Seed over a million torrents from one box.** Hydranos is a self-hosted BitTorrent client built for that scale on a single machine, with a live web UI, a native REST API and a qBittorrent-compatible API, so your `*arr` / autobrr / cross-seed setup keeps working unchanged.
 
+In production it seeds 1.05 million torrents from one process in 6.6 GiB of memory, announcing faster than the catalogue needs ([measured, with what is late and why](docs/scale-1m.md)).
+
 Same machine, ~290,000 torrents, four clients ([method and caveats](docs/scale-290k.md): single runs, read them as orders of magnitude; Hydranos measured on 4.2):
 
 | | Hydranos 4.2 | Transmission 4.1.3 | qBittorrent 5.2.3 | rtorrent 0.16.24 |
@@ -38,6 +41,8 @@ Same machine, ~290,000 torrents, four clients ([method and caveats](docs/scale-2
 | Announces/s | 146-155 | 13.6 default, 61 raised | ~15 default, 86 raised | ~4-12 |
 
 <!-- GIF: scrolling the 100k-row list -->
+
+Configuration shows each engine’s active interface and exit IP, with an interface selector and Save button on its row. Saving affects only that engine’s interface, preserves proxy/DNS/kill-switch policy and requires a restart to change its running route. A shortcut opens the engine creation form (name and Race/Hoard role) under Nodes. Names come from the engine list, never a fixed VPN name.
 
 ## Quick start
 
@@ -58,7 +63,7 @@ Pin a release tag (`:v4.7.0`) instead if you want to choose when you upgrade, an
 - Bare metal: unpack the Linux tarball (amd64 or arm64) from the [releases](https://github.com/Kheopsian/Hydranos/releases) and run `sudo ./install.sh` (systemd, see [`packaging/install.sh`](packaging/install.sh)). Windows: the zip from the same page, see [`packaging/README-windows.md`](packaging/README-windows.md).
 - Full walkthrough: [Installation & First Run](https://github.com/Kheopsian/Hydranos/wiki/Installation-and-First-Run).
 
-The destination folder is visible in the add form and must be supplied before upload, either manually or by choosing a category with a save path. Choosing an engine alone does not choose a folder.
+The destination folder is visible in the add form. With a category selected, leave it empty to let the server use the category path or each destination node’s own folder; an explicit path overrides that choice. Without a category, a folder is required before upload. Choosing an engine alone does not choose a folder.
 
 ## Adding torrents from the browser
 

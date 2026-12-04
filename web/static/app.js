@@ -272,9 +272,25 @@ function hiddenTabs() {
     }
 }
 
+// Only visible navigation destinations can be used as a landing page.
+function landingPage(hash = "") {
+    const hidden = hiddenTabs();
+    const available = Array.from(document.querySelectorAll("nav .tab"))
+        .map(tab => tab.dataset.tab).filter(id => !hidden.includes(id));
+    const requested = hash.replace(/^#/, "");
+    if (available.includes(requested)) return requested;
+    const saved = localStorage.getItem("hydra_landing_page");
+    return available.includes(saved) ? saved : "overview";
+}
+
+function chooseLandingPage(id) {
+    localStorage.setItem("hydra_landing_page", landingPage("#" + id));
+}
+
 function setHiddenTabs(list) {
     localStorage.setItem("hydra_hidden_tabs", JSON.stringify(list.filter(x => !UNHIDEABLE_TABS.includes(x))));
     applyHiddenTabs();
+    renderPersonalisation();
 }
 
 function applyHiddenTabs() {
@@ -306,6 +322,19 @@ function renderPersonalisation() {
                 </span>
                 <span class="theme-name">${esc(th.name)}</span>
             </button>`).join("");
+    }
+
+    const landing = document.getElementById("perso-landing");
+    if (landing) {
+        const hidden = hiddenTabs();
+        landing.innerHTML = Array.from(document.querySelectorAll("nav .tab"))
+            .filter(tab => !hidden.includes(tab.dataset.tab))
+            .map(tab => {
+                const label = Array.from(tab.childNodes).filter(n => n.nodeType === Node.TEXT_NODE)
+                    .map(n => n.nodeValue).join("").trim() || tab.dataset.tab;
+                return `<option value="${esc(tab.dataset.tab)}">${esc(label)}</option>`;
+            }).join("");
+        landing.value = landingPage();
     }
 
     const tabBox = document.getElementById("perso-tabs");
@@ -351,6 +380,7 @@ function toggleTabVisible(input) {
 function resetPersonalisation() {
     localStorage.removeItem("hydra_theme");
     localStorage.removeItem("hydra_hidden_tabs");
+    localStorage.removeItem("hydra_landing_page");
     applyTheme(DEFAULT_THEME);
     applyHiddenTabs();
     renderPersonalisation();
@@ -1326,8 +1356,7 @@ window.addEventListener("DOMContentLoaded", () => {
     // Before the hash is honoured: a bookmark pointing at a hidden tab has to
     // land somewhere visible, and applyHiddenTabs is what decides that.
     applyHiddenTabs();
-    const _hashTab = window.location.hash.replace("#", "");
-    if (!_hashTab || !document.getElementById("tab-" + _hashTab)) return;
+    const _hashTab = landingPage(window.location.hash);
     activateTab(_hashTab);
     // Start the list request HERE, in parallel with the startup overlay, rather
     // than after it fades. The overlay, its 750 ms fade-out and the first poll
@@ -3441,7 +3470,7 @@ function _renderEngineTabs(engines) {
     const html = choices.map(e => `<button class="btn-small${e.id === _hoardEngine ? " btn-accent" : ""}" role="tab" aria-selected="${e.id === _hoardEngine}" data-engine="${esc(e.id)}" onclick="_selectHoardEngine(this.dataset.engine)">${esc(e.label)}</button>`).join(" ");
     if (box.innerHTML !== html) box.innerHTML = html;
     const strip = document.querySelector("#tab-hoard .engine-stats");
-    if (strip) strip.style.display = _hoardEngine === "hoard" ? "" : "none";
+    if (strip) strip.style.display = !_hoardEngine || _hoardEngine === "hoard" ? "" : "none";
     const summary = document.getElementById("hoard-engine-summary");
     const shown = _hoardEngineList.filter(e => !_hoardEngine || e.id === _hoardEngine);
     if (summary) summary.textContent = `${shown.reduce((n,e) => n + (e.torrents ?? e.stats?.torrents ?? 0), 0)} ${t("Torrents")} · ${t("Upload")}: ${formatSpeed(shown.reduce((n,e) => n + (e.stats?.upload_rate || 0), 0))} · ${t("Download")}: ${formatSpeed(shown.reduce((n,e) => n + (e.stats?.download_rate || 0), 0))}`;
@@ -4455,7 +4484,8 @@ async function openNode(name) {
 }
 
 function _hoardMatches(t, search, skip) {
-    if (_hoardEngine && t.agent !== "local-" + _hoardEngine) return false;
+    const agent = !t.agent || t.agent === "local" ? "local-hoard" : t.agent;
+    if (_hoardEngine && agent !== "local-" + _hoardEngine) return false;
     if (skip !== "search" && search && !_searchMatches(t, search)) return false;
     if (skip !== "cat") {
         const cv = t.category || "__none__";
@@ -5376,7 +5406,7 @@ async function _sendToEngineSelected(nodeName, engine, then) {
     _hideCtxMenu();
     // The daemon reads each torrent's category from its store: the far side
     // routes by category, and one it does not know would land it in the wrong tier.
-    const j = await _runSelection("handoff", { node: nodeName, engine: engine, then: then }, t("Send to engine"));
+    const j = await _runSelection("handoff", { node: nodeName, engine: engine || undefined, then: then }, t("Send to engine"));
     if (!j) return;
     const sent = (j.tally && j.tally.ok) || 0;
     const target = nodeName + "-" + engine;
@@ -6886,6 +6916,8 @@ function _catFillForm(allCats, name) {
     _populateGraduateSelect(allCats, cat ? cat.graduate_to : "", name);
     const tr = document.getElementById("cat-transit");
     if (tr) tr.checked = !!(cat && cat.transit);
+    const so = document.getElementById("cat-seed-only");
+    if (so) so.checked = !!(cat && cat.seed_only);
     _catTargets = Array.isArray(cat && cat.targets) ? cat.targets.map(String) : [];
     const sp = document.getElementById("cat-spread");
     // An absent key is "no setting": the category stays on its mode's engine.
@@ -7023,6 +7055,8 @@ function _catBuildPayload(stored, f) {
     const out = Object.assign({}, stored || null, {
         name: f.name, save_path: f.save_path, mode: f.mode,
         graduate_to: f.graduate_to, transit: f.transit,
+        // Always sent, false when unset: the PUT merges into the stored entry.
+        seed_only: !!f.seed_only,
     });
     // Always sent, empty when unset: the server merges a PUT into the stored
     // entry, so a key left out would keep the old spread. It drops [], "" and
@@ -7331,6 +7365,7 @@ async function saveCategory() {
         }
         const payload = _catBuildPayload(_editingCategory ? _editingCategoryStored : null,
             { name, save_path, mode, graduate_to, transit,
+              seed_only: document.getElementById("cat-seed-only").checked,
               targets: _catPruneTargets(_catTargets, _catChoices, mode),
               spread: document.getElementById("cat-spread").value, reserve_bytes });
         if (_editingCategory) {
@@ -9209,7 +9244,9 @@ function _applyActiveChanged(d) {
 const _HOARD_STATE_FACETS = ["all", "active", "tracker_error", "torrent_error", "pinned", "check_waiting", "state"];
 function _applyFacets(f) {
     if (f) _libFacets = f;
-    if (_hoardEngine || _hoardEngineList.length > 1) return;
+    // The stream counts the whole fleet, so it remains valid on All.
+    // A named engine gets its own facets from its scoped page.
+    if (_hoardEngine) return;
     if (!f || !_hoardFacets || !_hoardOnlyStateFilter()) return;
     if (_hoardStateFilter === "") _hoardFacets = f;
     else for (const k of _HOARD_STATE_FACETS) if (k in f) _hoardFacets[k] = f[k];
@@ -10093,13 +10130,16 @@ async function loadDedup() {
             box.innerHTML = '<span class="sr-desc">' + t("No duplicated payload found.") + "</span>";
             return;
         }
-        // Separate locations are the ones actually costing disk: a group whose
-        // members share a save path already shares its bytes.
+        // Locations alone say nothing about physical copies: cross-seed uses hardlinks.
         box.innerHTML =
             '<div class="dedup-grid">' +
             '<div><span class="dd-n">' + d.groups + '</span><span class="dd-l">' + t("groups of identical payload") + "</span></div>" +
             '<div><span class="dd-n">' + d.torrents + '</span><span class="dd-l">' + t("torrents in them") + "</span></div>" +
-            '<div><span class="dd-n">' + d.groups_separate_location + '</span><span class="dd-l">' + t("stored in more than one place") + "</span></div>" +
+            '<div><span class="dd-n">' + d.groups_separate_location + '</span><span class="dd-l">' + t("different folders (including links)") + "</span></div>" +
+            (d.groups_shared_files === undefined ? "" :
+                '<div><span class="dd-n">' + d.groups_shared_files + '</span><span class="dd-l">' + t("groups sharing the same files") + '</span></div>' +
+                '<div><span class="dd-n">' + d.cross_seed_torrents + '</span><span class="dd-l">' + t("cross-seed torrents in these groups") + '</span></div>' +
+                '<div><span class="dd-n">' + d.groups_unmeasured + '</span><span class="dd-l">' + t("groups awaiting file measurements") + '</span></div>') +
             "</div>";
     } catch (e) {
         box.innerHTML = '<span class="sr-desc">' + t("Could not read the content index.") + "</span>";

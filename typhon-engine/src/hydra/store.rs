@@ -67,6 +67,14 @@ pub struct Node {
     pub added_at: i64,
 }
 
+/// A member of an identical-payload group, with background file measurements.
+pub struct DuplicateMember {
+    pub save_path: String,
+    pub category: String,
+    pub tags: Vec<String>,
+    pub stats: Option<Vec<u8>>,
+}
+
 /// One torrent's hardlink measurement, as the link scanner writes it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LinkRow {
@@ -1621,6 +1629,7 @@ impl Store {
             .is_ok();
         self.conn.execute_batch(SCHEMA)?;
         self.ensure_cover_index()?;
+        self.ensure_drain_history_columns()?;
         self.ensure_nodes_table()?;
         self.ensure_enrol_table()?;
         self.ensure_workflows_table()?;
@@ -2078,6 +2087,33 @@ impl Store {
             self.conn.execute_batch(
                 "ALTER TABLE magnets ADD COLUMN options TEXT NOT NULL DEFAULT '';",
             )?;
+        }
+        Ok(())
+    }
+
+    /// What fired a drain pass and what it declared it deleted, beside the
+    /// measured disk delta: `alloc_pct` is the allocation the pass triggered on
+    /// (`before_pct` is occupancy), `deleted_bytes` the declared sizes of the
+    /// torrents it deleted. Without them a pass that deleted 229 torrents while
+    /// downloads wrote reads as "0 B freed, 19% full", a drain that ran for no
+    /// reason.
+    ///
+    /// Additive: a rollback opens the same database and never reads them, and
+    /// the rows written before show 0.
+    fn ensure_drain_history_columns(&self) -> anyhow::Result<()> {
+        for (column, ddl) in [
+            ("alloc_pct", "REAL NOT NULL DEFAULT 0"),
+            ("deleted_bytes", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            let has = self
+                .conn
+                .prepare("SELECT 1 FROM pragma_table_info('drain_history') WHERE name = ?1")?
+                .exists([column])?;
+            if !has {
+                self.conn.execute_batch(&format!(
+                    "ALTER TABLE drain_history ADD COLUMN {column} {ddl};"
+                ))?;
+            }
         }
         Ok(())
     }
@@ -3511,11 +3547,24 @@ impl Store {
         graduated: i64,
         stuck: i64,
         freed: i64,
+        alloc_pct: f64,
+        deleted_bytes: i64,
     ) -> anyhow::Result<()> {
         self.conn.execute(
-            "INSERT INTO drain_history (at, volume, before_pct, after_pct, deleted, graduated, stuck, freed)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            rusqlite::params![at, volume, before_pct, after_pct, deleted, graduated, stuck, freed],
+            "INSERT INTO drain_history (at, volume, before_pct, after_pct, deleted, graduated, stuck, freed, alloc_pct, deleted_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![
+                at,
+                volume,
+                before_pct,
+                after_pct,
+                deleted,
+                graduated,
+                stuck,
+                freed,
+                alloc_pct,
+                deleted_bytes
+            ],
         )?;
         Ok(())
     }
@@ -3531,7 +3580,8 @@ impl Store {
 
     pub fn drain_history(&self, limit: i64) -> anyhow::Result<Vec<serde_json::Value>> {
         let mut stmt = self.conn.prepare(
-            "SELECT at, volume, before_pct, after_pct, deleted, graduated, stuck, freed
+            "SELECT at, volume, before_pct, after_pct, deleted, graduated, stuck, freed,
+                    alloc_pct, deleted_bytes
              FROM drain_history ORDER BY at DESC LIMIT ?1",
         )?;
         let rows = stmt
@@ -3552,6 +3602,11 @@ impl Store {
                     "removed_count": deleted + graduated,
                     "stuck": row.get::<_, i64>(6)?,
                     "freed": row.get::<_, i64>(7)?,
+                    // What fired the pass (`before_pct` is occupancy), and the
+                    // declared size of what it deleted: `freed` is the disk
+                    // delta, and downloads writing during the pass hide it.
+                    "alloc_pct": crate::row::num_json(Self::pct2(row.get::<_, f64>(8)?)),
+                    "deleted_bytes": row.get::<_, i64>(9)?,
                 }))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -5224,40 +5279,41 @@ impl Store {
         Ok(done)
     }
 
-    /// Groups of torrents that hold the same payload, with their save paths.
-    ///
-    /// The caller decides what counts as waste: a group whose members share a
-    /// location already shares its bytes, and only differing locations cost
-    /// disk.
-    pub fn content_duplicate_groups(&self) -> anyhow::Result<Vec<Vec<(String, String, String)>>> {
+    /// Identical payloads, with cached physical file identities when measured
+    /// under the current path. No filesystem walk on an API request.
+    pub fn content_duplicate_groups(&self) -> anyhow::Result<Vec<Vec<DuplicateMember>>> {
         let mut q = self.conn.prepare(
-            "SELECT c.content_key, t.info_hash, t.session, t.save_path
+            "SELECT c.content_key, t.save_path, t.category, t.tags, l.stats
                FROM content_index c
                JOIN torrents t ON t.info_hash = c.info_hash AND t.session = c.session
+               LEFT JOIN link_index l ON l.info_hash = t.info_hash AND l.session = t.session
+                    AND l.save_path = t.save_path AND l.measured_at >= unixepoch() - ?1
               WHERE c.content_key IN (
                     SELECT content_key FROM content_index
                      GROUP BY content_key HAVING COUNT(DISTINCT info_hash) > 1)
               ORDER BY c.content_key",
         )?;
-        let rows = q
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut out: Vec<Vec<(String, String, String)>> = Vec::new();
+        let max_age = crate::linkscan::REFRESH_SECS + crate::linkscan::WALK_SLACK_SECS;
+        let rows = q.query_map([max_age], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                DuplicateMember {
+                    save_path: r.get(1)?,
+                    category: r.get(2)?,
+                    tags: split_tags(&r.get::<_, String>(3)?),
+                    stats: r.get(4)?,
+                },
+            ))
+        })?;
+        let mut out: Vec<Vec<DuplicateMember>> = Vec::new();
         let mut cur = String::new();
-        for (key, ih, sess, sp) in rows {
+        for row in rows {
+            let (key, member) = row?;
             if key != cur {
                 cur = key;
                 out.push(Vec::new());
             }
-            out.last_mut().unwrap().push((ih, sess, sp));
+            out.last_mut().unwrap().push(member);
         }
         Ok(out)
     }
@@ -7386,9 +7442,9 @@ mod jobs_nodes_drain_tests {
     #[test]
     fn a_drain_pass_is_recorded_and_comes_back_newest_first() {
         let s = store();
-        s.record_drain(100, "/mnt/race", 95.0, 80.0, 3, 1, 0, 1 << 30)
+        s.record_drain(100, "/mnt/race", 95.0, 80.0, 3, 1, 0, 1 << 30, 0.0, 0)
             .unwrap();
-        s.record_drain(200, "/mnt/race", 92.0, 79.0, 2, 0, 1, 1 << 29)
+        s.record_drain(200, "/mnt/race", 92.0, 79.0, 2, 0, 1, 1 << 29, 0.0, 0)
             .unwrap();
         let hist = s.drain_history(10).unwrap();
         assert_eq!(hist.len(), 2);
@@ -7403,7 +7459,7 @@ mod jobs_nodes_drain_tests {
     #[test]
     fn a_drain_pass_counts_graduations_as_removals_too() {
         let s = store();
-        s.record_drain(100, "/mnt/race", 95.0, 80.0, 3, 2, 1, 1 << 30)
+        s.record_drain(100, "/mnt/race", 95.0, 80.0, 3, 2, 1, 1 << 30, 0.0, 0)
             .unwrap();
         let hist = s.drain_history(1).unwrap();
         assert_eq!(hist[0]["deleted"].as_i64(), Some(3));
@@ -7416,11 +7472,35 @@ mod jobs_nodes_drain_tests {
         assert_eq!(hist[0]["stuck"].as_i64(), Some(1));
     }
 
+    /// A store written before the history carried `alloc_pct` and
+    /// `deleted_bytes` gets both columns on open, its old rows reading 0.
+    #[test]
+    fn an_older_drain_history_gains_its_trigger_columns() {
+        let s = store();
+        s.record_drain(100, "/mnt/race", 95.0, 80.0, 3, 1, 0, 1 << 30, 0.0, 0)
+            .unwrap();
+        s.conn
+            .execute_batch(
+                "ALTER TABLE drain_history DROP COLUMN alloc_pct;
+                 ALTER TABLE drain_history DROP COLUMN deleted_bytes;",
+            )
+            .unwrap();
+        s.ensure_drain_history_columns().unwrap();
+        s.ensure_drain_history_columns().unwrap();
+        s.record_drain(200, "/mnt/race", 10.0, 9.0, 1, 0, 0, 0, 95.5, 4096)
+            .unwrap();
+        let hist = s.drain_history(10).unwrap();
+        assert_eq!(hist[0]["alloc_pct"].as_f64(), Some(95.5));
+        assert_eq!(hist[0]["deleted_bytes"].as_i64(), Some(4096));
+        assert_eq!(hist[1]["alloc_pct"].as_f64(), Some(0.0), "an old row");
+        assert_eq!(hist[1]["deleted_bytes"].as_i64(), Some(0));
+    }
+
     #[test]
     fn the_drain_history_is_bounded_by_its_limit() {
         let s = store();
         for at in 0..5 {
-            s.record_drain(at, "/mnt/race", 90.0, 80.0, 1, 0, 0, 1)
+            s.record_drain(at, "/mnt/race", 90.0, 80.0, 1, 0, 0, 1, 0.0, 0)
                 .unwrap();
         }
         assert_eq!(s.drain_history(2).unwrap().len(), 2);
@@ -8711,5 +8791,56 @@ mod tag_overflow_tests {
         let t0 = f.tag_bits_of(vec!["t0".to_string()]);
         assert_ne!(t0 & f.tag_bit_exclude("t0"), 0);
         assert_eq!(keep & f.tag_bit_exclude("t0"), 0);
+    }
+}
+
+#[cfg(test)]
+mod duplicate_measurement_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_groups_keep_cross_seed_metadata_and_only_current_measurements() {
+        let s = Store::open_in_memory().unwrap();
+        s.ensure_content_index().unwrap();
+        s.ensure_link_index().unwrap();
+        for (hash, path, tags) in [
+            ("a", "/data/original", ""),
+            ("b", "/data/links", r#"["cross-seed"],noHL"#),
+        ] {
+            s.conn.execute("INSERT INTO torrents (info_hash,session,torrent,save_path,category,tags) VALUES (?1,'hoard',x'00',?2,'cross-seed-link',?3)", rusqlite::params![hash,path,tags]).unwrap();
+            s.conn.execute("INSERT INTO content_index (info_hash,session,content_key) VALUES (?1,'hoard','payload')", [hash]).unwrap();
+            s.conn.execute("INSERT INTO link_index (info_hash,session,save_path,measured_at,files,missing,stats) VALUES (?1,'hoard',?2,unixepoch(),1,0,x'01')", rusqlite::params![hash,path]).unwrap();
+        }
+        let groups = s.content_duplicate_groups().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].len(), 2);
+        assert!(groups[0].iter().all(|m| m.stats.is_some()));
+        assert!(groups[0].iter().any(|m| m.tags == ["cross-seed", "noHL"]));
+        // A scanner walk can pass 24 h before it reaches these files again.
+        // Keep the measurements during its slack window, not just one day.
+        s.conn
+            .execute(
+                "UPDATE link_index SET measured_at=unixepoch()-?1",
+                [crate::linkscan::REFRESH_SECS + crate::linkscan::WALK_SLACK_SECS / 2],
+            )
+            .unwrap();
+        assert!(s.content_duplicate_groups().unwrap()[0]
+            .iter()
+            .all(|m| m.stats.is_some()));
+        s.conn
+            .execute(
+                "UPDATE link_index SET save_path='/old' WHERE info_hash='a'",
+                [],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "UPDATE link_index SET measured_at=unixepoch()-?1 WHERE info_hash='b'",
+                [crate::linkscan::REFRESH_SECS + crate::linkscan::WALK_SLACK_SECS + 60],
+            )
+            .unwrap();
+        assert!(s.content_duplicate_groups().unwrap()[0]
+            .iter()
+            .all(|m| m.stats.is_none()));
     }
 }

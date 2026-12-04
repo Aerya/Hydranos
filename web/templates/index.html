@@ -691,6 +691,10 @@
                             <label><input type="checkbox" id="cat-transit"> Transit area</label>
                             <div class="sr-desc">For a category things graduate INTO. A torrent that arrives here is deleted once its tracker&#39;s minimum seed time is paid. Leave it off and this is a library: torrents that graduate here stay for good.</div>
                         </div>
+                        <div class="form-group" id="cat-seed-only-wrap" style="grid-column:1/-1">
+                            <label><input type="checkbox" id="cat-seed-only"> Seed only</label>
+                            <div class="sr-desc">Every torrent added into this category from now on is born seed-only: it serves the pieces it verifiably holds and never downloads, even if it is added started. Torrents already in the category are not changed. An incomplete seed-only torrent is not credited by many private trackers, and stays incomplete until the flag is cleared.</div>
+                        </div>
                         <div class="form-group" id="cat-graduate-wrap" style="grid-column:1/-1;display:none">
                             <label>Graduate to (hoard category)</label>
                             <select id="cat-graduate-to"><option value="">- none (no graduation) -</option></select>
@@ -1348,6 +1352,12 @@
                     <div id="perso-themes" class="theme-grid"></div>
 
                     <div class="perso-head">
+                        <label class="sr-key" for="perso-landing">Landing page</label>
+                        <span class="sr-desc">Page opened when no visible tab is specified in the URL. Saved in this browser only.</span>
+                    </div>
+                    <select id="perso-landing" onchange="chooseLandingPage(this.value)"></select>
+
+                    <div class="perso-head">
                         <span class="sr-key">Tabs</span>
                         <span class="sr-desc">Untick a tab to take it out of the bar. It hides the link, not the feature: nothing stops working and no endpoint closes. Overview and Config always stay, because Config is the way back here.</span>
                     </div>
@@ -1926,7 +1936,7 @@
     </div>
 
     <script src="/static/i18n.js?v=1.0.1"></script>
-    <script src="/static/app.js?v=1.6.135-review-1"></script>
+    <script src="/static/app.js?v=1.6.136-fork-sync"></script>
 <div id="torrent-drop-overlay" aria-hidden="true"><span>Drop .torrent files to choose their destination</span></div>
 </body>
 </html>
