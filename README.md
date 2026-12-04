@@ -10,7 +10,7 @@ Les tableaux ci-dessous décrivent les fonctionnalités de ce fork et ses contri
 | **DNS propre au moteur VPN** | Résolution des trackers par le DNS du tunnel associé au moteur. |
 | **Coupe-circuit par interface** | Liaison du moteur à son interface dédiée ; une coupure du tunnel ne doit pas provoquer un repli vers la connexion directe. |
 | **Connexions entrantes VPN** | Acheminement TCP et UDP vers le port du moteur ; réconciliation de la passerelle après recréation des conteneurs. [Installation, prérequis et limites](packaging/gluetun-gateway/README.md). |
-| **Diagnostic de sortie réseau** | Vérification de la sortie des moteurs liés à une interface et des moteurs explicitement directs. |
+| **Diagnostic de sortie réseau** | Panneau Config par moteur : interface réellement liée, état réseau, IP de sortie mesurée et restriction de repli direct configurée. Le rôle Hoard est distingué du routage. |
 | **Clé API accessible dans la WebUI** | Dans Configuration → Compte, affichage à la demande et copie de la clé de la session connectée. Masquée par défaut et à la sortie du panneau ; copie compatible HTTP sur le LAN, y compris depuis les réglages avancés. |
 | **Identité client par moteur** | Choix Hydranos ou qBittorrent et version dans `/#config`, indépendamment pour chaque moteur local, y compris les moteurs supplémentaires. |
 | **Cohérence de l’identité annoncée** | Peer ID, User-Agent HTTP et version BEP 10 cohérents, y compris pour les magnets, webseeds et connexions entrantes/sortantes. Ce réglage ne transforme pas le protocole en qBittorrent. |
@@ -74,6 +74,8 @@ Pin a release tag (`:v4.7.0`) instead if you want to choose when you upgrade, an
 - Scripts talk to the API with the key kept in `config/default.toml`, sent as `X-Api-Key` ([`docs/API.md`](docs/API.md)).
 - Bare metal: unpack the Linux tarball (amd64 or arm64) from the [releases](https://github.com/Kheopsian/Hydranos/releases) and run `sudo ./install.sh` (systemd, see [`packaging/install.sh`](packaging/install.sh)). Windows: the zip from the same page, see [`packaging/README-windows.md`](packaging/README-windows.md).
 - Full walkthrough: [Installation & First Run](https://github.com/Kheopsian/Hydranos/wiki/Installation-and-First-Run).
+
+The destination folder is visible in the add form and must be supplied before upload, either manually or by choosing a category with a save path. Choosing an engine alone does not choose a folder.
 
 ## Adding torrents from the browser
 

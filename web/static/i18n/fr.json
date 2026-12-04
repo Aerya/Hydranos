@@ -1624,5 +1624,16 @@
   "Could not copy the API key.": "Impossible de copier la clé API.",
   "Sign in with the API key to copy it.": "Connectez-vous avec la clé API pour pouvoir la copier.",
   "Copied": "Copié",
-  "Copying API key...": "Copie de la clé API en cours…"
+  "Copying API key...": "Copie de la clé API en cours…",
+  "Destination folder": "Dossier de destination",
+  "Choosing an engine does not choose a folder. Enter a path inside the container, or select a category that provides one.": "Choisir un moteur ne définit pas le dossier. Saisissez un chemin vu par le conteneur, ou choisissez une catégorie qui en fournit un.",
+  "Advanced options": "Options avancées",
+  "Network per engine": "Réseau par moteur",
+  "Race and Hoard describe torrent management, not whether a VPN is used. The interface below is the running engine's binding.": "Race et Hoard désignent la gestion des torrents, pas la présence d’un VPN. L’interface indiquée est celle du moteur en cours d’exécution.",
+  "Refresh network status": "Actualiser l’état réseau",
+  "Dedicated interface: {iface}": "Interface dédiée : {iface}",
+  "No dedicated interface; see network routing settings.": "Sans interface dédiée ; voir les réglages de routage réseau.",
+  "Direct fallback forbidden (configuration)": "Repli direct interdit (configuration)",
+  "Network status unavailable. Retry.": "État réseau indisponible. Réessayez.",
+  "Choose a destination folder before adding.": "Choisissez un dossier de destination avant l’ajout."
 }
