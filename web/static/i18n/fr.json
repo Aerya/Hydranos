@@ -1592,5 +1592,10 @@
   "Choose Hydranos or a qBittorrent identity independently for each engine. Changes apply after restarting the daemon.": "Choisissez Hydranos ou une identité qBittorrent pour chaque moteur. Les changements prennent effet après le redémarrage du daemon.",
   "Use a stable version X.Y.Z with one digit per component.": "Utilisez une version stable X.Y.Z avec un chiffre par composante.",
   "Identity saved. Restart the daemon to apply it; running torrents resume on boot.": "Identité enregistrée. Redémarrez le daemon pour l’appliquer ; les torrents en cours reprendront au démarrage.",
-  "Right-click a torrent for actions. Ctrl+A selects all torrents matching the current filters.": "Clic droit sur un torrent pour les actions. Ctrl+A sélectionne tous les torrents correspondant aux filtres actuels."
+  "Right-click a torrent for actions. Ctrl+A selects all torrents matching the current filters.": "Clic droit sur un torrent pour les actions. Ctrl+A sélectionne tous les torrents correspondant aux filtres actuels.",
+  "Copy passkey ›": "Copier la passkey ›",
+  "Edit announce URL": "Modifier l’URL d’annonce",
+  "No passkey found in the announce URLs.": "Aucune passkey reconnue dans les URL d’annonce.",
+  "Passkey copied.": "Passkey copiée.",
+  "Could not copy the passkey.": "Impossible de copier la passkey."
 }
