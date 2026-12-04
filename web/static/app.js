@@ -6497,7 +6497,7 @@ async function refreshAddEngines() {
         const engines = await api("/api/engines");
         if (request !== _addEnginesRequest) return;
         const selected = select.value;
-        select.innerHTML = `<option value="">${esc(t("Choose an engine"))}</option>` +
+        select.innerHTML = `<option value="">${esc(t("From category"))}</option>` +
             engines.map(e => `<option value="${esc(e.id)}">${esc(e.id)} (${esc(e.role)})</option>`).join("");
         select.value = engines.some(e => e.id === selected) ? selected : "";
         document.getElementById("add-engine-error").textContent = engines.length ? "" : t("No engine available.");
@@ -6577,7 +6577,7 @@ document.getElementById("add-torrent-form").addEventListener("submit", async (e)
     const btn = document.getElementById("add-btn");
     const target = document.getElementById("torrent-engine");
     const engine = target.value;
-    if (!engine || target.disabled) {
+    if (target.disabled) {
         hydraNotify(t("Choose an engine before adding."));
         target.focus();
         return;
@@ -6609,7 +6609,7 @@ document.getElementById("add-torrent-form").addEventListener("submit", async (e)
                 // Upload simple
                 const formData = new FormData();
                 formData.append("file", files[0]);
-                formData.append("engine", engine);
+                if (engine) formData.append("engine", engine);
                 formData.append("save_path", savePath);
                 if (category) formData.append("category", category);
                 const ov = _addOverrides();
@@ -6633,7 +6633,7 @@ document.getElementById("add-torrent-form").addEventListener("submit", async (e)
                     try {
                         const formData = new FormData();
                         formData.append("file", files[i]);
-                        formData.append("engine", engine);
+                        if (engine) formData.append("engine", engine);
                         formData.append("save_path", savePath);
                         if (category) formData.append("category", category);
                         const ov = _addOverrides();
@@ -6672,7 +6672,7 @@ document.getElementById("add-torrent-form").addEventListener("submit", async (e)
             // Path or magnet mode
             const ov = _addOverrides();
             const body = {
-                engine: engine,
+                engine: engine || undefined,
                 save_path: document.getElementById("save-path").value,
                 category: category || undefined,
                 create_subfolder: ov.create_subfolder,
@@ -9801,7 +9801,7 @@ async function saveClientIdentity(engine, i) {
     } catch (e) { result.textContent = t("Error: {msg}", { msg: e.message }); }
 }
 
-function _configEngineNetworkMarkup(engines, measured, cfg, interfaces = [], supported = true) {
+function _configEngineNetworkMarkup(engines, measured, cfg, interfaces = [], supported = true, killSwitchArmed = false) {
     return engines.map((e, i) => {
         const probe = measured.find(p => p.engine === e.id) || {};
         const extra = (cfg.engine || []).find(x => x.name === e.id);
@@ -9809,7 +9809,7 @@ function _configEngineNetworkMarkup(engines, measured, cfg, interfaces = [], sup
         const configured = session.bind_interface || "";
         const names = [...new Set([configured, ...interfaces.map(n => n.name)].filter(Boolean))];
         const options = ["", ...names].map(n => `<option value="${esc(n)}"${n === configured ? " selected" : ""}>${esc(n || t("Default interface"))}</option>`).join("");
-        const policy = session.allow_direct === false ? t("Direct fallback forbidden (configuration)") : "";
+        const policy = killSwitchArmed && session.allow_direct !== true ? t("Direct fallback forbidden (configuration)") : "";
         const pending = configured !== (e.bind_interface || "");
         const status = probe.state === "ok" && probe.exit_ip ? "" : `<span class="sr-desc">${esc(_netStateWord(probe.state || "unknown"))}</span>`;
         return `<div class="settings-row" style="flex-wrap:wrap;gap:12px">
@@ -9838,16 +9838,16 @@ async function saveConfigEngineNetwork(engine, index) {
             ` <button class="btn-small" onclick="restartDaemon()">${t("Apply &amp; restart")}</button>`);
     } catch (e) { result.textContent = t("Error: {msg}", { msg: e.message }); }
 }
-async function loadConfigEngineNetwork() {
+async function loadConfigEngineNetwork(refresh = false) {
     const box = document.getElementById("config-engine-network");
     if (!box) return;
     box.textContent = t("Loading…");
     try {
         const [engines, measured, cfg, interfaces, mode] = await Promise.all([
-            api("/api/engines"), api("/api/network/engines?refresh=1"), api("/api/settings"),
+            api("/api/engines"), api("/api/network/engines" + (refresh ? "?refresh=1" : "")), api("/api/settings"),
             api("/api/network/interfaces"), api("/api/network/mode")
         ]);
-        box.innerHTML = _configEngineNetworkMarkup(engines, measured.engines || [], cfg, interfaces.interfaces || [], !(mode.bind_interface && mode.bind_interface.supported === false));
+        box.innerHTML = _configEngineNetworkMarkup(engines, measured.engines || [], cfg, interfaces.interfaces || [], !(mode.bind_interface && mode.bind_interface.supported === false), !!(mode.kill_switch && mode.kill_switch.armed));
     } catch (_) { box.textContent = t("Network status unavailable. Retry."); }
 }
 function openEngineCreation() {
