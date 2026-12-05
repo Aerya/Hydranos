@@ -8,6 +8,10 @@ Basé sur [Hydranos de Kheopsian](https://github.com/Kheopsian/Hydranos). État 
 - **Client spoofing par moteur** : identité Hydranos ou qBittorrent, version configurable, Peer ID/User-Agent/BEP 10 cohérents ; validation, identité active et application après redémarrage. Compatible avec `HYDRANOS_CLIENT_IDENTITY`, le réglage du moteur étant prioritaire. [Détails](docs/CLIENT-IDENTITY.md) · [#186 refusée](https://github.com/Kheopsian/Hydranos/pull/186).
 - **Distribution et maintenance** : image `ghcr.io/aerya/hydranos:latest` AMD64/ARM64, installation et mises à jour depuis ce fork, [synchronisation amont tous les trois jours](docs/FORK-SYNC.md).
 
+**Contribution I2P proposée en amont**
+
+- **Moteurs Race/Hoard dédiés I2P** : routeur externe via SAM 3.1, annonces et pairs avec la même destination, création depuis la WebUI, refus des connexions classiques et des transferts locaux entre les deux réseaux. Support expérimental, testé avec un pont simulé ; interopérabilité réelle Java I2P/i2pd encore à vérifier. [Configuration et limites](docs/I2P.md).
+
 **Également intégrés au projet d’origine**
 
 - **Statuts et statistiques trackers** : présence non confirmée en état neutre, noms réels des moteurs et courbes séparées sans écrasement des valeurs des moteurs personnalisés. [#194](https://github.com/Kheopsian/Hydranos/pull/194).
