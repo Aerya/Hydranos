@@ -1,6 +1,6 @@
 # Hydranos — fork Aerya
 
-Basé sur [Hydranos de Kheopsian](https://github.com/Kheopsian/Hydranos). État vérifié le 4 décembre 2026.
+Basé sur [Hydranos de Kheopsian](https://github.com/Kheopsian/Hydranos). État vérifié le 5 décembre 2026.
 
 **Uniquement dans ce fork**
 
@@ -10,7 +10,7 @@ Basé sur [Hydranos de Kheopsian](https://github.com/Kheopsian/Hydranos). État 
 
 **Contribution I2P proposée en amont**
 
-- **Moteurs Race/Hoard dédiés I2P** : routeur externe via SAM 3.1, annonces et pairs avec la même destination, création depuis la WebUI, refus des connexions classiques et des transferts locaux entre les deux réseaux. Support expérimental, testé avec un pont simulé ; interopérabilité réelle Java I2P/i2pd encore à vérifier. [Configuration et limites](docs/I2P.md).
+- **Moteurs Race/Hoard dédiés I2P** : routeur externe via SAM 3.1, annonces et pairs avec la même destination, création depuis la WebUI, refus des connexions classiques et des transferts locaux entre les deux réseaux. Support expérimental, testé avec un pont simulé ; interopérabilité réelle Java I2P/i2pd encore à vérifier. [Configuration et limites](docs/I2P.md) · [PR amont #197](https://github.com/Kheopsian/Hydranos/pull/197).
 
 **Également intégrés au projet d’origine**
 
