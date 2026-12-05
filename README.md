@@ -1,12 +1,16 @@
 # Hydranos — fork Aerya
 
-Basé sur [Hydranos de Kheopsian](https://github.com/Kheopsian/Hydranos). État vérifié le 4 décembre 2026.
+Basé sur [Hydranos de Kheopsian](https://github.com/Kheopsian/Hydranos). État vérifié le 5 décembre 2026.
 
 **Uniquement dans ce fork**
 
 - **Passerelle vers un Gluetun existant, par moteur** : sans seconde instance VPN ni import de profil ; DNS du tunnel, isolation sans repli direct, port entrant TCP/UDP et réconciliation après recréation des conteneurs. Les autres moteurs peuvent rester en direct. [Installation et limites](packaging/gluetun-gateway/README.md) · [#188 refusée](https://github.com/Kheopsian/Hydranos/pull/188).
 - **Client spoofing par moteur** : identité Hydranos ou qBittorrent, version configurable, Peer ID/User-Agent/BEP 10 cohérents ; validation, identité active et application après redémarrage. Compatible avec `HYDRANOS_CLIENT_IDENTITY`, le réglage du moteur étant prioritaire. [Détails](docs/CLIENT-IDENTITY.md) · [#186 refusée](https://github.com/Kheopsian/Hydranos/pull/186).
 - **Distribution et maintenance** : image `ghcr.io/aerya/hydranos:latest` AMD64/ARM64, installation et mises à jour depuis ce fork, [synchronisation amont tous les trois jours](docs/FORK-SYNC.md).
+
+**Contribution I2P proposée en amont**
+
+- **Moteurs Race/Hoard dédiés I2P** : routeur externe via SAM 3.1, annonces et pairs avec la même destination, création depuis la WebUI, refus des connexions classiques et des transferts locaux entre les deux réseaux. Support expérimental, testé avec un pont simulé ; interopérabilité réelle Java I2P/i2pd encore à vérifier. [Configuration et limites](docs/I2P.md) · [PR amont #197](https://github.com/Kheopsian/Hydranos/pull/197).
 
 **Également intégrés au projet d’origine**
 

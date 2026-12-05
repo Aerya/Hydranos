@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Moteurs Race/Hoard I2P via un routeur SAM externe : création depuis la WebUI, annonces et pairs I2P, refus du repli direct et séparation des moteurs classiques. Support expérimental, interopérabilité réseau réelle à vérifier ; voir `docs/I2P.md`.
+
 - Dépôt de fichiers `.torrent` sur toute la WebUI, aperçu local et choix explicite du moteur avant validation de l’ajout.
 
 - Passerelle Gluetun externe par moteur : contrôleur réseau isolé, DNS lié à l’interface, redirection TCP/UDP et reprise après recréation de Gluetun, sans seconde instance Hydranos.
