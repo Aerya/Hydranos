@@ -4762,11 +4762,22 @@ body.torrent-dragging #torrent-drop-overlay { display: flex; }
 .notices-box .notice p { margin-bottom: 0; }
 .notices-box .notice-warning { border-left-color: var(--accent-orange, #c87f0a); }
 
-.header-storage { position: relative; font-size: 12px; }
-.header-storage summary { cursor: pointer; display: flex; flex-direction: column; align-items: flex-end; }
-.header-storage .stat-value { font-size: 12px; white-space: nowrap; }
-.storage-volumes { position: absolute; top: 100%; right: 0; z-index: 100; background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 12px; min-width: 260px; max-width: min(460px, 85vw); overflow-wrap: anywhere; box-shadow: 0 8px 24px #0005; }
-.storage-volumes > div + div { margin-top: 12px; }
+.header-storage { font-size: 12px; }
+#header-storage-value { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+.storage-chip { display: inline-flex; align-items: center; gap: 7px; color: var(--accent-green, #90ce91); background: transparent; border: 0; cursor: pointer; font: inherit; padding: 3px; }
+.storage-chip.storage-warning { color: #d7ad52; }
+.storage-chip.storage-full { color: #e77c7c; }
+.storage-name { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.storage-meter { width: 40px; height: 5px; background: #80808040; border-radius: 4px; overflow: hidden; flex-shrink: 0; }
+.storage-meter > span { display: block; height: 100%; background: currentColor; }
+#storage-dialog { color: var(--text-primary); background: var(--card-bg, #152030); border: 1px solid var(--border); border-radius: 10px; padding: 24px; width: min(520px, 85vw); max-height: 80vh; overflow-y: auto; margin: auto; }
+#storage-dialog::backdrop { background: #0009; }
+#storage-dialog p { line-height: 1.5; }
+.storage-volume { border-top: 1px solid var(--border); padding: 12px 0; overflow-wrap: anywhere; }
+.storage-setting { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 10px 0; }
+.storage-setting > span { max-width: 250px; overflow-wrap: anywhere; }
+.storage-setting input[type=text] { width: 240px; min-width: 140px; max-width: 100%; }
+
 #trackers-table th button { background: none; border: 0; color: inherit; font: inherit; cursor: pointer; padding: 0; }
 #trackers-table th[aria-sort="ascending"] button::after { content: " ▲"; }
 #trackers-table th[aria-sort="descending"] button::after { content: " ▼"; }
