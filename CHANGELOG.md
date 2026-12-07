@@ -1,6 +1,7 @@
 ## Unreleased
 
 - Affichage des capacités physiques par volume de données dans le bandeau, avec regroupement des bind mounts et état indisponible explicite.
+- Classement des erreurs de tracker sur le message réel, sans interpréter les mots et numéros contenus dans son URL d’annonce.
 - Tri mémorisé des colonnes trackers et alertes de connexion détaillées par moteur, avec priorité de gravité indépendante de l'ordre des moteurs.
 - Correction du filtrage du bridge Docker interne dans la passerelle Gluetun ; test isolé reproduisant le blocage, la coupure du VPN et la recréation de Gluetun.
 
