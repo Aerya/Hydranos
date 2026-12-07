@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Synchronisation amont 4.12.0 et mise à jour de `serde_json` vers 1.0.157 (RUSTSEC-2026-0649).
+
 - Moteurs Race/Hoard I2P via un routeur SAM externe : création depuis la WebUI, annonces et pairs I2P, refus du repli direct et séparation des moteurs classiques. Support expérimental, interopérabilité réseau réelle à vérifier ; voir `docs/I2P.md`.
 
 - Dépôt de fichiers `.torrent` sur toute la WebUI, aperçu local et choix explicite du moteur avant validation de l’ajout.

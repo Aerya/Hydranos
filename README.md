@@ -2,6 +2,8 @@
 
 Basé sur [Hydranos de Kheopsian](https://github.com/Kheopsian/Hydranos). Synchronisé avec la branche amont `main` le 7 décembre 2026 (Hydranos 4.12.0).
 
+La synchronisation inclut `serde_json` 1.0.157, qui corrige RUSTSEC-2026-0649.
+
 **Uniquement dans ce fork**
 
 - **Passerelle vers un Gluetun existant, par moteur** : sans seconde instance VPN ni import de profil ; DNS du tunnel, isolation sans repli direct, port entrant TCP/UDP et réconciliation après recréation des conteneurs. Les autres moteurs peuvent rester en direct. [Installation et limites](packaging/gluetun-gateway/README.md) · [#188 refusée](https://github.com/Kheopsian/Hydranos/pull/188).
