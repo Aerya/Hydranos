@@ -1679,5 +1679,13 @@
   "I2P trackers and peers only; no Internet IP probe or direct fallback.": "Trackers et pairs I2P uniquement, sans test d'IP Internet ni repli direct.",
   "Before you go on": "Avant de continuer",
   "Download folders are not limited": "Les dossiers de téléchargement ne sont pas limités",
-  "The API may name any folder except the configuration folder. Set [daemon] download_roots in the configuration file to limit the folders torrents can be added to, moved to and listed from (this protects your media library).": "L’API peut nommer n’importe quel dossier sauf celui de la configuration. Posez [daemon] download_roots dans le fichier de configuration pour limiter les dossiers où l’on peut ajouter, déplacer et lister des torrents (cela protège votre médiathèque)."
+  "The API may name any folder except the configuration folder. Set [daemon] download_roots in the configuration file to limit the folders torrents can be added to, moved to and listed from (this protects your media library).": "L’API peut nommer n’importe quel dossier sauf celui de la configuration. Posez [daemon] download_roots dans le fichier de configuration pour limiter les dossiers où l’on peut ajouter, déplacer et lister des torrents (cela protège votre médiathèque).",
+  "{used} used / {free} free": "{used} occupés / {free} libres",
+  "{n} volumes": "{n} volumes",
+  "No data volume": "Aucun volume de données",
+  "Capacity": "Capacité",
+  "Unavailable": "Indisponible",
+  "connection warning": "alerte de connexion",
+  "no recent alert": "aucune alerte récente",
+  "Connection warnings concern the named engine and errors in the last hour. A tracker can work on another engine; this is not a torrent file error.": "Les alertes de connexion concernent le moteur indiqué et les erreurs de la dernière heure. Un tracker peut fonctionner sur un autre moteur ; ce n'est pas une erreur des fichiers du torrent."
 }

@@ -522,3 +522,7 @@ These were stubs up to 4.3.1: they returned a success-shaped answer and did noth
 ```
 
 `i2p_sam` doit contenir une adresse IP numérique et un port non nul ; `bind_interface` ne peut pas être combiné avec ce champ lors de la création. La réponse conserve `restart_required: true`. `GET /api/engines` ajoute `network` (`standard` ou `i2p`), `i2p_sam` et `i2p_connected`. Ce dernier décrit la session SAM, sans prouver un transfert I2P réel. Le port configuré n'ouvre aucun port BitTorrent classique pour un moteur I2P. [Configuration et limites](I2P.md).
+
+### Volumes de stockage
+
+`GET /api/storage/volumes` (authentification habituelle) retourne `{"volumes":[{"paths":["/data","/downloads"],"available":true,"used":0,"total":0,"free":0}]}`. Les valeurs sont des octets physiques du système de fichiers, indépendants des quotas du drain ; `free` désigne la place disponible pour le processus, hors blocs réservés. Les chemins des torrents de tous les moteurs, des catégories et de `daemon.download_roots` sont regroupés par identité de volume. Deux bind mounts du même système de fichiers comptent une seule fois. Un chemin inaccessible reste `available:false`, sans capacité inventée depuis son parent. Les chemins visibles sont ceux du conteneur ; les volumes sans chemin de données connu ne sont pas inclus. La WebUI actualise ce relevé toutes les 30 secondes.

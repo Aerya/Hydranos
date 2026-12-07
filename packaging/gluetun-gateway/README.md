@@ -136,3 +136,11 @@ Aucun conteneur Docker réel ni accès Internet n’est utilisé par ce test.
 Avant une migration réelle, vérifier `/api/network/check`, l’adresse vue par les
 trackers et le comportement pendant une panne. Le contrôleur ne migre aucun
 torrent, ne modifie aucun fichier de données et n’arrête aucun client existant.
+
+## Filtrage des bridges Docker internes
+
+Certaines versions de Docker activent `DOCKER-INTERNAL` sur les paquets bridgés : leur destination IP extérieure au sous-réseau est rejetée avant Gluetun, même si leur destination Ethernet est celle de Gluetun. Le DNS de la passerelle peut alors répondre alors que toutes les annonces HTTP expirent.
+
+Le contrôleur réconcilie deux règles dans `DOCKER-USER`, limitées au bridge dédié, au trafic effectivement bridgé et aux deux ports veth des conteneurs. Les paquets doivent venir de l'adresse Hydranos ou lui être destinés. Les anciennes règles propres à cette passerelle sont retirées lorsque les ports changent. Aucun bridge, pare-feu, DNS ou coupe-circuit n'est désactivé ; Gluetun refuse toujours un transfert hors de son interface VPN. Le test `test_netns.py` reproduit le filtrage interne Docker avant d'appliquer ce correctif.
+
+Après installation d'une nouvelle version du contrôleur sur l'hôte, redémarrer uniquement `hydranos-gateway.service`, puis vérifier les annonces par moteur et l'absence de repli direct. Une mise à jour de l'image Hydranos ne remplace pas ce contrôleur installé sur l'hôte.

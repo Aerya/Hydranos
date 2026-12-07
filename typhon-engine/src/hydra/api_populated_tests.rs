@@ -1281,3 +1281,32 @@ async fn engine_network_edit_is_scoped_and_keeps_protections() {
         before
     );
 }
+
+#[tokio::test]
+async fn storage_volumes_include_hoard_and_deduplicate_filesystems() {
+    let (s, _) = populated("storage-volumes");
+    let response = get_storage_volumes(State(s.state.clone()), RawQuery(None), keyed(KEY)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let volumes = body["volumes"].as_array().unwrap();
+    assert_eq!(volumes.len(), 1);
+    assert_eq!(volumes[0]["available"], true);
+    assert!(volumes[0]["total"].as_u64().unwrap() > 0);
+    assert_eq!(volumes[0]["paths"], serde_json::json!(["/tmp"]));
+    let response =
+        get_storage_volumes(State(s.state.clone()), RawQuery(None), HeaderMap::new()).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn unavailable_storage_path_is_not_replaced_by_parent_capacity() {
+    let paths = [std::path::PathBuf::from(
+        "/nonexistent-hydranos-volume/data",
+    )]
+    .into_iter()
+    .collect();
+    let volumes = storage_volume_figures(paths);
+    assert_eq!(volumes.len(), 1);
+    assert_eq!(volumes[0]["available"], false);
+    assert!(volumes[0].get("free").is_none());
+}

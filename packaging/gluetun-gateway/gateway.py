@@ -8,6 +8,7 @@ import argparse
 import ipaddress
 import json
 import re
+import shlex
 import subprocess
 import time
 
@@ -90,6 +91,46 @@ class Gateway:
             raise RuntimeError(f'cannot inspect routing table: {result.stderr.strip()}')
         return json.loads(result.stdout)
 
+    def bridge_forwarding(self, hp, hi, gp, gi, net):
+        # Docker's internal bridge drops bridged IP packets whose IP destination
+        # is outside its subnet, even when their Ethernet destination is Gluetun.
+        # Permit ONLY these two attached veth peers. Routed host/WAN traffic and
+        # every other bridge member still meet Docker's original isolation rules.
+        bridge = net.get('Options', {}).get('com.docker.network.bridge.name') or 'br-' + net['Id'][:12]
+        links = json.loads(run(['ip', '-j', 'link']).stdout)
+        def peer(pid, iface):
+            inside = json.loads(self.ns(pid, 'ip', '-j', 'link', 'show', 'dev', iface).stdout)[0]
+            index = inside.get('link_index')
+            found = next((x for x in links if x['ifindex'] == index and x.get('master') == bridge), None)
+            if not found:
+                raise RuntimeError('gateway veth peer is not on the dedicated bridge')
+            return found['ifname']
+        hpeer, gpeer = peer(hp, hi), peer(gp, gi)
+        comment = 'hydranos-gateway:' + self.c['network']
+        rules = []
+        for incoming, outgoing, selector in (
+                (hpeer, gpeer, ['-s', self.c['hydranos_ip']]),
+                (gpeer, hpeer, ['-d', self.c['hydranos_ip']])):
+            rules.append(['-i', bridge, '-o', bridge, '-m', 'physdev', '--physdev-is-bridged',
+                          '--physdev-in', incoming, '--physdev-out', outgoing, *selector,
+                          '-m', 'comment', '--comment', comment, '-j', 'ACCEPT'])
+        # Only our rules are reconciled. Remove old peer names after Docker
+        # recreates a container, before adding the current pair idempotently.
+        current = run(['iptables', '-w', '5', '-S', 'DOCKER-USER']).stdout.splitlines()
+        for line in current:
+            parts = shlex.split(line)
+            if parts[:2] != ['-A', 'DOCKER-USER'] or '--comment' not in parts:
+                continue
+            if parts[parts.index('--comment') + 1] != comment:
+                continue
+            # Compare using -C, since iptables normalizes addresses and order.
+            if any(run(['iptables', '-w', '5', '-C', 'DOCKER-USER', *r], check=False).returncode
+                   for r in rules):
+                run(['iptables', '-w', '5', '-D', *parts[1:]])
+        for rule in rules:
+            if run(['iptables', '-w', '5', '-C', 'DOCKER-USER', *rule], check=False).returncode:
+                run(['iptables', '-w', '5', '-I', 'DOCKER-USER', '1', *rule])
+
     def reconcile(self):
         c = self.c
         h, g = inspect(c['hydranos']), inspect(c['gluetun'])
@@ -153,6 +194,7 @@ class Gateway:
         self.route_rule(hp, '-4', 79, {'oif': hi}, table)
         self.route_rule(hp, '-4', 80, {'src': c['hydranos_ip']}, table)
         self.route_rule(hp, '-6', 79, {'oif': hi}, table)
+        self.bridge_forwarding(hp, hi, gp, gi, net)
         state = (h['Id'], g['Id'])
         if getattr(self, '_previous', None) != state:
             self.ns(hp, 'ip', 'neigh', 'del', c['gluetun_ip'], 'dev', hi, check=False)

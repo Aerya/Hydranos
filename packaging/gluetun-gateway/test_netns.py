@@ -102,11 +102,13 @@ def mocked_run(args, check=True):
              'NetworkSettings': {'Networks': {c['network']: {'IPAddress': c['hydranos_ip' if k == 'h' else 'gluetun_ip']}}}}
         return subprocess.CompletedProcess(args, 0, json.dumps([d]), '')
     if args[:3] == ['docker', 'network', 'inspect']:
-        return subprocess.CompletedProcess(args, 0, '[{"Internal":true,"Driver":"bridge"}]', '')
+        return subprocess.CompletedProcess(args, 0, '[{"Id":"testbridge","Internal":true,"Driver":"bridge","Options":{"com.docker.network.bridge.name":"br0"}}]', '')
     if args[:2] == ['docker', 'exec'] and args[3] == 'netstat':
         return subprocess.CompletedProcess(args, 0, '', '')
     if args[:2] == ['docker', 'exec']:
         return ns('g', *args[3:], check=check)
+    if args[0] in ('ip', 'iptables'):
+        return ns('b', *args, check=check)
     return real_run(args, check=check)
 
 
@@ -119,6 +121,14 @@ try:
         ns(k, 'ip', 'link', 'set', 'lo', 'up')
     ns('b', 'ip', 'link', 'add', 'br0', 'type', 'bridge')
     ns('b', 'ip', 'link', 'set', 'br0', 'up')
+    # Model Docker's internal bridge, including br_netfilter. Without this,
+    # the previous test passed while real Docker dropped every Internet packet.
+    run('modprobe', 'br_netfilter')
+    ns('b', 'sysctl', '-q', '-w', 'net.bridge.bridge-nf-call-iptables=1')
+    ns('b', 'iptables', '-N', 'DOCKER-USER')
+    ns('b', 'iptables', '-A', 'FORWARD', '-j', 'DOCKER-USER')
+    ns('b', 'iptables', '-A', 'FORWARD', '-o', 'br0', '!', '-s', '172.31.254.0/29', '-j', 'DROP')
+    ns('b', 'iptables', '-A', 'FORWARD', '-i', 'br0', '!', '-d', '172.31.254.0/29', '-j', 'DROP')
     pair('h', 'eth0', '192.0.2.2/30', 'd', 'hd', '192.0.2.1/30')
     pair('h', 'hgvpn1', '172.31.254.2/29', 'b', 'bh', None)
     ns('b', 'ip', 'link', 'set', 'bh', 'master', 'br0')
@@ -132,6 +142,10 @@ try:
     time.sleep(.2)
     with patch.object(gw, 'run', mocked_run):
         gateway = gw.Gateway(c)
+        with patch.object(gateway, 'bridge_forwarding'):
+            gateway.reconcile()
+        assert probe('h', iface='hgvpn1') == 'BLOCKED', 'internal bridge must reproduce the real failure'
+        assert probe('h', host='172.31.254.3', port=53, iface='hgvpn1') == 'DNS-VPN'
         gateway.reconcile()
         first = [line for line in ns('g', 'iptables-save').stdout.splitlines() if not line.startswith('#')]
         gateway.reconcile()
@@ -163,6 +177,8 @@ try:
         ns('g', 'ip', 'link', 'set', 'lo', 'up')
         start_gateway_namespace()
         gateway.reconcile()
+        rules = ns('b', 'iptables', '-S', 'DOCKER-USER').stdout
+        assert sum('hydranos-gateway:' in line for line in rules.splitlines()) == 2, rules
         # ARP may still cache the old MAC. Docker changes it too; neighbour
         # expiry must recover without restarting the unaffected engine.
         time.sleep(.2)
