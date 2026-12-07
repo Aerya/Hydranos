@@ -1,6 +1,6 @@
 # Hydranos — fork Aerya
 
-Basé sur [Hydranos de Kheopsian](https://github.com/Kheopsian/Hydranos). État vérifié le 5 décembre 2026.
+Basé sur [Hydranos de Kheopsian](https://github.com/Kheopsian/Hydranos). Synchronisé avec la branche amont `main` le 7 décembre 2026 (Hydranos 4.12.0).
 
 **Uniquement dans ce fork**
 
