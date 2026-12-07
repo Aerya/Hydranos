@@ -5066,6 +5066,51 @@ function _selectAllRace() {
     _updateRowHighlights();
 }
 
+// The button beside the filter count: Ctrl+A for a phone, which has none.
+// Nothing selected, it selects what Ctrl+A would on that list; something
+// selected, it clears the selection, the only other way being a click on
+// empty space or Escape, neither of which a phone offers either.
+function toggleSelectAll(view) {
+    if (_selCount() > 0) {
+        // The document's click handler stops at this button now, so the
+        // actions menu it used to close is closed here.
+        _hideCtxMenu();
+        _clearSelection();
+        _anchorHash = null;
+        _updateRowHighlights();
+        return;
+    }
+    if (view === "hoard") _selectAllFiltered();
+    else _selectAllRace();
+}
+
+// Its label follows the selection: called by every highlight refresh, which
+// is what every selection change ends with.
+function _syncSelectAllButtons() {
+    const n = _selCount();
+    for (const id of ["race-select-all", "hoard-select-all"]) {
+        const b = document.getElementById(id);
+        if (!b) continue;
+        b.textContent = n > 0 ? t("Clear selection ({n})", { n: fmtInt(n) }) : t("Select all");
+    }
+    for (const id of ["race-sel-actions", "hoard-sel-actions"]) {
+        const b = document.getElementById(id);
+        if (b) b.style.display = n > 0 ? "" : "none";
+    }
+}
+
+// The Actions button: the menu a right-click on a row opens, under the button.
+// iOS Safari fires no contextmenu on a long press, so without it a phone could
+// select but never act. The click must not reach the document, whose click
+// handler closes the menu it just opened.
+function openSelectionActions(e, btn) {
+    e.stopPropagation();
+    if (_selCount() === 0) return;
+    const r = btn.getBoundingClientRect();
+    _showCtxMenu(r.left, r.bottom + 4);
+}
+// end of the select-all button
+
 function handleRowClick(e, hash, mode) {
     const row = e.target.closest(".t-row");
     const key = row ? _rowSelKey(row) : _selKeyOf(hash, "local");
@@ -5124,6 +5169,7 @@ function _updateRowHighlights() {
     document.querySelectorAll(".t-row").forEach(row => {
         row.classList.toggle("row-selected", _isKeySelected(_rowSelKey(row), row));
     });
+    _syncSelectAllButtons();
 }
 
 function _showCtxMenu(x, y) {
@@ -6032,7 +6078,10 @@ document.addEventListener("click", e => {
         e.target.closest("#ctx-menu") ||
         e.target.closest("#ctx-submenu") ||
         e.target.closest(".modal-overlay") ||
-        e.target.closest("#bulk-dock")) return;
+        e.target.closest("#bulk-dock") ||
+        // Select all / Actions: a click that makes or acts on the selection
+        // is not a click in empty space.
+        e.target.closest(".btn-select-all")) return;
     _hideCtxMenu();
     _clearSelection();
     _updateRowHighlights();
@@ -12914,6 +12963,49 @@ async function cancelJob(id) {
     }
     loadJobs();
 }
+
+// ── Launch notices ──────────────────────────────────────────────────────────
+//
+// What changed, take care: the daemon lists them from its own state at
+// /api/notices ([{id, level, title, body}]), in English, and the page
+// translates them by their text. A notice the person acknowledged is kept by
+// id in localStorage (hydranos.notice.<id>) and does not come back; one whose
+// condition has ended is no longer listed. Everything the server sent goes
+// through esc().
+const NOTICE_ACK_PREFIX = "hydranos.notice.";
+
+function _noticeAcked(id) {
+    try { return localStorage.getItem(NOTICE_ACK_PREFIX + id) !== null; } catch (_) { return false; }
+}
+
+function _noticeAck(id) {
+    try { localStorage.setItem(NOTICE_ACK_PREFIX + id, "1"); } catch (_) { /* private mode: it shows again */ }
+}
+
+async function showLaunchNotices() {
+    let list;
+    try { list = await api("/api/notices"); } catch (_) { return; }
+    if (!Array.isArray(list)) return;
+    const pending = list.filter(n => n && typeof n.id === "string" && n.id && !_noticeAcked(n.id));
+    if (!pending.length) return;
+    const overlay = document.getElementById("notices-modal");
+    const box = document.getElementById("notices-list");
+    if (!overlay || !box) return;
+    box.innerHTML = pending.map(n => {
+        const level = /^[a-z]+$/.test(n.level || "") ? n.level : "info";
+        return '<div class="notice notice-' + level + '"><h4>' + esc(t(String(n.title || ""))) +
+            "</h4><p>" + esc(t(String(n.body || ""))) + "</p></div>";
+    }).join("");
+    const ok = document.getElementById("notices-ok");
+    ok.textContent = t("Got it");
+    ok.onclick = () => {
+        pending.forEach(n => _noticeAck(n.id));
+        overlay.style.display = "none";
+    };
+    overlay.style.display = "";
+}
+window.addEventListener("DOMContentLoaded", () => { showLaunchNotices(); });
+// end of the launch notices
 
 // ── Dialogs ─────────────────────────────────────────────────────────────────
 //

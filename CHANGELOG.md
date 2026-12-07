@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Synchronisation amont 4.12.0 et mise à jour de `serde_json` vers 1.0.157 (RUSTSEC-2026-0649).
+
 - Moteurs Race/Hoard I2P via un routeur SAM externe : création depuis la WebUI, annonces et pairs I2P, refus du repli direct et séparation des moteurs classiques. Support expérimental, interopérabilité réseau réelle à vérifier ; voir `docs/I2P.md`.
 
 - Dépôt de fichiers `.torrent` sur toute la WebUI, aperçu local et choix explicite du moteur avant validation de l’ajout.
@@ -39,13 +41,22 @@ renames the heading to `## v<major>.<release>.<patch> -- title` and sets
 
 - Add an explicit, restart-only `HYDRANOS_CLIENT_IDENTITY=qBittorrent/X.Y.Z` preset. It changes the peer-id prefix and shared User-Agent/BEP 10 version together for every engine; native Hydranos remains the default. Invalid values stop startup before listeners or engines start. Legacy per-tracker settings remain ignored, and this does not imply tracker approval or qBittorrent protocol compatibility.
 
-## Unreleased -- security hardening and race drain fixes
+## v4.12.0 -- download roots bound every path the API names, with race drain and endgame fixes
+
 
 ### Added
+
+- A bulk action, "Replace announce URL", replaces one announce URL with another on every selected torrent of this node. Only that URL is changed; the rest of each tracker list is kept. A job error never repeats a tracker URL, since one can carry a passkey, and torrents held by another node are refused.
+
+- With one torrent selected, "Copy passkey" copies the passkey of one of its trackers to the clipboard, picked by tracker host.
+
+- A "Select all" button beside the filter count of the Race and Hoard lists, for a phone, which has no Ctrl+A. It selects what Ctrl+A would (on Hoard, every torrent the filters match, not only the rows on screen) and, once something is selected, reads "Clear selection (n)" and clears it. Beside it, while something is selected, an "Actions" button opens the menu a right-click on a row opens, which iOS offers no other way to reach (it fires no long-press context menu).
 
 - Drop `.torrent` files anywhere on the WebUI to preview them and optionally override category placement with a local destination engine before adding. File uploads, server paths and magnets share the engine selector.
 
 - Personalisation can select the page opened without an explicit visible URL tab, including Hoard. The browser-local preference respects hidden tabs and resets with personalisation.
+
+- A notice at launch. `GET /api/notices` lists what the person should know about this install, computed from the daemon's state: `[{"id", "level", "title", "body"}]`. There is one for now: while `[daemon] download_roots` is empty, a warning (`download-roots-unset`) says that the API can name any folder except the configuration one, and that setting the list limits where torrents can be added, moved and listed. The WebUI shows what has not been acknowledged yet in a window with a "Got it" button, remembered per notice in the browser, so it does not come back, and it is gone anyway once the list is set. The daemon also logs one `warn` line at start while the list is empty, for installs driven by the API alone.
 
 - Torrents can be born seed-only, so they can never download, even when added started: set `seed_only` on a category (every torrent added into it from then on, by any route: upload, magnet, qBittorrent API, RSS, watched folders, workflows) or send `seed_only=true` with one add (`/api/torrents/upload`, `/api/torrents/add`, `/api/v2/torrents/add`). The flag is set and saved before the torrent is registered, so there is no moment when it runs without it. A seed-only add ignores `skip_checking`/`seed_mode`: its data is always checked, and it serves only the pieces that pass. Setting it on a category does not change torrents already in it. Limit: an incomplete seed-only torrent is not credited by many private trackers (it never reports everything held) and stays incomplete until the flag is cleared. A magnet still fetches its metadata.
 
@@ -53,6 +64,17 @@ renames the heading to `## v<major>.<release>.<patch> -- title` and sets
 
 - Duplicate-data statistics recognise existing hardlinks using the background file-identity index, and display cross-seed-tagged/category members separately. Different save folders are no longer presented as proof of duplicated disk usage. Missing, moved or stale measurements remain unknown; reflinks are not mistaken for proven disk waste. Existing links are recognised even with automatic deduplication Off.
 - The notes of a GitHub release are now that version's section of this changelog, grouped as Added / Changed / Fixed, instead of the list of commits since the previous tag. A tag whose version has no section here, or an empty one, stops the release instead of publishing empty notes.
+- **Recommended: set `[daemon] download_roots`** to the folders your torrents and categories use, then restart. Without it, the API may name any folder except the configuration folder, the data folder and an engine's state folder; with it, adds, moves and listings are limited to those roots.
+- **Download roots.** Paths named through the API (a save path, a category's folder, a `.torrent` read by path, a move, a folder listing) are judged against one rule. Set the list in the config file, `[daemon] download_roots = ["/path/one", "/path/two"]`, and restart: it is read at startup, and no API route can write it (a settings reset keeps it). A non-empty list limits every such path to those folders (the data folder is never one of them). While it is empty (the default), any absolute path is allowed except what lies in the folder of the config file, in `[daemon] data_dir`, or in the state folder of an engine (where its `state.db` is), whether it is reached through a link, a `..` or a second mount of the same folder; a folder that contains one of those is refused as a destination (an add, a move, a category, the default save path), since a torrent's own root folder could then write inside it, but it can still be listed. There is no list of system folders, since it would differ from one install to the next. A fresh install can therefore add into any category folder and use the import wizard at once, and a graduation into a folder no torrent is saved in yet is queued.
+
+### Security
+
+- A save path named by an add (native add by file, URL or magnet, native upload, qBittorrent API add, agent endpoint) must be allowed by the download roots rule; otherwise the add is refused with a 403 (one text for every reason: the folder holds the daemon's own files, or lies outside `[daemon] download_roots`). A folder that does not exist yet is judged by its nearest existing parent, with links and `..` resolved first.
+- Moving a torrent's data (`POST /api/{hoard,race}/torrents/:hash/location`, qBittorrent `setLocation`, the workflow move) is confined to the download roots like an add: one 403, the same text for every reason, checked before the destination is read. It used to accept any absolute folder.
+- A torrent can no longer be placed or moved into a folder outside the download roots through a category stored before the check existed: every add (whoever names the folder, a stored category included) and every move or graduation job (category move, `graduate_to` target, location, the graduation worker) is judged at the one place that creates it. This keeps a listed root from being widened by a request.
+- `torrent_path` on the native add is read only where the download roots rule allows, only a regular file within the size cap, off the async runtime, and every refusal gives the same 403, so the answer does not tell whether a path exists.
+- `GET /api/fs/browse` and the qBittorrent `getDirectoryContent` list only what the download roots rule allows, with the same answer for every other path.
+- Creating or editing a category (native or qBittorrent API) or setting the default save path through `setPreferences` with a folder outside the download roots is refused, so a request can no longer make another folder listable or addable. Categories and a default save path already stored are kept.
 
 ### Fixed
 
