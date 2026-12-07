@@ -8796,6 +8796,27 @@ async function removeMagnet(hash) {
     updateMagnets();
 }
 
+function _renderStorageVolumes(volumes) {
+    const value = document.getElementById("header-storage-value");
+    const box = document.getElementById("header-storage-volumes");
+    if (!value || !box) return;
+    const available = volumes.filter(v => v.available);
+    value.textContent = available.length === 1 && volumes.length === 1
+        ? t("{used} used / {free} free", {used: formatBytes(available[0].used), free: formatBytes(available[0].free)})
+        : (volumes.length ? t("{n} volumes", {n: volumes.length}) : t("No data volume"));
+    box.innerHTML = volumes.map(v => '<div><strong>' + esc((v.paths || []).map(p => _incognito ? "…" : p).join(", ")) + '</strong><br>'
+        + (v.available ? esc(t("{used} used / {free} free", {used: formatBytes(v.used), free: formatBytes(v.free)}))
+            + ' · ' + esc(t("Capacity")) + ': ' + esc(formatBytes(v.total)) : esc(t("Unavailable"))) + '</div>').join("");
+}
+async function updateStorageVolumes() {
+    if (!document.getElementById("header-storage")) return;
+    try { _renderStorageVolumes((await api("/api/storage/volumes")).volumes || []); }
+    catch (_) {
+        document.getElementById("header-storage-value").textContent = t("Unavailable");
+        document.getElementById("header-storage-volumes").textContent = t("Unavailable");
+    }
+}
+
 // Independent lanes: a slow request on one screen no longer holds up the
 // others, and nothing is fetched faster than its figures move. The live
 // numbers themselves come down the stream; these are the backstops.
@@ -8819,7 +8840,7 @@ async function _lane(key, interval, load) {
 async function poll() {
     const streamed = _liveStreamFresh();
     const activeTab = document.querySelector(".tab.active")?.dataset.tab;
-    const tasks = [_lane("health", 5000, checkHealth)];
+    const tasks = [_lane("health", 5000, checkHealth), _lane("storage", 30000, updateStorageVolumes)];
     // Race rows move over the stream; the list itself is only a backstop.
     if (activeTab === "race") tasks.push(_lane("race", streamed ? 20000 : 1000, updateRaceTorrents));
     if (activeTab === "hoard") tasks.push(_lane("hoard", 1000, updateHoardStats));
@@ -10658,6 +10679,53 @@ function _trkBulkNote(msg) {
 // "Show hidden (n)" count both need the whole set, not the drawn subset.
 let _lastTrackerRows = [];
 
+let _trackerSortCol = localStorage.getItem("hydra_tracker_sort_col") || "host";
+let _trackerSortAsc = localStorage.getItem("hydra_tracker_sort_asc") !== "0";
+function sortTrackers(th) {
+    const col = th.dataset.col;
+    _trackerSortAsc = col === _trackerSortCol ? !_trackerSortAsc : col !== "torrents" && col !== "errors";
+    _trackerSortCol = col;
+    localStorage.setItem("hydra_tracker_sort_col", col);
+    localStorage.setItem("hydra_tracker_sort_asc", _trackerSortAsc ? "1" : "0");
+    updateTrackers();
+}
+function _sortTrackerRows(rows, health, col, asc) {
+    const severity = {red: 0, amber: 1, muted: 2};
+    const value = r => {
+        const h = health[r.host] || {};
+        if (col === "status") return severity[h.severity] ?? ({error: 3, never: 4, ok: 5}[r.status] ?? 4);
+        if (col === "errors") return Object.values(h.errors || {}).reduce((n, count) => n + count, 0);
+        if (col === "passkey_set") return Number(!!r.passkey_set);
+        return r[col] ?? (col === "min_seed_hours" ? -1 : "");
+    };
+    return rows.slice().sort((a, b) => {
+        const av = value(a), bv = value(b);
+        const cmp = typeof av === "number" && typeof bv === "number"
+            ? av - bv : String(av).localeCompare(String(bv), undefined, {numeric: true});
+        return (asc ? cmp : -cmp) || a.host.localeCompare(b.host);
+    });
+}
+
+function _trackerHealthByHost(health) {
+    const agg = {};
+    if (health) {
+        Object.entries(health).forEach(([engine, eng]) => {
+            Object.entries((eng && eng.hosts) || {}).forEach(([host, h]) => {
+                const a = agg[host] = agg[host] || { errors: {}, verify: null, engines: {} };
+                (h.errors || []).forEach(e => {
+                    a.errors[e.class] = (a.errors[e.class] || 0) + e.count;
+                });
+                if (h.verify) a.verify = h.verify;
+                const rank = {none: 0, muted: 1, amber: 2, red: 3};
+                if ((rank[h.severity] || 0) > (rank[a.severity] || 0)) a.severity = h.severity;
+                a.engines[engine] = h.severity || "none";
+                if (h.muted) a.muted = true;
+            });
+        });
+    }
+    return agg;
+}
+
 async function updateTrackers() {
     try {
         // Two sources: /api/trackers carries the per-host settings and the LAST
@@ -10671,20 +10739,7 @@ async function updateTrackers() {
         ]);
         // Both engines are merged: a tracker is a tracker, and whoever reads
         // this row does not care which engine hit it.
-        const agg = {};
-        if (health) {
-            Object.values(health).forEach(eng => {
-                Object.entries((eng && eng.hosts) || {}).forEach(([host, h]) => {
-                    const a = agg[host] = agg[host] || { errors: {}, verify: null };
-                    (h.errors || []).forEach(e => {
-                        a.errors[e.class] = (a.errors[e.class] || 0) + e.count;
-                    });
-                    if (h.verify) a.verify = h.verify;
-                    if (h.severity && h.severity !== "none") a.severity = h.severity;
-                    if (h.muted) a.muted = true;
-                });
-            });
-        }
+        const agg = _trackerHealthByHost(health);
         const tbody = document.getElementById("trackers-tbody");
         if (!rows || !rows.length) {
             tbody.innerHTML = `<tr><td colspan="8" class="empty">${t("No tracker known yet. They appear here as soon as a torrent names one, announced to or not.")}</td></tr>`;
@@ -10699,7 +10754,11 @@ async function updateTrackers() {
         //
         // The way back is the switch below, never an automatic one.
         const hiddenRows = rows.filter(r => r.hidden);
-        const shown = rows.filter(r => !r.hidden);
+        const shown = _sortTrackerRows(rows.filter(r => !r.hidden), agg, _trackerSortCol, _trackerSortAsc);
+        document.querySelectorAll("#trackers-table th[data-col]").forEach(th => {
+            const selected = th.dataset.col === _trackerSortCol;
+            th.setAttribute("aria-sort", selected ? (_trackerSortAsc ? "ascending" : "descending") : "none");
+        });
         _renderHiddenTrackers(hiddenRows);
 
         const _thtml = shown.map(r => {
@@ -10758,7 +10817,7 @@ async function updateTrackers() {
             const muted = !!(agg[r.host] && agg[r.host].muted);
             const SEV = {
                 red:   ["sev-red",   t("needs action")],
-                amber: ["sev-amber", t("unreachable")],
+                amber: ["sev-amber", t("connection warning")],
                 muted: ["sev-muted", t("acknowledged")],
             };
             const mute = `<button class="btn-small" data-host="${esc(r.host)}" data-to="${muted ? "false" : "true"}" onclick="muteTracker(this.dataset.host,this.dataset.to === 'true')">${muted ? "Unmute" : "Mute"}</button>`;
@@ -10769,6 +10828,10 @@ async function updateTrackers() {
             if (SEV[sev]) {
                 status = `<span class="sev ${SEV[sev][0]}"></span><span class="sev-label">${SEV[sev][1]}</span>`;
             }
+            const perEngine = Object.entries((agg[r.host] || {}).engines || {});
+            if (perEngine.length) status += '<div class="sr-desc">' + perEngine.map(([engine, severity]) =>
+                esc(engine) + ': ' + esc(t(({red: "needs action", amber: "connection warning", muted: "acknowledged"})[severity] || "no recent alert"))
+            ).join('<br>') + '</div>';
             // Why the row is red, in words: the same three causes the daemon
             // ranks red (api.rs tracker_severity), so the pointer says what
             // to look at instead of only that something is wrong.

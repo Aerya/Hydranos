@@ -6,6 +6,10 @@ La synchronisation inclut `serde_json` 1.0.157, qui corrige RUSTSEC-2026-0649.
 
 **Uniquement dans ce fork**
 
+- **Stockage dans le bandeau** : espace occupé et libre des volumes utilisés par les torrents, les catégories et les racines autorisées, tous moteurs confondus. Cliquer pour voir les chemins et capacités ; les bind mounts du même volume sont regroupés. Les chiffres décrivent le système de fichiers visible du conteneur, sans appliquer les quotas du drain.
+- **Tri des trackers** : cliquer sur Tracker, Torrents, Statut, Passkey, Seed minimum, Annonce ou Erreurs pour inverser le tri, mémorisé dans le navigateur. Les alertes affichent leur moteur : une panne VPN ne signifie plus que le tracker est hors ligne partout. Une URL contenant `passkey` ne transforme plus une panne DNS en erreur d’authentification.
+- **Passerelle et bridge interne Docker** : autorisations de transfert limitées aux deux ports virtuels Hydranos/Gluetun, pour les versions Docker qui filtrent les paquets bridgés hors sous-réseau. Les protections VPN et l'isolation des autres conteneurs restent actives.
+
 - **Passerelle vers un Gluetun existant, par moteur** : sans seconde instance VPN ni import de profil ; DNS du tunnel, isolation sans repli direct, port entrant TCP/UDP et réconciliation après recréation des conteneurs. Les autres moteurs peuvent rester en direct. [Installation et limites](packaging/gluetun-gateway/README.md) · [#188 refusée](https://github.com/Kheopsian/Hydranos/pull/188).
 - **Client spoofing par moteur** : identité Hydranos ou qBittorrent, version configurable, Peer ID/User-Agent/BEP 10 cohérents ; validation, identité active et application après redémarrage. Compatible avec `HYDRANOS_CLIENT_IDENTITY`, le réglage du moteur étant prioritaire. [Détails](docs/CLIENT-IDENTITY.md) · [#186 refusée](https://github.com/Kheopsian/Hydranos/pull/186).
 - **Distribution et maintenance** : image `ghcr.io/aerya/hydranos:latest` AMD64/ARM64, installation et mises à jour depuis ce fork, [synchronisation amont tous les trois jours](docs/FORK-SYNC.md).

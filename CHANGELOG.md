@@ -1,5 +1,10 @@
 ## Unreleased
 
+- Affichage des capacités physiques par volume de données dans le bandeau, avec regroupement des bind mounts et état indisponible explicite.
+- Classement des erreurs de tracker sur le message réel, sans interpréter les mots et numéros contenus dans son URL d’annonce.
+- Tri mémorisé des colonnes trackers et alertes de connexion détaillées par moteur, avec priorité de gravité indépendante de l'ordre des moteurs.
+- Correction du filtrage du bridge Docker interne dans la passerelle Gluetun ; test isolé reproduisant le blocage, la coupure du VPN et la recréation de Gluetun.
+
 - Synchronisation amont 4.12.0 et mise à jour de `serde_json` vers 1.0.157 (RUSTSEC-2026-0649).
 
 - Moteurs Race/Hoard I2P via un routeur SAM externe : création depuis la WebUI, annonces et pairs I2P, refus du repli direct et séparation des moteurs classiques. Support expérimental, interopérabilité réseau réelle à vérifier ; voir `docs/I2P.md`.
