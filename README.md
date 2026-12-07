@@ -4,6 +4,8 @@ Basé sur [Hydranos de Kheopsian](https://github.com/Kheopsian/Hydranos). Synchr
 
 La synchronisation inclut `serde_json` 1.0.157, qui corrige RUSTSEC-2026-0649.
 
+La validation Windows attend aussi la fin effective de la suppression asynchrone des fichiers dans le test du seuil de nettoyage disque.
+
 **Uniquement dans ce fork**
 
 - **Stockage dans le bandeau**, inspiré du rendu de [Dockge-Enhanced](https://github.com/Aerya/Dockge-Enhanced) : nom, barre d'occupation, pourcentage utilisé et espace libre, avec unités lisibles. **Config → Stockage** permet de choisir les volumes affichés et leur nom (préférences de ce navigateur). Cliquer ouvre une fenêtre au-dessus de l'interface, avec capacité totale et chemins racines, sans la liste des sous-dossiers. Les volumes sont détectés depuis les torrents, catégories et `download_roots` ; pour ajouter un disque, le monter dans le conteneur puis déclarer son chemin dans `download_roots`. Les bind mounts du même système de fichiers sont regroupés. Les chiffres incluent les données hors Hydranos et excluent les quotas du drain ; l'espace réservé au système peut expliquer une différence entre capacité et somme occupé/libre.
