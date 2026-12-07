@@ -15,18 +15,36 @@ const health = {a:{severity:'amber',errors:{timeout:5}},c:{severity:'red',errors
 assert.deepEqual(sort(rows, health, 'status', true).map(r=>r.host), ['c','a','b']);
 assert.deepEqual(sort(rows, health, 'errors', false).map(r=>r.host), ['a','c','b']);
 assert.deepEqual(rows.map(r=>r.host), ['a','c','b']);
-const value = {}, box = {};
-const render = new Function('document','t','formatBytes','esc', 'let _incognito=false;' + grab('_renderStorageVolumes') + ';return _renderStorageVolumes;')(
- {getElementById:id=>id==='header-storage-value'?value:box},
- (s,v={})=>s.replace(/\{(\w+)\}/g,(_,k)=>v[k]), String, s=>String(s).replaceAll('<','&lt;'));
-render([{available:true,paths:['/data','/downloads<script>'],used:20,free:10,total:32}]);
-assert.equal(value.textContent,'20 used / 10 free');
-assert(box.innerHTML.includes('/downloads&lt;script>'));
+const roots = new Function(grab('_storageRoots') + ';return _storageRoots;')();
+assert.deepEqual(roots(['/data/a','/data','/data/b','/downloads','/database']), ['/data','/database','/downloads']);
+assert.deepEqual(roots(['C:\\data\\a','C:\\data','D:\\']), ['D:\\','C:\\data']);
+const elements = {};
+function element() { return {children:[],dataset:{},innerHTML:'',textContent:'',setAttribute(){},appendChild(c){this.children.push(c);},showModal(){this.open=true;}}; }
+for (const id of ['header-storage-value','header-storage-volumes','storage-dialog','storage-settings']) elements[id]=element();
+// innerHTML assignment clears the DOM children.
+Object.defineProperty(elements['header-storage-value'],'innerHTML',{set(v){this.children=[];},get(){return '';}});
+let saved={};
+const render = new Function('document','localStorage','t','esc', 'let _incognito=false,_storageVolumes=[];' + ['_storagePreferences','_storageRoots','_storageKey','_storageBytes','_renderStorageVolumes'].map(grab).join('\n') + ';return _renderStorageVolumes;')(
+ {documentElement:{lang:'fr'},getElementById:id=>elements[id],createElement:element},
+ {getItem:()=>JSON.stringify(saved)}, (s,v={})=>s.replace(/\{(\w+)\}/g,(_,k)=>v[k]), s=>String(s).replaceAll('<','&lt;').replaceAll('"','&quot;'));
+render([{available:true,paths:['/data','/data/subfolder','/downloads<script>'],used:20,free:10,total:32}]);
+assert(elements['header-storage-value'].children[0].innerHTML.includes('63% used'));
+assert(!elements['header-storage-volumes'].innerHTML.includes('subfolder'));
+assert(elements['header-storage-volumes'].innerHTML.includes('/downloads&lt;script>'));
+elements['header-storage-value'].children[0].onclick();assert(elements['storage-dialog'].open);
+saved={'/data':{visible:false}};
+render([{available:true,paths:['/data'],used:20,free:10,total:32}]);
+assert.equal(elements['header-storage-value'].textContent,'No volume selected');
 render([{available:false,paths:['/offline']}]);
-assert(box.innerHTML.includes('Unavailable'));
-assert(!box.innerHTML.includes('undefined'));
-render([]);assert.equal(value.textContent,'No data volume');
-console.log('tracker sorting and storage rendering: OK');
+assert(elements['header-storage-volumes'].innerHTML.includes('Unavailable'));
+assert(!elements['header-storage-volumes'].innerHTML.includes('undefined'));
+render([]);assert.equal(elements['header-storage-value'].textContent,'No data volume');
+const explain = new Function('t',grab('trackerErrorText')+';return trackerErrorText;')(s=>s);
+assert.equal(explain('<url>): operation timed out'),'Timed out: the tracker did not respond in time.');
+assert.equal(explain('https://tracker.test/passkey-timeout: tracker: Unregistered torrent'),'tracker: Unregistered torrent');
+assert.equal(explain('<url>): client error (Connect): dns error: host has no address'),'DNS error: the tracker address could not be resolved.');
+assert.equal(explain('tracker: Unregistered torrent'),'tracker: Unregistered torrent');
+console.log('tracker sorting, messages and storage rendering: OK');
 
 const aggregate = new Function(grab('_trackerHealthByHost') + '; return _trackerHealthByHost;')();
 const mixed = {VPN1:{hosts:{'c411.test':{severity:'amber', errors:[{class:'timeout',count:3}]}}}, hoard:{hosts:{'c411.test':{severity:'none',errors:[]}}}};

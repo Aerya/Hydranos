@@ -2998,6 +2998,17 @@ function peerRate(p, dir) {
     return v || 0;
 }
 
+function trackerErrorText(message) {
+    const raw = String(message || "");
+    // Classify only the message, never credentials or tokens inside an URL.
+    const safe = raw.replace(/(?:https?|udp):\/\/[^\s)]+/gi, "<url>");
+    if (/timed? out|timeout/i.test(safe)) return t("Timed out: the tracker did not respond in time.");
+    if (/dns error|has no address|name or service not known/i.test(safe)) return t("DNS error: the tracker address could not be resolved.");
+    if (/no route to host|network is unreachable/i.test(safe)) return t("Network unreachable: check this engine's connection.");
+    if (/connection refused/i.test(safe)) return t("Connection refused by the tracker.");
+    return t(safe.replace(/^<url>\)?\s*:?\s*/, ""));
+}
+
 function trackerRowHtml(tr) {
     let domain = tr.url;
     try { domain = new URL(tr.url).hostname; } catch (_) {}
@@ -3010,7 +3021,7 @@ function trackerRowHtml(tr) {
     // announced behind a proxy) reads in the operator's language; a tracker's
     // own words have no translation and come back unchanged.
     const rawMsg = ep.message || ep.last_error || "";
-    const msg = rawMsg ? t(rawMsg) : "";
+    const msg = rawMsg ? trackerErrorText(rawMsg) : "";
     const nextAnn = ep.next_announce !== undefined ? ep.next_announce : -1;
     const lastAnn = ep.last_announce !== undefined ? ep.last_announce : -1;
     const etaMax = ep.next_announce_eta_max !== undefined ? ep.next_announce_eta_max : -1;
@@ -8796,17 +8807,80 @@ async function removeMagnet(hash) {
     updateMagnets();
 }
 
+let _storageVolumes = [];
+function _storagePreferences() {
+    try { return JSON.parse(localStorage.getItem("hydra_storage_display") || "{}") || {}; }
+    catch (_) { return {}; }
+}
+function _storageRoots(paths) {
+    const sorted = [...new Set(paths || [])].sort((a,b) => a.length - b.length || a.localeCompare(b));
+    return sorted.filter((p,i) => !sorted.slice(0,i).some(root => p.startsWith(root.replace(/[\\/]$/, "") + (root.includes("\\") ? "\\" : "/"))));
+}
+function _storageKey(v) {
+    return v.id || _storageRoots(v.paths)[0] || "unknown";
+}
+function _storageBytes(n) {
+    if (!Number.isFinite(n)) return "—";
+    const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    const i = n > 0 ? Math.min(5, Math.floor(Math.log(n) / Math.log(1024))) : 0;
+    return new Intl.NumberFormat(document.documentElement.lang || "en", {maximumFractionDigits: 1}).format(n / 1024 ** i) + " " + t(units[i]);
+}
 function _renderStorageVolumes(volumes) {
+    _storageVolumes = volumes;
     const value = document.getElementById("header-storage-value");
     const box = document.getElementById("header-storage-volumes");
     if (!value || !box) return;
-    const available = volumes.filter(v => v.available);
-    value.textContent = available.length === 1 && volumes.length === 1
-        ? t("{used} used / {free} free", {used: formatBytes(available[0].used), free: formatBytes(available[0].free)})
-        : (volumes.length ? t("{n} volumes", {n: volumes.length}) : t("No data volume"));
-    box.innerHTML = volumes.map(v => '<div><strong>' + esc((v.paths || []).map(p => _incognito ? "…" : p).join(", ")) + '</strong><br>'
-        + (v.available ? esc(t("{used} used / {free} free", {used: formatBytes(v.used), free: formatBytes(v.free)}))
-            + ' · ' + esc(t("Capacity")) + ': ' + esc(formatBytes(v.total)) : esc(t("Unavailable"))) + '</div>').join("");
+    const prefs = _storagePreferences();
+    value.innerHTML = "";
+    box.innerHTML = "";
+    for (const v of volumes) {
+        const roots = _storageRoots(v.paths);
+        const pref = prefs[_storageKey(v)] || {};
+        const name = _incognito ? "…" : (pref.name || roots[0] || t("Storage"));
+        const pct = v.total > 0 ? Math.max(0, Math.min(100, Math.round(v.used / v.total * 100))) : 0;
+        const figures = v.available ? t("{pct}% used · {free} free", {pct, free: _storageBytes(v.free)}) : t("Unavailable");
+        if (pref.visible !== false) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "storage-chip" + (pct >= 90 ? " storage-full" : pct >= 75 ? " storage-warning" : "");
+            button.setAttribute("aria-label", name + ": " + figures);
+            button.innerHTML = '<span class="storage-name">' + esc(name) + '</span>'
+                + (v.available ? '<span class="storage-meter" aria-hidden="true"><span style="width:' + pct + '%"></span></span>' : '')
+                + '<span>' + esc(figures) + '</span>';
+            button.onclick = () => document.getElementById("storage-dialog").showModal();
+            value.appendChild(button);
+        }
+        box.innerHTML += '<section class="storage-volume"><strong>' + esc(name) + '</strong><p>' + esc(figures) + '</p>'
+            + (v.available ? '<p>' + esc(t("Used")) + ': ' + esc(_storageBytes(v.used)) + ' · ' + esc(t("Capacity")) + ': ' + esc(_storageBytes(v.total)) + '</p>' : '')
+            + '<p class="sr-desc">' + esc(_incognito ? "…" : roots.slice(0, 3).join(" · ") + (roots.length > 3 ? " · " + t("{n} other paths", {n: roots.length - 3}) : "")) + '</p></section>';
+    }
+    if (!value.children.length) value.textContent = t(volumes.length ? "No volume selected" : "No data volume");
+    // Do not replace a form being edited during the periodic refresh.
+    const settings = document.getElementById("storage-settings");
+    if (settings && !settings.dataset.loaded) {
+        settings.innerHTML = volumes.map((v,i) => {
+            const pref = prefs[_storageKey(v)] || {};
+            const name = _storageRoots(v.paths)[0] || t("Storage");
+            return '<label class="storage-setting"><input type="checkbox" data-storage-index="' + i + '" ' + (pref.visible !== false ? 'checked' : '') + '> '
+                + '<span>' + esc(_incognito ? "…" : name) + '</span><input type="text" maxlength="80" aria-label="' + esc(t("Display name")) + '" value="' + esc(_incognito ? "" : pref.name || "") + '" placeholder="' + esc(t("Display name")) + '"></label>';
+        }).join("");
+        settings.dataset.loaded = "1";
+        settings._volumes = volumes;
+    }
+}
+function saveStoragePreferences() {
+    const prefs = _storagePreferences();
+    const settings = document.getElementById("storage-settings");
+    settings.querySelectorAll(".storage-setting").forEach(row => {
+        const check = row.querySelector('input[type="checkbox"]');
+        const v = settings._volumes[Number(check.dataset.storageIndex)];
+        prefs[_storageKey(v)] = {visible: check.checked, name: _incognito ? (prefs[_storageKey(v)] || {}).name || "" : row.querySelector('input[type="text"]').value.trim()};
+    });
+    try {
+        localStorage.setItem("hydra_storage_display", JSON.stringify(prefs));
+        document.getElementById("storage-settings-result").textContent = t("Saved");
+        _renderStorageVolumes(_storageVolumes);
+    } catch (_) { document.getElementById("storage-settings-result").textContent = t("Could not save preferences"); }
 }
 async function updateStorageVolumes() {
     if (!document.getElementById("header-storage")) return;
@@ -10804,7 +10878,7 @@ async function updateTrackers() {
             // words the Network tab warned with when the proxy was saved.
             const err = counts.length
                 ? esc(counts.map(([c, n]) => (c === "udp_proxied" ? t(UDP_PROXIED_MSG) : c) + " x" + n).join(", "))
-                : (r.last_error ? esc(r.last_error) : "-");
+                : (r.last_error ? esc(trackerErrorText(r.last_error)) : "-");
             // Read-only here on purpose: this row carries a torrent count and a
             // last-announce time, so it is rewritten on every poll. A control
             // living in it would be torn out from under the pointer mid-click.
@@ -10846,8 +10920,8 @@ async function updateTrackers() {
                 ? esc(incoTracker(r.host) + ": " + SEV[sev][1]
                     + (sevWhy.length ? " -- " + sevWhy.join("; ") : "")
                     + (counts.length ? " (" + counts.map(([c, n]) => c + " x" + n).join(", ") + ")" : ""))
-                : esc(r.last_error || "");
-            const errTip = counts.some(([c]) => c === "udp_proxied") ? t(UDP_PROXIED_MSG) : (incoMsg(r.last_error) || "");
+                : esc(trackerErrorText(r.last_error || ""));
+            const errTip = counts.some(([c]) => c === "udp_proxied") ? t(UDP_PROXIED_MSG) : (incoMsg(trackerErrorText(r.last_error)) || "");
             return `<tr title="${rowTip}"><td><strong>${esc(incoTracker(r.host))}</strong></td><td>${r.torrents}</td><td>${status}</td><td>${passkey}</td><td>${minseed}</td><td>${ipmode}</td><td class="sr-desc" style="max-width:280px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(errTip)}">${counts.length ? `<a href="#" class="trk-err-link" data-host="${esc(r.host)}" onclick="showTrackerErrors(this.dataset.host);return false">${err}</a>` : err}</td><td>${mute} ${hide} <button class="btn-small" data-host="${esc(r.host)}" data-cur="${esc(cur)}" data-msh="${typeof r.min_seed_hours === "number" ? r.min_seed_hours : -1}" onclick="editTracker(this.dataset.host,this.dataset.cur,Number(this.dataset.msh))">Edit</button></td></tr>`;
         }).join("");
         updateTabBadges();
@@ -10911,7 +10985,7 @@ async function showTrackerErrors(host) {
                     sm.event ? "event=" + sm.event : "",
                     who,
                 ].filter(Boolean).join(", ");
-                html += `<div class="trk-err-msg"><code>${esc(incoMsg(_oneHalfIfSame(sm.message)))}</code>`
+                html += `<div class="trk-err-msg"><code>${esc(incoMsg(trackerErrorText(_oneHalfIfSame(sm.message))))}</code>`
                     + `<div class="sr-desc" title="${esc(sm.info_hash || "")}">${esc(meta)}</div></div>`;
             });
             html += "</div>";
@@ -11708,10 +11782,10 @@ function PEER_COLS() {
 }
 const TABLE_COLS = {
     "hoard-table": [
-        { id: "name", label: "Name", sort: "name", mobile: true, render: t => `<td title="${esc(t.torrent_error ? (t.torrent_error_msg || 'Torrent error') : (t.tracker_error ? (t.tracker_error_msg || 'Tracker error') : t.info_hash))}">${esc(incoName(t))}${t.tracker_error ? ' <span class="tracker-warn">!</span>' : ''}${t.torrent_error ? ' <span class="torrent-err-badge">ERR</span>' : ''}${(() => {
+        { id: "name", label: "Name", sort: "name", mobile: true, render: t => `<td title="${esc(t.torrent_error ? (t.torrent_error_msg || 'Torrent error') : (t.tracker_error ? trackerErrorText(t.tracker_error_msg || 'Tracker error') : t.info_hash))}">${esc(incoName(t))}${t.tracker_error ? ' <span class="tracker-warn">!</span>' : ''}${t.torrent_error ? ' <span class="torrent-err-badge">ERR</span>' : ''}${(() => {
             // The reason under the name, so a torrent in error is readable
             // without hovering; a torrent error outranks a tracker one.
-            const m = t.torrent_error ? (t.torrent_error_msg || 'Torrent error') : (t.tracker_error ? (t.tracker_error_msg || 'Tracker error') : '');
+            const m = t.torrent_error ? (t.torrent_error_msg || 'Torrent error') : (t.tracker_error ? trackerErrorText(t.tracker_error_msg || 'Tracker error') : '');
             return m ? `<div class="name-err${t.torrent_error ? '' : ' tracker'}" title="${esc(m)}">${esc(m)}</div>` : '';
         })()}</td>` },
         { id: "total_size", label: "Size", sort: "total_size", render: t => `<td>${t.total_size ? formatBytes(t.total_size) : "-"}</td>` },

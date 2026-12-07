@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Hydranos - Torrent Daemon</title>
     <link rel="icon" type="image/png" href="/static/hydra-logo.png">
-    <link rel="stylesheet" href="/static/style.css?v=1.6.4-tracker-alert-summary">
+    <link rel="stylesheet" href="/static/style.css?v=1.6.5-storage-dialog">
     <!-- Before the stylesheet paints anything. app.js loads at the end of the
          body, so choosing the theme there means a dark flash on a light theme
          and a navy one on every other. Inline and tiny on purpose. -->
@@ -44,10 +44,17 @@
             </div>
         </div>
         <div class="header-stats">
-            <details class="stat header-storage" id="header-storage">
-                <summary><span class="stat-label">Storage</span><span class="stat-value" id="header-storage-value">--</span></summary>
-                <div id="header-storage-volumes" class="storage-volumes"></div>
-            </details>
+            <div class="stat header-storage" id="header-storage">
+                <span class="stat-label">Storage</span>
+                <div id="header-storage-value">--</div>
+            </div>
+            <dialog id="storage-dialog" aria-labelledby="storage-dialog-title">
+                <h3 id="storage-dialog-title">Storage</h3>
+                <p>These figures cover the entire filesystem, including data outside Hydranos.</p>
+                <div id="header-storage-volumes"></div>
+                <p class="sr-desc">Free space excludes space reserved by the filesystem.</p>
+                <form method="dialog"><button class="btn-small">Close</button></form>
+            </dialog>
             <div class="stat hide-mobile" id="uptime">
                 <span class="stat-label">Uptime</span>
                 <span class="stat-value" id="uptime-value">--</span>
@@ -1293,9 +1300,20 @@
                 <button type="button" onclick="document.getElementById('cfg-account').scrollIntoView({behavior:'smooth'})">Account</button>
                 <button type="button" onclick="document.getElementById('cfg-ipfilter').scrollIntoView({behavior:'smooth'})">IP filter</button>
                 <button type="button" onclick="document.getElementById('cfg-watch').scrollIntoView({behavior:'smooth'})">Watched folders</button>
+                <button type="button" onclick="document.getElementById('cfg-storage').scrollIntoView({behavior:'smooth'})">Storage</button>
                 <button type="button" onclick="document.getElementById('cfg-perso').scrollIntoView({behavior:'smooth'})">Personalisation</button>
                 <button type="button" onclick="document.getElementById('cfg-dedup').scrollIntoView({behavior:'smooth'})">Duplicate data</button>
                 <button type="button" onclick="document.getElementById('cfg-advanced').scrollIntoView({behavior:'smooth'})">Advanced settings (default.toml)</button>
+            </div>
+            <div class="card" id="cfg-storage">
+                <h3>Storage</h3>
+                <div class="card-body">
+                    <p class="sr-desc">Choose the volumes shown in the header and their display names. Saved in this browser only.</p>
+                    <p class="sr-desc">Volumes are detected from download roots, categories and torrents. To add a disk, mount it in the container and configure its path in download_roots. Folders on the same filesystem share one capacity.</p>
+                    <div id="storage-settings"></div>
+                    <button class="btn-small" onclick="saveStoragePreferences()">Save</button>
+                    <span id="storage-settings-result" role="status"></span>
+                </div>
             </div>
             <div class="card" id="cfg-account">
                 <h3>Account</h3>
@@ -1975,7 +1993,7 @@
     </div>
 
     <script src="/static/i18n.js?v=1.0.1"></script>
-    <script src="/static/app.js?v=1.6.137-volumes-trackers"></script>
+    <script src="/static/app.js?v=1.6.138-storage-dialog"></script>
 <div id="torrent-drop-overlay" aria-hidden="true"><span>Drop .torrent files to choose their destination</span></div>
 </body>
 </html>
