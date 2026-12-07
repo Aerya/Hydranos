@@ -1285,6 +1285,11 @@ async fn engine_network_edit_is_scoped_and_keeps_protections() {
 #[tokio::test]
 async fn storage_volumes_include_hoard_and_deduplicate_filesystems() {
     let (s, _) = populated("storage-volumes");
+    for engine in s.state.engines.engines().iter() {
+        for torrent in engine.manager.all() {
+            *torrent.save_path.write() = s.dir.clone();
+        }
+    }
     let response = get_storage_volumes(State(s.state.clone()), RawQuery(None), keyed(KEY)).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response).await;
@@ -1292,7 +1297,7 @@ async fn storage_volumes_include_hoard_and_deduplicate_filesystems() {
     assert_eq!(volumes.len(), 1);
     assert_eq!(volumes[0]["available"], true);
     assert!(volumes[0]["total"].as_u64().unwrap() > 0);
-    assert_eq!(volumes[0]["paths"], serde_json::json!(["/tmp"]));
+    assert_eq!(volumes[0]["paths"], serde_json::json!([s.dir]));
     let response =
         get_storage_volumes(State(s.state.clone()), RawQuery(None), HeaderMap::new()).await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
@@ -1300,11 +1305,8 @@ async fn storage_volumes_include_hoard_and_deduplicate_filesystems() {
 
 #[test]
 fn unavailable_storage_path_is_not_replaced_by_parent_capacity() {
-    let paths = [std::path::PathBuf::from(
-        "/nonexistent-hydranos-volume/data",
-    )]
-    .into_iter()
-    .collect();
+    let s = st("storage-offline");
+    let paths = [s.dir.join("missing/data")].into_iter().collect();
     let volumes = storage_volume_figures(paths);
     assert_eq!(volumes.len(), 1);
     assert_eq!(volumes[0]["available"], false);
