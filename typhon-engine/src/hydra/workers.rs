@@ -4645,7 +4645,13 @@ mod decision_tests {
             },
         )
         .await;
-        assert!(!in_store(&s, &h) && !f.exists());
+        // Manager removal precedes the asynchronous store/file cleanup.
+        // Wait for that cleanup too, especially on slower Windows runners.
+        eventually("the row and the file went with it", || {
+            std::thread::sleep(Duration::from_millis(10));
+            !in_store(&s, &h) && !f.exists()
+        })
+        .await;
     }
 
     /// A graduation is charged to the budget when it is queued: one that
