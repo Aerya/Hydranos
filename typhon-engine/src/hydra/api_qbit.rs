@@ -308,6 +308,9 @@ pub(super) async fn qbit_create_category(
         return (StatusCode::CONFLICT, "Category already exists").into_response();
     }
     let save_path = form.get("savePath").cloned().unwrap_or_default();
+    if let Some(why) = category_path_refusal(&state, &save_path, None).await {
+        return (StatusCode::FORBIDDEN, why).into_response();
+    }
     if let Err(e) = edit_categories(&state, |doc| {
         doc.insert(
             name,
@@ -330,6 +333,19 @@ pub(super) async fn qbit_edit_category(
 
     let name = form.get("category").cloned().unwrap_or_default();
     let save_path = form.get("savePath").cloned().unwrap_or_default();
+    let stored = stored_category(&state, &name);
+    if let Some(why) = category_path_refusal(
+        &state,
+        &save_path,
+        stored
+            .as_ref()
+            .and_then(|c| c.get("save_path"))
+            .and_then(|v| v.as_str()),
+    )
+    .await
+    {
+        return (StatusCode::FORBIDDEN, why).into_response();
+    }
     if let Err(e) = edit_categories(&state, |doc| {
         // Edit in place so anything the category carries beyond save_path
         // survives; only a category that does not exist is created whole.
@@ -2069,6 +2085,11 @@ pub(super) async fn qbit_torrent_add(
     if save_path.is_empty() && placement(&state, &category, "").1.is_empty() {
         save_path = qbit_default_save_path(&state);
     }
+    // A folder the caller named lies under a download root, or nothing is
+    // added: `skip_checking` only ever vouches for data inside them.
+    if let Some(why) = category_path_refusal(&state, &save_path, None).await {
+        return (StatusCode::FORBIDDEN, why).into_response();
+    }
     // (give a single-file torrent a folder, strip a multi-file torrent's).
     // The engine writes a multi-file torrent under its name and cannot strip
     // that folder, so NoSubfolder on one is refused rather than accepted into
@@ -2360,6 +2381,11 @@ pub(super) async fn qbit_set_preferences(
             )
                 .into_response();
         }
+        if let Some(why) =
+            category_path_refusal(&state, p, Some(&qbit_default_save_path(&state))).await
+        {
+            return (StatusCode::FORBIDDEN, why).into_response();
+        }
     }
     let change = crate::sharelimits::change_from_qbit_preferences(&doc);
     let shown =
@@ -2625,6 +2651,9 @@ pub(super) async fn qbit_set_location(
         }
     }
     if queued == 0 && !refusal.is_empty() {
+        if refusal == crate::pathroots::OUTSIDE_ROOTS {
+            return qbit_refuse(StatusCode::FORBIDDEN, &refusal);
+        }
         return qbit_refuse(StatusCode::CONFLICT, &refusal);
     }
     qbit_ok()
