@@ -610,8 +610,11 @@ pub async fn run(
     // disabled and never registers a timer at all.
     let choke_poll = tokio::time::sleep(CHOKE_TICK);
     tokio::pin!(choke_poll);
-    // The filter generation this session last checked its peer against.
-    let mut filter_gen = crate::ipfilter::generation();
+    // No generation has been checked by this session yet. A filter may have
+    // been installed after the handshake admitted the peer, while startup
+    // verified files or sent the opening messages. Reading the current
+    // generation here would mistake that new filter for one already checked.
+    let mut filter_gen = None;
 
     // ── Rate caps ──────────────────────────────────────────────────────────
     // Waiting for upload tokens INSIDE the request arm would hold the whole
@@ -647,8 +650,8 @@ pub async fn run(
         // A ban has to reach the peers already connected, not only the next
         // ones. Re-checked once per change of the list, never per message.
         let g = crate::ipfilter::generation();
-        if g != filter_gen {
-            filter_gen = g;
+        if filter_gen != Some(g) {
+            filter_gen = Some(g);
             if crate::ipfilter::blocked(addr.ip()) {
                 crate::ipfilter::DROPPED.fetch_add(1, Ordering::Relaxed);
                 break;
