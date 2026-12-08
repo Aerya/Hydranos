@@ -4641,16 +4641,11 @@ mod decision_tests {
             "exactly at its high watermark the volume is drained",
             || {
                 std::thread::sleep(Duration::from_millis(10));
-                mgr.all().is_empty()
+                // The manager lets go first; the file and the store row go
+                // after it, on the blocking worker.
+                mgr.all().is_empty() && !in_store(&s, &h) && !f.exists()
             },
         )
-        .await;
-        // Manager removal precedes the asynchronous store/file cleanup.
-        // Wait for that cleanup too, especially on slower Windows runners.
-        eventually("the row and the file went with it", || {
-            std::thread::sleep(Duration::from_millis(10));
-            !in_store(&s, &h) && !f.exists()
-        })
         .await;
     }
 

@@ -1,10 +1,12 @@
 # Hydranos — fork Aerya
 
-Basé sur [Hydranos de Kheopsian](https://github.com/Kheopsian/Hydranos). Synchronisé avec la branche amont `main` le 7 décembre 2026 (Hydranos 4.12.0).
+Basé sur [Hydranos de Kheopsian](https://github.com/Kheopsian/Hydranos). Synchronisé avec la branche amont `main` le 8 décembre 2026 (Hydranos 4.12.0, commit `a2b52e76`).
 
 La synchronisation inclut `serde_json` 1.0.157, qui corrige RUSTSEC-2026-0649.
 
-La validation Windows attend aussi la fin effective de la suppression asynchrone des fichiers dans le test du seuil de nettoyage disque.
+Les 15 derniers commits amont corrigent notamment les annonces et leur régulation par tracker, les limites de partage et les métadonnées. Le test Windows conserve l’attente de suppression complète désormais intégrée en amont.
+
+Les nouvelles installations système utilisent un compte `hydranos` dédié ; les installations existantes conservent leur utilisateur sauf migration explicite avec `--drop-root`. Les listes de filtrage IP locales doivent être placées dans une racine de téléchargement autorisée, hors des dossiers de configuration et de données internes.
 
 **Uniquement dans ce fork**
 
