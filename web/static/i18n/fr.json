@@ -1708,5 +1708,14 @@
   "Connection refused by the tracker.": "Connexion refusée par le tracker.",
   "{n} other paths": "{n} autres chemins",
   "Free space excludes space reserved by the filesystem.": "L'espace libre exclut l'espace réservé par le système de fichiers.",
-  "Saved": "Enregistré"
+  "Saved": "Enregistré",
+  "Network paths": "Chemins réseau",
+  "Proxy": "Proxy",
+  "Direct route": "Directe",
+  "Path unknown": "Chemin inconnu",
+  "No public IP (I2P)": "Pas d’IP publique (I2P)",
+  "Exit address unknown": "IP de sortie inconnue",
+  "I2P session active": "Session I2P active",
+  "I2P session unavailable": "Session I2P indisponible",
+  "HTTP/announces": "HTTP/annonces"
 }
