@@ -33,7 +33,14 @@ async fn router(body: Vec<u8>) -> Router {
                         while let Ok(query) = line(&mut socket).await {
                             events.lock().unwrap().push(query.clone());
                             assert!(query.starts_with("NAMING LOOKUP "));
-                            socket.write_all(format!("NAMING REPLY RESULT=OK VALUE={}\n", "B".repeat(516)).as_bytes()).await.unwrap();
+                            if query == "NAMING LOOKUP NAME=slow.i2p" {
+                                // Split a late reply across the caller deadline.
+                                socket.write_all(b"NAMING REPLY RESULT=OK VALUE=").await.unwrap();
+                                tokio::time::sleep(TIMEOUT + Duration::from_secs(1)).await;
+                                socket.write_all(format!("{}\n", "D".repeat(516)).as_bytes()).await.unwrap();
+                            } else {
+                                socket.write_all(format!("NAMING REPLY RESULT=OK VALUE={}\n", "B".repeat(516)).as_bytes()).await.unwrap();
+                            }
                         }
                         return;
                     }
@@ -373,4 +380,96 @@ async fn session_config_clone_keeps_the_listener_and_announce_peer_id_identical(
         "the tracker must announce the ID returned by the listener"
     );
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn i2p_lookup_timeout_preserves_session_and_drains_a_partial_late_reply() {
+    let router = router(Vec::new()).await;
+    let session = Session::start(&router.at.to_string()).await.unwrap();
+    // Keep an established stream open across the failed lookup.
+    let mut existing = session.connect(&"C".repeat(516)).await.unwrap();
+    tokio::time::pause();
+    let s = session.clone();
+    let slow = tokio::spawn(async move { s.connect("slow.i2p").await });
+    while !router
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|q| q == "NAMING LOOKUP NAME=slow.i2p")
+    {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(TIMEOUT + Duration::from_millis(100)).await;
+    assert!(slow
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string()
+        .contains("timed out"));
+    assert!(
+        !session.stopped(),
+        "a lookup timeout must not cancel the identity"
+    );
+    existing.write_all(b"ping").await.unwrap();
+    let mut echoed = [0; 4];
+    existing.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"ping");
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    let mut next = session.connect("next.i2p").await.unwrap();
+    next.write_all(b"pong").await.unwrap();
+    next.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"pong");
+    let events = router.log.lock().unwrap();
+    let connect = events
+        .iter()
+        .rev()
+        .find(|q| q.starts_with("STREAM CONNECT "))
+        .unwrap();
+    assert_eq!(
+        field(connect, "DESTINATION="),
+        Some("B".repeat(516).as_str()),
+        "the late reply must not satisfy the next lookup"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|q| q.starts_with("SESSION CREATE "))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn i2p_sam_is_normalized_when_engine_config_is_deserialized() {
+    for (raw, expected) in [(" \t ", ""), (" 127.0.0.1:7656 ", "127.0.0.1:7656")] {
+        let config: crate::config::EngineConfig =
+            serde_json::from_value(serde_json::json!({"i2p_sam":raw})).unwrap();
+        assert_eq!(config.i2p_sam, expected);
+        assert_eq!(config.listens(), expected.is_empty());
+        let config: crate::config::EngineConfig =
+            toml::from_str(&format!("i2p_sam = {raw:?}\n")).unwrap();
+        assert_eq!(config.i2p_sam, expected);
+    }
+}
+
+#[tokio::test]
+async fn i2p_silent_sam_hello_fails_within_five_seconds() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let (seen, waiting) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert!(line(&mut socket).await.unwrap().starts_with("HELLO "));
+        let _ = seen.send(());
+        std::future::pending::<()>().await;
+    });
+    let startup = tokio::spawn(async move { Session::start(&at.to_string()).await });
+    waiting.await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    let error = startup.await.unwrap().unwrap_err();
+    assert!(error.contains("SAM hello timed out"), "{error}");
+    server.abort();
 }

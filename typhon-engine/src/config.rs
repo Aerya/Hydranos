@@ -50,7 +50,7 @@ pub struct Binding {
 #[derive(Debug, Clone, Deserialize)]
 pub struct EngineConfig {
     /// Numeric SAM bridge endpoint. Non-empty dedicates this engine to I2P.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::i2p::deserialize_sam")]
     pub i2p_sam: String,
     #[serde(skip)]
     pub i2p_session: Option<std::sync::Arc<crate::i2p::Session>>,

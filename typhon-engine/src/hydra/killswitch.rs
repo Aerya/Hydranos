@@ -526,6 +526,9 @@ pub fn home_mapping_refusal(
     tunnelled: bool,
     default_iface: Option<&str>,
 ) -> Option<String> {
+    if !s.i2p_sam.trim().is_empty() {
+        return Some("I2P peers use SAM; no Internet listen port is opened or mapped".into());
+    }
     let iface = s.bind_interface.trim();
     if tunnelled {
         return Some("its port is asked of its WireGuard tunnel's gateway".into());
@@ -1224,6 +1227,18 @@ mod tests {
                 .contains("via the proxy of engine hoard"),
             "{r:#}"
         );
+    }
+
+    #[test]
+    fn an_i2p_engine_never_maps_a_home_router_port() {
+        let session = Session {
+            i2p_sam: "127.0.0.1:7656".into(),
+            ..Session::with_defaults()
+        };
+        for mode in ["direct", "gluetun", "wireguard", "socks5"] {
+            let refusal = home_mapping_refusal(mode, &session, false, Some("eth0"));
+            assert!(refusal.unwrap().contains("I2P"));
+        }
     }
 
     #[test]

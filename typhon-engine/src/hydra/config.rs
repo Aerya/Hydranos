@@ -321,7 +321,7 @@ impl LiveAnnounceSort {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Session {
     /// I2P-only engine via an existing router's numeric SAM endpoint.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "typhon_engine::i2p::deserialize_sam")]
     pub i2p_sam: String,
     /// Effective identity, resolved from the engine-keyed table at startup.
     #[serde(skip)]
@@ -1682,5 +1682,48 @@ mod announce_sort_tests {
             assert_eq!(session.announce_sort, expected);
         }
         assert!(toml::from_str::<Session>("announce_sort = \"unknown\"").is_err());
+    }
+}
+
+#[cfg(test)]
+mod i2p_normalization_tests {
+    use super::*;
+
+    #[test]
+    fn i2p_sam_is_trimmed_for_roles_and_local_overrides_at_deserialization() {
+        let cfg: Config = toml::from_str(
+            r#"
+[race]
+i2p_sam = " 127.0.0.1:7656 "
+[hoard]
+i2p_sam = "  "
+[[engine]]
+name = "blank-override"
+role = "race"
+[engine.session]
+i2p_sam = " \t "
+[[agent]]
+name = "sam-override"
+role = "hoard"
+[agent.session]
+i2p_sam = " 127.0.0.1:7658 "
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.race.i2p_sam, "127.0.0.1:7656");
+        assert!(cfg.hoard.i2p_sam.is_empty());
+        let engines = cfg.local_engines();
+        for (id, expected) in [
+            ("race", "127.0.0.1:7656"),
+            ("hoard", ""),
+            ("blank-override", ""),
+            ("sam-override", "127.0.0.1:7658"),
+        ] {
+            assert_eq!(
+                engines.iter().find(|e| e.id == id).unwrap().session.i2p_sam,
+                expected,
+                "{id}"
+            );
+        }
     }
 }

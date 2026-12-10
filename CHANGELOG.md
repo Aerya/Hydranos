@@ -1,5 +1,11 @@
 ## Unreleased
 
+- Le drain exclut les graduations I2P/réseau classique impossibles avant de décider une suppression. `hydranos-update` refuse une sortie Internet via un moteur I2P. Normalisation de `i2p_sam` à la lecture et délai de 5 secondes pour un handshake SAM silencieux.
+
+- Les sondes Internet du contrôle réseau ignorent les moteurs I2P, avec ou sans kill switch. Un timeout de résolution SAM échoue pour la requête concernée sans fermer la session ni les connexions existantes ; les réponses tardives sont lues avant la requête suivante.
+
+- Refus des mappings UPnP/NAT-PMP pour les moteurs I2P, même avec `auto_port_forward` : les connexions passent exclusivement par SAM. Quatre transferts synthétiques Java I2P/i2pd vérifiés sur le réseau public dans les deux sens ; limites de reprise documentées.
+
 - Synchronisation des 15 commits amont du 8 décembre 2026 : annonces et régulation par tracker, limites de partage, métadonnées, sécurité des filtres IP et installation système. Ajouts propres au fork conservés.
 
 - Affichage des capacités physiques par volume de données dans le bandeau, avec regroupement des bind mounts et état indisponible explicite.
@@ -9,7 +15,7 @@
 
 - Synchronisation amont 4.12.0 et mise à jour de `serde_json` vers 1.0.157 (RUSTSEC-2026-0649).
 
-- Moteurs Race/Hoard I2P via un routeur SAM externe : création depuis la WebUI, annonces et pairs I2P, refus du repli direct et séparation des moteurs classiques. Support expérimental, interopérabilité réseau réelle à vérifier ; voir `docs/I2P.md`.
+- Moteurs Race/Hoard I2P via un routeur SAM externe : création depuis la WebUI, annonces et pairs I2P, refus du repli direct et séparation des moteurs classiques. Support expérimental ; validation réseau et limites détaillées dans `docs/I2P.md`.
 
 - Dépôt de fichiers `.torrent` sur toute la WebUI, aperçu local et choix explicite du moteur avant validation de l’ajout.
 
