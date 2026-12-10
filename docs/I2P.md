@@ -26,7 +26,7 @@ listen_port = 16474
 i2p_sam = "127.0.0.1:7656"
 ```
 
-Sélectionner explicitement le moteur I2P lors de l'ajout d'un `.torrent` ou d'un magnet, ou lui affecter une catégorie. Sans sélection, les règles habituelles d'Hydranos restent applicables : le moteur par défaut ne devient pas I2P. Les magnets doivent fournir au moins un tracker I2P dans leurs paramètres `tr=`. Pour la graduation Race vers Hoard, choisir une catégorie de destination affectée au Hoard I2P. Les copies, déplacements locaux et graduations entre I2P et un moteur classique sont refusés.
+Sélectionner explicitement le moteur I2P lors de l'ajout d'un `.torrent`, ou lui affecter une catégorie. Sans sélection, les règles habituelles d'Hydranos restent applicables : le moteur par défaut ne devient pas I2P. Les magnets I2P ne sont pas pris en charge : ils sont refusés avant toute découverte réseau ; fournir un fichier `.torrent`. Pour la graduation Race vers Hoard, choisir une catégorie de destination affectée au Hoard I2P. Les copies, déplacements locaux et graduations entre I2P et un moteur classique sont refusés.
 
 ## Réseau et isolation
 
@@ -45,7 +45,7 @@ Un adaptateur SOCKS authentifié, limité à la boucle locale et aux destination
 
 Pas de mode mixte I2P/Internet, de DHT I2P, de `i2p_pex`, de trackers UDP I2P ni de destination persistante entre redémarrages. Les liens sans tracker ne peuvent donc pas découvrir leurs pairs. MSE/RC4 et l'extension optionnelle BEP 6 "allowed fast" sont désactivés sur I2P ; le chiffrement du transport est fourni par I2P lui-même. Les noms de tracker sous forme de destination Base64 complète ne sont pas pris en charge ; employer leur nom `.i2p` ou `.b32.i2p`.
 
-L'isolation décrite concerne le trafic BitTorrent des moteurs I2P. Les flux du démon (RSS, téléchargement d'un fichier `.torrent` depuis une URL, mises à jour, webhooks) continuent de suivre la configuration de sortie du démon. Un moteur I2P ne peut pas servir de sortie Internet au démon. Les transferts vers d'autres nœuds doivent être configurés avec un moteur I2P sur le nœud distant.
+L'isolation décrite concerne le trafic BitTorrent des moteurs I2P. Les flux du démon (RSS, téléchargement d'un fichier `.torrent` depuis une URL, mises à jour, webhooks) continuent de suivre la configuration de sortie du démon. Un moteur I2P ne peut pas servir de sortie Internet au démon. Les transferts de nœud à nœud impliquant I2P ne sont pas pris en charge et sont refusés. Les règles RSS ciblant un moteur I2P sont également refusées ; ajouter directement le fichier `.torrent`.
 
 Tests locaux : pont SAM simulé, annonces, formats de pairs, transport bidirectionnel, réception, isolation entre sessions, refus des destinations classiques et coupure. Ils complètent les essais réels ci-dessous.
 
@@ -62,3 +62,13 @@ Le calcul du drain classe une graduation I2P/réseau classique comme bloquée av
 Les annonces et les pairs utilisent désormais deux adaptateurs SOCKS locaux authentifiés, partageant la même session SAM : 16 places de handshake sont réservées aux trackers et 112 aux pairs. Des pairs bloqués ne peuvent pas occuper les places des trackers ; les flux établis libèrent leurs places. Une erreur temporaire d'acceptation est suivie d'une nouvelle tentative avec temporisation annulable. Un pont SAM public ou invalide bloque le moteur lorsque le kill switch est actif ; sans celui-ci, le rapport le signale comme non protégé : le lien entre Hydranos et SAM n'est pas chiffré par I2P. Les adresses de boucle locale, privées et de lien local sont considérées locales ; ce réseau doit rester de confiance.
 
 Le speedtest iperf3 est refusé pour un moteur I2P avant tout lancement de processus. Une graduation interrompue dont les moteurs ne partagent plus le même réseau est annulée avec restauration des fichiers, du torrent et de sa ligne de catalogue dans le moteur source. Le cas d'une adoption par la cible déjà réalisée est également restauré, après arrêt du torrent cible avant déplacement des fichiers.
+
+## Garde des frontières réseau
+
+Les moteurs classiques refusent les trackers `.i2p` avant toute résolution DNS, y compris les scrapes et les magnets. Un même hash ne peut pas être ajouté à un moteur de l'autre réseau, ni pendant la résolution d'un magnet classique. Une sélection explicite de moteur inexistant échoue sans repli. La répartition sans cibles reste sur les moteurs classiques ; une liste explicite ne peut pas mélanger les deux réseaux.
+
+Chaque moteur enregistre sa famille réseau dans `<config_dir>/<engine>/swarm-network`. Retirer `i2p_sam`, modifier la famille réseau ou rendre le marqueur illisible laisse le moteur hors ligne. Une erreur sur une autre clé d'override ne supprime plus la configuration SAM. Pour changer volontairement de réseau : arrêter le démon, vider le catalogue de ce moteur, sauvegarder sa configuration et son état, puis supprimer explicitement son marqueur. Ne pas supprimer ce marqueur tant que le moteur conserve des torrents.
+
+Les 16 places d'admission des trackers et les 112 places des pairs sont séparées. La saturation fait attendre sur une file bornée par le listener au lieu de refuser immédiatement la connexion et de compter un faux échec distant. Les scrapes I2P disposent de 210 secondes. Les destinations Base64 et b32 produisent le même identifiant de pair et chaque destination est soumise à la limite par source. Une session SAM perdue dégrade l'état de santé et le moteur est déclaré hors ligne.
+
+Ces corrections sont vérifiées par des régressions locales. Les captures des transferts publics antérieurs ne couvrent pas les nouvelles modifications ; aucun nouveau test public ni déploiement n'est revendiqué ici.

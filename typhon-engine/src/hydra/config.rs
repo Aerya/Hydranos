@@ -1515,7 +1515,15 @@ fn merge_session(profile: &Session, over: &toml::value::Table) -> Session {
             // A bad override is refused rather than half-applied: half a
             // configuration is one nobody wrote.
             tracing::warn!(error = %e, "agent session override refused, using the role profile");
-            profile.clone()
+            let mut refused = profile.clone();
+            // Never drop the network family because an unrelated override is bad.
+            if let Some(sam) = over.get("i2p_sam") {
+                refused.i2p_sam = sam.as_str().map(str::trim).unwrap_or("invalid").to_string();
+                if refused.i2p_sam.is_empty() && !profile.i2p_sam.is_empty() {
+                    refused.i2p_sam = profile.i2p_sam.clone();
+                }
+            }
+            refused
         }
     }
 }
@@ -1725,5 +1733,23 @@ i2p_sam = " 127.0.0.1:7658 "
                 "{id}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod i2p_override_tests {
+    #[test]
+    fn i2p_invalid_override_keeps_the_network_family() {
+        let c: super::Config = toml::from_str("[[engine]]\nname=\"i2p\"\nrole=\"race\"\n[engine.session]\ni2p_sam=\"127.0.0.1:7656\"\nlisten_port=\"invalid\"\n").unwrap();
+        let engines = c.local_engines();
+        assert_eq!(
+            engines
+                .iter()
+                .find(|e| e.id == "i2p")
+                .unwrap()
+                .session
+                .i2p_sam,
+            "127.0.0.1:7656"
+        );
     }
 }

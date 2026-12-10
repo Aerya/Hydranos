@@ -515,13 +515,13 @@ These were stubs up to 4.3.1: they returned a success-shaped answer and did noth
 
 ### Moteur I2P dédié
 
-`POST /api/engines` accepte le champ optionnel `i2p_sam` en plus de `id`, `role` et `listen_port` :
+`POST /api/engines` accepts optional `i2p_sam` alongside `id`, `role` and `listen_port`:
 
 ```json
 {"id":"i2p-hoard","role":"hoard","listen_port":16474,"i2p_sam":"127.0.0.1:7656"}
 ```
 
-`i2p_sam` doit contenir une adresse IP numérique et un port non nul ; `bind_interface` ne peut pas être combiné avec ce champ lors de la création. La réponse conserve `restart_required: true`. `GET /api/engines` ajoute `network` (`standard` ou `i2p`), `i2p_sam` et `i2p_connected`. Ce dernier décrit la session SAM, sans prouver un transfert I2P réel. Le port configuré n'ouvre aucun port BitTorrent classique pour un moteur I2P. [Configuration et limites](I2P.md).
+`i2p_sam` requires a numeric IP address and a nonzero port; it cannot be combined with `bind_interface` at creation. The response retains `restart_required: true`. `GET /api/engines` includes `network` (`standard` or `i2p`), `i2p_sam` and `i2p_connected`. The last field describes the SAM session, without proving a real transfer. No classic BitTorrent port is opened for an I2P engine. I2P magnets, RSS targets and cross-node transfers are unsupported and refused. An engine network-family change keeps it offline until its original configuration is restored or its empty catalogue is explicitly reset. See [configuration and limits](I2P.md).
 
 ### Volumes de stockage
 

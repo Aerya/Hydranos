@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Frontière I2P partagée avant DNS et ajout, séparation persistante au redémarrage, refus des magnets/RSS/transferts inter-nœuds I2P non pris en charge et de la répartition mixte. Les admissions SOCKS saturées attendent ; état SAM perdu visible dans la santé, identifiants Base64/b32 unifiés, limite par destination et scrape I2P de 210 secondes.
+
 - Blocage des moteurs à SAM public ou invalide avec kill switch, refus du speedtest iperf3 I2P et restauration dans le moteur source des graduations interrompues dont les moteurs ont changé de réseau.
 
 - Adaptateurs I2P : reprise après erreur d’acceptation SOCKS, 16 places de handshake réservées aux trackers sur 128 et signalement des ponts SAM publics comme non protégés.

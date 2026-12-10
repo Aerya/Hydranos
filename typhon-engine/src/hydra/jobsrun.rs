@@ -1877,7 +1877,15 @@ mod graduate_tests {
                     std::fs::create_dir_all(src.join("pair")).unwrap();
                     std::fs::write(src.join("pair").join(name), vec![value; 16384]).unwrap();
                 }
-                let blob = two_file_torrent_bytes();
+                let blob = if source_i2p {
+                    crate::export::with_trackers(
+                        &two_file_torrent_bytes(),
+                        &[vec!["http://tracker.i2p/announce".into()]],
+                    )
+                    .unwrap()
+                } else {
+                    two_file_torrent_bytes()
+                };
                 let (hash, _) = crate::api::add_torrent_bytes(
                     &s.state,
                     &blob,

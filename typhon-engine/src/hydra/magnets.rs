@@ -175,6 +175,9 @@ pub fn request_with_options(
     engine_override: &str,
     options: &AddOptions,
 ) -> Result<String, String> {
+    let _network_admission = crate::engines::SWARM_ADMISSION
+        .lock()
+        .map_err(|_| "network admission lock")?;
     let m = parse(uri)?;
     let hash = hex(&m.info_hash);
     // The category's spread, decided once (see `api::add_torrent_bytes`). A
@@ -196,6 +199,7 @@ pub fn request_with_options(
         .engines
         .get(&engine_id)
         .ok_or_else(|| format!("no engine {engine_id}"))?;
+    validate_magnet_network(state, engine, &m.info_hash, &m.trackers)?;
     if engine.manager.get(&m.info_hash).is_some() {
         return Err(format!("{hash}: already added"));
     }
@@ -226,6 +230,22 @@ pub fn request_with_options(
     Ok(hash)
 }
 
+fn validate_magnet_network(
+    state: &AppState,
+    engine: &crate::engines::Engine,
+    hash: &[u8; 20],
+    trackers: &[String],
+) -> Result<(), String> {
+    crate::engines::check_swarm_add(state, engine, hash)?;
+    if engine.swarm_network_i2p {
+        return Err("I2P magnets are unsupported; add a .torrent file".into());
+    }
+    for tracker in trackers {
+        typhon_engine::i2p::validate_tracker(tracker, false)?;
+    }
+    Ok(())
+}
+
 /// Start a resolution in the engine the request is for.
 fn kick(state: &AppState, row: &crate::store::MagnetRow) -> Result<(), String> {
     let m = parse(&row.uri)?;
@@ -233,6 +253,7 @@ fn kick(state: &AppState, row: &crate::store::MagnetRow) -> Result<(), String> {
         .engines
         .get(&row.engine)
         .ok_or_else(|| format!("no engine {}", row.engine))?;
+    validate_magnet_network(state, engine, &m.info_hash, &m.trackers)?;
     // The binding the peers are dialled from. An engine that is not on the
     // network has none, and resolving from the default route would show the
     // swarm this host's own address.

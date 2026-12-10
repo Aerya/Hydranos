@@ -1189,7 +1189,7 @@ fn source_is_shared(ip: std::net::IpAddr) -> bool {
             v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
         }
         std::net::IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00
+            v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xff00) == 0xfc00
         }
     }
 }
@@ -3321,5 +3321,14 @@ mod stalled_writer_tests {
             h.abort();
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod i2p_source_tests {
+    #[test]
+    fn i2p_destination_handles_have_a_per_source_cap() {
+        assert!(!super::source_is_shared("fd12::1".parse().unwrap()));
+        assert!(super::source_is_shared("127.0.0.1".parse().unwrap()));
     }
 }

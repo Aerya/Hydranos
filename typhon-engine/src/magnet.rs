@@ -139,6 +139,22 @@ impl MagnetJobs {
             );
         }
 
+        let refusal = if !config.i2p_sam.is_empty() {
+            Some("I2P magnets are unsupported; add a .torrent file".to_string())
+        } else {
+            trackers
+                .iter()
+                .find_map(|url| crate::i2p::validate_tracker(url, false).err())
+        };
+        if let Some(error) = refusal {
+            if let Ok(mut map) = self.map.lock() {
+                if let Some(job) = map.get_mut(&info_hash) {
+                    job.state = JobState::Failed(error);
+                }
+            }
+            return true;
+        }
+
         // Pick the binding this resolution goes out on, so its peer dials carry
         // the engine's egress -- `bind_device` and the outbound SOCKS5 -- like the
         // torrent's own: dialling with none would leave by the default route and
@@ -718,5 +734,24 @@ mod tests {
     fn the_job_ceiling_is_wider_than_the_discovery_budget() {
         assert!(JOB_TIMEOUT > DISCOVERY_BUDGET);
         const { assert!(MAX_PEERS > 0) };
+    }
+}
+
+#[cfg(test)]
+mod i2p_boundary_tests {
+    #[test]
+    fn i2p_magnets_are_rejected_before_starting_any_discovery() {
+        for (sam, trackers) in [
+            ("127.0.0.1:7656", vec![]),
+            ("", vec!["http://private.i2p/announce".to_string()]),
+        ] {
+            let jobs = std::sync::Arc::new(super::MagnetJobs::default());
+            let config = serde_json::from_value(serde_json::json!({"i2p_sam": sam})).unwrap();
+            assert!(jobs.start([9; 20], trackers, vec![], &config, None, None));
+            assert!(matches!(
+                jobs.state_of(&[9; 20]),
+                Some(super::JobState::Failed(_))
+            ));
+        }
     }
 }

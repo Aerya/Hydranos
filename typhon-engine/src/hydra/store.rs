@@ -4454,6 +4454,17 @@ impl Store {
         Ok(rows)
     }
 
+    /// Owners of one hash, including copies not restored in a manager.
+    pub fn torrent_sessions(&self, hash: &str) -> anyhow::Result<Vec<String>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT session FROM torrents WHERE info_hash = ?1")?;
+        let owners = statement
+            .query_map([hash], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(owners)
+    }
+
     /// Does the store hold the .torrent for this hash?
     ///
     /// The tracker editor asks before touching anything: an edit it cannot

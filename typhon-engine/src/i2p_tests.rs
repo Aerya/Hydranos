@@ -570,3 +570,88 @@ async fn i2p_dead_peers_cannot_consume_reserved_tracker_slots() {
     session.close();
     pending.abort_all();
 }
+
+#[tokio::test]
+async fn i2p_destination_encodings_share_one_handle() {
+    let router = router(vec![]).await;
+    let session = Session::start(&router.at.to_string()).await.unwrap();
+    let full = "A".repeat(516);
+    let name = format!("{}.b32.i2p", base32(&Sha256::digest(vec![0; 387])));
+    assert_eq!(
+        session.register(&full).unwrap(),
+        session.register(&name).unwrap()
+    );
+    session.close();
+}
+
+#[tokio::test]
+async fn i2p_standard_trackers_are_refused_before_dns_including_scrape() {
+    for url in [
+        "http://private.i2p/announce",
+        "http://PRIVATE.I2P./announce",
+    ] {
+        assert!(validate_tracker(url, false).is_err());
+        assert!(crate::tracker::http::announce_on(
+            url,
+            &[1; 20],
+            b"-HY0001-abcdefghijkl",
+            1,
+            0,
+            0,
+            1,
+            "",
+            "",
+            ""
+        )
+        .await
+        .unwrap_err()
+        .contains("network"));
+        assert!(
+            crate::tracker::scrape::http_scrape_on(url, &[[1; 20]], "test", "", "")
+                .await
+                .unwrap_err()
+                .contains("network")
+        );
+    }
+    assert!(validate_tracker("udp://private.i2p:6969/announce", false).is_err());
+}
+
+#[tokio::test]
+async fn i2p_full_tracker_slots_wait_instead_of_refusing() {
+    let router = router(b"d8:intervali1800e5:peers0:e".to_vec()).await;
+    let session = Session::start(&router.at.to_string()).await.unwrap();
+    let mut held = Vec::new();
+    for _ in 0..TRACKER_SLOTS {
+        let mut socket = TcpStream::connect(session.proxy).await.unwrap();
+        socket.write_all(&[5, 1, 2]).await.unwrap();
+        let mut reply = [0; 2];
+        socket.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, [5, 2]);
+        held.push(socket);
+    }
+    let s = session.clone();
+    let pending = tokio::spawn(async move {
+        crate::tracker::http::announce_on(
+            "http://tracker.i2p/announce",
+            &[1; 20],
+            b"-HY0001-abcdefghijkl",
+            1,
+            0,
+            0,
+            1,
+            "",
+            "",
+            &s.proxy_url(),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!pending.is_finished(), "local saturation must wait");
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(2), pending)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    session.close();
+}

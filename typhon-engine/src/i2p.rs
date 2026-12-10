@@ -140,6 +140,43 @@ fn b64_destination(s: &str) -> bool {
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"-~=".contains(&c))
 }
+fn decode_destination(s: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let (mut value, mut bits) = (0u32, 0u32);
+    for c in s.bytes().take_while(|c| *c != b'=') {
+        let n = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            b'~' => 63,
+            _ => return Err("invalid I2P destination encoding".into()),
+        };
+        value = (value << 6) | n as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((value >> bits) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Shared pre-DNS network boundary for announce, scrape and magnet trackers.
+pub fn validate_tracker(url: &str, i2p: bool) -> Result<(), String> {
+    let parsed = url::Url::parse(url).map_err(|_| "invalid tracker URL")?;
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let target_i2p = host.ends_with(".i2p");
+    if i2p != target_i2p || (i2p && !matches!(parsed.scheme(), "http" | "https")) {
+        return Err("tracker network does not match the engine (I2P/standard)".into());
+    }
+    Ok(())
+}
+
 fn i2p_name(s: &str) -> bool {
     s.len() <= 2048
         && s.ends_with(".i2p")
@@ -260,8 +297,14 @@ impl Session {
                     accept_adapter(&mut || listener.accept(), &cancel).await
                 {
                     let Some(session) = weak.upgrade() else { break };
-                    let Ok(permit) = slots.clone().try_acquire_owned() else {
-                        continue;
+                    // Wait for admission instead of turning local saturation into
+                    // a false tracker/peer failure. The listener backlog is bounded.
+                    let permit = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        permit = slots.clone().acquire_owned() => match permit {
+                            Ok(permit) => permit,
+                            Err(_) => break,
+                        },
                     };
                     tokio::spawn(async move {
                         let cancel = session.cancel.clone();
@@ -299,16 +342,30 @@ impl Session {
         } else {
             return Err("invalid I2P peer destination".into());
         };
-        let digest = Sha256::digest(target.as_bytes());
+        // Full destinations and compact b32 replies must use one peer
+        // handle, including inbound peers announced by their full destination.
+        let canonical = if b64_destination(&target) {
+            let raw = decode_destination(&target)?;
+            format!("{}.b32.i2p", base32(&Sha256::digest(raw)))
+        } else {
+            target.to_ascii_lowercase()
+        };
+        if b64_destination(&target) {
+            self.names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(canonical.clone(), target);
+        }
+        let digest = Sha256::digest(canonical.as_bytes());
         let mut bytes = [0u8; 16];
         bytes.copy_from_slice(&digest[..16]);
         bytes[0] = 0xfd;
         let addr = SocketAddr::new(Ipv6Addr::from(bytes).into(), 6881);
         let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
-        if peers.peek(&addr).is_some_and(|s| s != &target) {
+        if peers.peek(&addr).is_some_and(|s| s != &canonical) {
             return Err("I2P peer handle collision".into());
         }
-        peers.put(addr, target);
+        peers.put(addr, canonical);
         Ok(addr)
     }
     async fn connect(&self, destination: &str) -> std::io::Result<TcpStream> {
@@ -516,6 +573,7 @@ pub fn for_proxy(proxy: &str) -> Option<Arc<Session>> {
         .upgrade()
 }
 pub fn announce_url(proxy: &str, url: &str) -> Result<String, String> {
+    validate_tracker(url, for_proxy(proxy).is_some())?;
     let Some(session) = for_proxy(proxy) else {
         return Ok(url.to_string());
     };

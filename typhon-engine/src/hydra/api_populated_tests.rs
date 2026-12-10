@@ -1312,3 +1312,197 @@ fn unavailable_storage_path_is_not_replaced_by_parent_capacity() {
     assert_eq!(volumes[0]["available"], false);
     assert!(volumes[0].get("free").is_none());
 }
+
+fn i2p_boundary_state(tag: &str) -> TestState {
+    state_from(tag, &format!("[daemon]\napi_key=\"{KEY}\"\n[[engine]]\nname=\"i2p\"\nrole=\"race\"\n[engine.session]\ni2p_sam=\"127.0.0.1:7656\"\n"))
+}
+
+#[tokio::test]
+async fn i2p_boundary_refuses_hash_reuse_magnets_and_missing_engine_fallback() {
+    let s = i2p_boundary_state("i2p-add-boundary");
+    // Trackerless metadata lets this test exercise the hash-family check,
+    // independently of the tracker-family refusal.
+    let bytes = torrent_bytes("network-family");
+    let meta = typhon_engine::torrent::metainfo::parse_torrent_bytes(&bytes).unwrap();
+    let info = bytes
+        .split_at(bytes.windows(6).position(|w| w == b"4:info").unwrap() + 6)
+        .1;
+    let info = &info[..info.len() - 1];
+    let mut bare = b"d4:info".to_vec();
+    bare.extend(info);
+    bare.push(b'e');
+    let path = s.dir.join("downloads").to_string_lossy().to_string();
+    add_torrent_bytes(&s, &bare, "", &path, "", true, false, "i2p").unwrap();
+    assert!(
+        add_torrent_bytes(&s, &bare, "", &path, "", true, false, "race")
+            .unwrap_err()
+            .contains("cannot share")
+    );
+    assert_eq!(placement(&s, "", "deleted-i2p").0, "deleted-i2p");
+    assert!(
+        add_torrent_bytes(&s, &bare, "", &path, "", true, false, "deleted-i2p")
+            .unwrap_err()
+            .contains("no engine")
+    );
+    let uri = format!(
+        "magnet:?xt=urn:btih:{}",
+        typhon_engine::torrent::hex_encode(&meta.info_hash)
+    );
+    assert!(
+        crate::magnets::request(&s, &uri, "", &path, "", false, "i2p")
+            .unwrap_err()
+            .contains("unsupported")
+    );
+    assert!(
+        crate::magnets::request(&s, &uri, "", &path, "", false, "race")
+            .unwrap_err()
+            .contains("cannot share")
+    );
+    let standard = torrent_bytes("standard-only");
+    assert!(
+        add_torrent_bytes(&s, &standard, "", &path, "", true, false, "i2p")
+            .unwrap_err()
+            .contains("network")
+    );
+}
+
+#[tokio::test]
+async fn i2p_boundary_stays_offline_after_sam_is_removed() {
+    let s = i2p_boundary_state("i2p-restart-boundary");
+    let engine = s.engines.get("i2p").unwrap();
+    let bytes = torrent_bytes("persisted-i2p");
+    // Existing I2P state, loaded before the daemon's next configuration.
+    let file = s.dir.join("persisted.torrent");
+    std::fs::write(&file, &bytes).unwrap();
+    engine
+        .manager
+        .add_torrent(file.to_str().unwrap(), s.dir.to_str().unwrap(), true, false)
+        .unwrap();
+    engine.manager.flush_all_resume();
+    let mut cfg = (*s.cfg()).clone();
+    cfg.engine
+        .iter_mut()
+        .find(|e| e.name == "i2p")
+        .unwrap()
+        .session
+        .remove("i2p_sam");
+    let restarted = crate::engines::EngineHost::offline(&cfg, &s.dir);
+    let engine = restarted.get("i2p").unwrap();
+    assert!(engine.swarm_network_i2p);
+    assert!(engine.blocked.get().is_some());
+    assert!(engine.engine_config.get().is_none());
+}
+
+#[test]
+fn i2p_boundary_spread_never_implicitly_selects_i2p() {
+    let s = i2p_boundary_state("i2p-spread-boundary");
+    let mut rule = crate::spread::Rule {
+        hoard: false,
+        targets: vec![],
+        strategy: Default::default(),
+        spread_set: true,
+        reserve: 0,
+        save_path: String::new(),
+    };
+    let plan = crate::spread::plan(&s, "x", &rule, true).unwrap().unwrap();
+    assert!(!format!("{:?}", plan.cands).contains("i2p"));
+    rule.targets = vec!["race".into(), "i2p".into()];
+    assert!(crate::spread::plan(&s, "x", &rule, true).is_err());
+}
+
+#[tokio::test]
+async fn i2p_boundary_refuses_pending_magnets_and_node_operations() {
+    let s = i2p_boundary_state("i2p-pending-boundary");
+    let bytes = torrent_bytes("pending-family");
+    let meta = typhon_engine::torrent::metainfo::parse_torrent_bytes(&bytes).unwrap();
+    let hash = typhon_engine::torrent::hex_encode(&meta.info_hash);
+    let path = s.dir.join("downloads").display().to_string();
+    crate::magnets::request(
+        &s,
+        &format!("magnet:?xt=urn:btih:{hash}"),
+        "",
+        &path,
+        "",
+        false,
+        "race",
+    )
+    .unwrap();
+    let i2p_bytes =
+        crate::export::with_trackers(&bytes, &[vec!["http://tracker.i2p/announce".into()]])
+            .unwrap();
+    assert!(
+        add_torrent_bytes(&s, &i2p_bytes, "", &path, "", true, false, "i2p")
+            .unwrap_err()
+            .contains("cannot share")
+    );
+    crate::magnets::forget(&s, &hash);
+    add_torrent_bytes(&s, &i2p_bytes, "", &path, "", true, false, "i2p").unwrap();
+    let response = post_node_handoff(
+        State(s.state.clone()),
+        Path("elsewhere".into()),
+        RawQuery(None),
+        keyed(KEY),
+        serde_json::json!({"info_hash":hash,"from":"192.0.2.1:1234"}).to_string(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = post_node_fetch(
+        State(s.state.clone()),
+        Path("elsewhere".into()),
+        RawQuery(None),
+        keyed(KEY),
+        serde_json::json!({"info_hash":"1".repeat(40),"engine":"i2p"}).to_string(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = get_torrent_file(
+        State(s.state.clone()),
+        Path(hash),
+        RawQuery(Some("transfer=standard".into())),
+        keyed(KEY),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn i2p_boundary_health_reports_a_lost_sam_session() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut io = tokio::io::BufReader::new(socket);
+        for reply in [
+            "HELLO REPLY RESULT=OK VERSION=3.1\n".to_string(),
+            "SESSION STATUS RESULT=OK\n".into(),
+            format!("NAMING REPLY RESULT=OK VALUE={}\n", "A".repeat(516)),
+        ] {
+            let mut command = String::new();
+            io.read_line(&mut command).await.unwrap();
+            io.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        }
+        std::future::pending::<()>().await;
+    });
+    let session = typhon_engine::i2p::Session::start(&at.to_string())
+        .await
+        .unwrap();
+    let s = i2p_boundary_state("i2p-health-boundary");
+    let engine = s.engines.get("i2p").unwrap();
+    let mut cfg: typhon_engine::config::EngineConfig =
+        serde_json::from_value(serde_json::json!({"i2p_sam":at.to_string()})).unwrap();
+    cfg.i2p_session = Some(session.clone());
+    assert!(engine.engine_config.set(cfg).is_ok());
+    session.close();
+    let (_, health) = crate::obs::health(&s);
+    let row = health["checks"]["engines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "i2p")
+        .unwrap();
+    assert_eq!(row["online"], false);
+    assert!(health.to_string().contains("SAM session disconnected"));
+    assert_ne!(health["status"], "healthy");
+    server.abort();
+}
