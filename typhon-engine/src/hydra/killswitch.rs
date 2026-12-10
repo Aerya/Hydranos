@@ -209,7 +209,7 @@ pub fn engine_verdict(
             // SAM itself is not encrypted. I2P protects the router's overlay,
             // not the application's connection to a public SAM endpoint.
             gaps.push("SAM is unencrypted to this public or invalid endpoint; use loopback or a trusted private network".into());
-            (Coverage::Uncovered, "I2P transport uses SAM, but the SAM endpoint is not local/private; its connection is not protected by I2P".into())
+            refuse("I2P SAM endpoint is public or invalid; its unencrypted connection is not protected by I2P".into())
         }
     } else if mode == "wireguard" {
         // The WireGuard block offers three choices per engine and nothing
@@ -1240,7 +1240,7 @@ mod tests {
     }
 
     #[test]
-    fn i2p_public_sam_is_uncovered_even_with_the_kill_switch() {
+    fn i2p_public_sam_is_blocked_by_the_kill_switch() {
         for armed in [false, true] {
             for (endpoint, covered) in [
                 ("127.0.0.1:7656", true),
@@ -1258,6 +1258,8 @@ mod tests {
                     state(&p, "race"),
                     if covered {
                         Coverage::Covered
+                    } else if armed {
+                        Coverage::Blocked
                     } else {
                         Coverage::Uncovered
                     },
@@ -1282,6 +1284,7 @@ mod tests {
                 );
                 if !covered {
                     assert!(!p.verdict("race").unwrap().gaps.is_empty());
+                    assert_eq!(p.blocked("race").is_some(), armed);
                 }
             }
         }

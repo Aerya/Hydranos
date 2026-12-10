@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Blocage des moteurs à SAM public ou invalide avec kill switch, refus du speedtest iperf3 I2P et restauration dans le moteur source des graduations interrompues dont les moteurs ont changé de réseau.
+
 - Adaptateurs I2P : reprise après erreur d’acceptation SOCKS, 16 places de handshake réservées aux trackers sur 128 et signalement des ponts SAM publics comme non protégés.
 
 - Le drain exclut les graduations I2P/réseau classique impossibles avant de décider une suppression. `hydranos-update` refuse une sortie Internet via un moteur I2P. Normalisation de `i2p_sam` à la lecture et délai de 5 secondes pour un handshake SAM silencieux.

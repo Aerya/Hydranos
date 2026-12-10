@@ -4770,6 +4770,20 @@ impl Store {
         Ok(())
     }
 
+    /// Update the path of one copy during rollback without relabelling others.
+    pub fn set_save_path_in(
+        &self,
+        info_hash: &str,
+        session: &str,
+        save_path: &str,
+    ) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE torrents SET save_path = ?3 WHERE info_hash = ?1 AND session = ?2",
+            rusqlite::params![info_hash, session, save_path],
+        )?;
+        Ok(())
+    }
+
     /// This COPY's category, or `None` when this session does not hold it.
     ///
     /// ⚠⚠ The session is not optional. A category is a property of the copy,
