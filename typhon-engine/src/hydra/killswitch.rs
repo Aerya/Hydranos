@@ -514,6 +514,10 @@ pub fn blocking_changed(cfg: &Config, host: &crate::engines::EngineHost) -> bool
         if e.blocked.get().is_some_and(|w| w == CONFIRM_HOLD) {
             return !cfg.network.mode_unconfirmed;
         }
+        // A SAM failure or network marker is not a changed kill-switch plan.
+        if e.swarm_network_i2p || e.network_blocked {
+            return e.network_plan_blocked != p.blocked(&e.id).is_some();
+        }
         let verify = e
             .blocked
             .get()

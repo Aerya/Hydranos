@@ -33,6 +33,8 @@ pub struct Engine {
     pub id: String,
     pub swarm_network_i2p: bool,
     pub network_blocked: bool,
+    /// Planned block at boot, separate from a failed SAM session or network marker.
+    pub network_plan_blocked: bool,
     pub role: String,
     pub listen_port: u16,
     pub bind_interface: String,
@@ -194,6 +196,7 @@ pub(crate) fn check_swarm_add(
         .iter()
         .any(|m| {
             m.info_hash == encoded
+                && m.state == "resolving"
                 && state
                     .engines
                     .get(&m.engine)
@@ -419,6 +422,8 @@ impl EngineHost {
                 id: id.to_string(),
                 swarm_network_i2p,
                 network_blocked: network_blocked.is_some(),
+                network_plan_blocked: (swarm_network_i2p || network_blocked.is_some())
+                    && crate::killswitch::plan(config).blocked(id).is_some(),
                 role: local.role.clone(),
                 listen_port: session.listen_port,
                 bind_interface: session.bind_interface.clone(),
@@ -853,7 +858,7 @@ impl EngineHost {
             u16,
         )> = Vec::new();
         let mut engines: Vec<&Engine> = self.engines().iter().collect();
-        engines.sort_by_key(|e| e.role != "race");
+        engines.sort_by_key(|e| (e.swarm_network_i2p, e.role != "race"));
         for engine in engines {
             let Some(handle) = engine.announce_policy.get() else {
                 continue;

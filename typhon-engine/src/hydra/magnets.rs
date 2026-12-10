@@ -464,6 +464,30 @@ pub fn retry(state: &AppState, info_hash: &str) -> bool {
     else {
         return false;
     };
+    // A failed row no longer reserves its hash. Recheck before making it
+    // active again, under the same per-hash gate as torrent admission.
+    let admission = if crate::engines::has_i2p(&state.engines) {
+        let Some(hash) = crate::store::hex20(&row.info_hash) else {
+            return false;
+        };
+        crate::engines::swarm_admission(&state.engines, &hash)
+    } else {
+        None
+    };
+    let _admission = admission
+        .as_ref()
+        .map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()));
+    if crate::engines::has_i2p(&state.engines) {
+        let Ok(m) = parse(&row.uri) else {
+            return false;
+        };
+        let Some(engine) = state.engines.get(&row.engine) else {
+            return false;
+        };
+        if validate_magnet_network(state, engine, &m.info_hash, &m.trackers).is_err() {
+            return false;
+        }
+    }
     row.state = "resolving".into();
     row.attempts = 0;
     row.next_try = 0;

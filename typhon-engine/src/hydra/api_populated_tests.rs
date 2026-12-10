@@ -1732,3 +1732,145 @@ async fn i2p_departure_is_not_cancelled_at_the_standard_twenty_second_budget() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn failed_standard_magnets_do_not_reserve_an_i2p_hash_and_cannot_restart_across_it() {
+    let s = i2p_boundary_state("failed-magnet-network");
+    let bytes =
+        crate::export::with_trackers(&torrent_bytes("failed-standard-magnet"), &[]).unwrap();
+    let hash = typhon_engine::torrent::hex_encode(
+        &typhon_engine::torrent::metainfo::parse_torrent_bytes(&bytes)
+            .unwrap()
+            .info_hash,
+    );
+    let path = s.dir.join("downloads").display().to_string();
+    crate::magnets::request(
+        &s,
+        &format!("magnet:?xt=urn:btih:{hash}"),
+        "",
+        &path,
+        "",
+        false,
+        "race",
+    )
+    .unwrap();
+    {
+        let store = s.store.lock().unwrap();
+        let mut row = store.magnet(&hash).unwrap().unwrap();
+        row.state = "failed".into();
+        store.put_magnet(&row).unwrap();
+    }
+    add_torrent_bytes(&s, &bytes, "", &path, "", true, false, "i2p").unwrap();
+    assert!(!crate::magnets::retry(&s, &hash));
+    assert_eq!(
+        s.store
+            .lock()
+            .unwrap()
+            .magnet(&hash)
+            .unwrap()
+            .unwrap()
+            .state,
+        "failed"
+    );
+}
+
+#[test]
+fn sam_and_marker_failures_do_not_fake_a_changed_kill_switch_plan() {
+    let s = i2p_boundary_state("sam-restart-plan");
+    let engine = s.engines.get("i2p").unwrap();
+    engine.blocked.set("SAM handshake failed".into()).unwrap();
+    assert!(!crate::killswitch::blocking_changed(&s.cfg(), &s.engines));
+    let mut changed = (*s.cfg()).clone();
+    changed.daemon.kill_switch = Some(true);
+    changed.engine[0].session.insert(
+        "i2p_sam".into(),
+        toml::Value::String("203.0.113.1:7656".into()),
+    );
+    assert!(crate::killswitch::blocking_changed(&changed, &s.engines));
+    let dir = s.dir.join("marker-host");
+    std::fs::create_dir_all(dir.join("race")).unwrap();
+    std::fs::write(dir.join("race/swarm-network"), "i2p").unwrap();
+    let cfg: crate::config::Config = toml::from_str("").unwrap();
+    let host = crate::engines::EngineHost::offline(&cfg, &dir);
+    assert!(host.get("race").unwrap().network_blocked);
+    assert!(!crate::killswitch::blocking_changed(&cfg, &host));
+}
+
+#[tokio::test]
+async fn slow_i2p_departures_cannot_take_all_workers_before_standard_engines() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use typhon_engine::torrent::meta::{tracker_key, TrackerSlot};
+    let s = i2p_boundary_state("i2p-departure-priority");
+    let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_url = format!("http://{}/announce", slow.local_addr().unwrap());
+    let fast = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fast_url = format!("http://{}/announce", fast.local_addr().unwrap());
+    let stuck = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        loop {
+            sockets.push(slow.accept().await.unwrap().0);
+        }
+    });
+    let replied = tokio::spawn(async move {
+        let (mut socket, _) = fast.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        assert!(String::from_utf8_lossy(&request).contains("event=stopped"));
+        let body = b"d8:intervali1800e5:peers0:e";
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        socket.write_all(body).await.unwrap();
+    });
+    // Local tracker stand-ins isolate worker ordering, independently of SAM.
+    for (id, url, count) in [("i2p", slow_url, 64), ("hoard", fast_url, 1)] {
+        let engine = s.engines.get(id).unwrap();
+        let policy = crate::announce::policy::Policy {
+            peer_id: "-HY0001-abcdefghijkl".into(),
+            no_ipv6: true,
+            ..Default::default()
+        };
+        assert!(engine
+            .announce_policy
+            .set(Arc::new(std::sync::RwLock::new(Arc::new(policy))))
+            .is_ok());
+        for n in 0..count {
+            let (hash, _) = engine
+                .manager
+                .add_torrent_bytes(
+                    &torrent_bytes(&format!("departure-{id}-{n}")),
+                    &s.dir.join("downloads").display().to_string(),
+                    true,
+                    false,
+                )
+                .unwrap();
+            let t = engine.manager.get(&hash).unwrap();
+            *t.live_trackers.write() = vec![vec![url.clone()]];
+            t.announce_book.lock().unwrap().push(TrackerSlot {
+                key: tracker_key(&url),
+                started: true,
+                stopped_owed: true,
+                ..Default::default()
+            });
+        }
+    }
+    let sent = s
+        .engines
+        .depart_all(std::time::Duration::from_secs(5))
+        .await;
+    assert_eq!(
+        sent, 1,
+        "the standard departure must finish despite 64 stuck I2P requests"
+    );
+    replied.await.unwrap();
+    stuck.abort();
+}

@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Arrêt : départs classiques prioritaires avant I2P ; auto-contrôle de port ignoré pour les pairs I2P. Un blocage SAM ou de marqueur ne provoque plus à lui seul un faux redémarrage ; un magnet échoué ne réserve plus son hash contre un torrent sur l'autre réseau et sa relance est revalidée. Documentation de configuration séparée des rapports de tests conservés dans la PR.
+
 - Chiffrement à chaud fondé sur le réseau du moteur en cours, redémarrage requis après ajout/changement/retrait de SAM, conservation exacte des `.torrent` classiques et compatibilité des trackers `.i2p` derrière un proxy existant. Un marqueur illisible ne bloque plus un moteur classique ; port BEP 10 I2P virtuel 6881 et délai `stopped` de 240 secondes par tracker.
 
 - Gardes I2P limitées au transport et au hash : comportement IPv6 Docker conservé, trackers inutilisables ignorés individuellement, repli classique et ajouts en attente sous kill switch/Gluetun maintenus. Les lignes de moteurs supprimés ne créent plus de conflit réseau ; marqueur écrit par fichier temporaire et renommage, verrou par hash résistant aux paniques, refus explicite de `i2p://unavailable`.
