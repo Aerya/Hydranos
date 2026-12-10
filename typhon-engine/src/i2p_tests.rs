@@ -440,3 +440,36 @@ async fn i2p_lookup_timeout_preserves_session_and_drains_a_partial_late_reply() 
         1
     );
 }
+
+#[test]
+fn i2p_sam_is_normalized_when_engine_config_is_deserialized() {
+    for (raw, expected) in [(" \t ", ""), (" 127.0.0.1:7656 ", "127.0.0.1:7656")] {
+        let config: crate::config::EngineConfig =
+            serde_json::from_value(serde_json::json!({"i2p_sam":raw})).unwrap();
+        assert_eq!(config.i2p_sam, expected);
+        assert_eq!(config.listens(), expected.is_empty());
+        let config: crate::config::EngineConfig =
+            toml::from_str(&format!("i2p_sam = {raw:?}\n")).unwrap();
+        assert_eq!(config.i2p_sam, expected);
+    }
+}
+
+#[tokio::test]
+async fn i2p_silent_sam_hello_fails_within_five_seconds() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let (seen, waiting) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert!(line(&mut socket).await.unwrap().starts_with("HELLO "));
+        let _ = seen.send(());
+        std::future::pending::<()>().await;
+    });
+    let startup = tokio::spawn(async move { Session::start(&at.to_string()).await });
+    waiting.await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    let error = startup.await.unwrap().unwrap_err();
+    assert!(error.contains("SAM hello timed out"), "{error}");
+    server.abort();
+}

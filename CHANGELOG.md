@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Le drain exclut les graduations I2P/réseau classique impossibles avant de décider une suppression. `hydranos-update` refuse une sortie Internet via un moteur I2P. Normalisation de `i2p_sam` à la lecture et délai de 5 secondes pour un handshake SAM silencieux.
+
 - Les sondes Internet du contrôle réseau ignorent les moteurs I2P, avec ou sans kill switch. Un timeout de résolution SAM échoue pour la requête concernée sans fermer la session ni les connexions existantes ; les réponses tardives sont lues avant la requête suivante.
 
 - Refus des mappings UPnP/NAT-PMP pour les moteurs I2P, même avec `auto_port_forward` : les connexions passent exclusivement par SAM. Quatre transferts synthétiques Java I2P/i2pd vérifiés sur le réseau public dans les deux sens ; limites de reprise documentées.

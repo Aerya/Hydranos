@@ -52,6 +52,11 @@ impl Drop for Session {
 fn invalid(message: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message)
 }
+/// Normalize once during both TOML and JSON configuration deserialization.
+pub fn deserialize_sam<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let value = <String as serde::Deserialize>::deserialize(d)?;
+    Ok(value.trim().to_string())
+}
 /// Numeric address avoids sending a SAM router hostname to the host resolver.
 pub fn endpoint(value: &str) -> Result<SocketAddr, String> {
     value
@@ -94,9 +99,13 @@ async fn command(s: &mut TcpStream, cmd: &str, prefix: &str) -> std::io::Result<
     Ok(reply)
 }
 async fn hello(at: SocketAddr) -> std::io::Result<TcpStream> {
-    let mut s = TcpStream::connect(at).await?;
-    command(&mut s, "HELLO VERSION MIN=3.1 MAX=3.1\n", "HELLO REPLY ").await?;
-    Ok(s)
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut s = TcpStream::connect(at).await?;
+        command(&mut s, "HELLO VERSION MIN=3.1 MAX=3.1\n", "HELLO REPLY ").await?;
+        Ok(s)
+    })
+    .await
+    .map_err(|_| invalid("SAM hello timed out"))?
 }
 fn b64_destination(s: &str) -> bool {
     (516..=2048).contains(&s.len())
