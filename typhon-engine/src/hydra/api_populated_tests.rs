@@ -1506,3 +1506,86 @@ async fn i2p_boundary_health_reports_a_lost_sam_session() {
     assert_ne!(health["status"], "healthy");
     server.abort();
 }
+
+#[tokio::test]
+async fn standard_only_adds_keep_fallback_and_wait_when_engine_is_blocked() {
+    let s = st("standard-only-compat");
+    let engine = s.engines.get("race").unwrap();
+    engine
+        .blocked
+        .set("held by kill switch or gluetun verification".into())
+        .unwrap();
+    assert!(!crate::engines::has_i2p(&s.engines));
+    let valid = "https://tracker.example/announce";
+    let bytes = crate::export::with_trackers(
+        &torrent_bytes("classic-compat"),
+        &[vec![
+            valid.into(),
+            "not a URL".into(),
+            "http://private.i2p/announce".into(),
+        ]],
+    )
+    .unwrap();
+    let path = s.dir.join("download").display().to_string();
+    let (hash, _) =
+        add_torrent_bytes(&s, &bytes, "", &path, "", true, false, "removed-engine").unwrap();
+    assert!(engine
+        .manager
+        .get(&crate::store::hex20(&hash).unwrap())
+        .is_some());
+    let stored = s
+        .store
+        .lock()
+        .unwrap()
+        .torrent_blob(&hash)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        typhon_engine::torrent::metainfo::parse_torrent_bytes(&stored)
+            .unwrap()
+            .into_trackers(),
+        vec![vec![valid.to_string()]]
+    );
+    let uri = format!("magnet:?xt=urn:btih:{}&tr=not-a-url&tr=http%3A%2F%2Fprivate.i2p%2Fannounce&tr=https%3A%2F%2Ftracker.example%2Fannounce", "ab".repeat(20));
+    assert!(crate::magnets::request(&s, &uri, "", &path, "", false, "removed-engine").is_ok());
+}
+
+#[test]
+fn i2p_admission_is_per_hash_and_survives_poisoning() {
+    let s = i2p_boundary_state("admission-per-hash");
+    let first = crate::engines::swarm_admission(&s.engines, &[81; 20]).unwrap();
+    assert!(std::panic::catch_unwind(|| {
+        let _held = first.lock().unwrap();
+        panic!("injected panic");
+    })
+    .is_err());
+    let again = crate::engines::swarm_admission(&s.engines, &[81; 20]).unwrap();
+    assert!(Arc::ptr_eq(&first, &again));
+    let _held = again.lock().unwrap_or_else(|e| e.into_inner());
+    let other = crate::engines::swarm_admission(&s.engines, &[82; 20]).unwrap();
+    assert!(
+        other.try_lock().is_ok(),
+        "a blocked hash cannot block unrelated adds"
+    );
+    let standard = st("standard-no-admission");
+    assert!(crate::engines::swarm_admission(&standard.engines, &[81; 20]).is_none());
+}
+
+#[test]
+fn i2p_admission_does_not_assign_removed_engine_rows_to_another_network() {
+    let s = i2p_boundary_state("orphan-network-row");
+    let bytes = torrent_bytes("orphan-row");
+    let meta = typhon_engine::torrent::metainfo::parse_torrent_bytes(&bytes).unwrap();
+    let hash = typhon_engine::torrent::hex_encode(&meta.info_hash);
+    s.store
+        .lock()
+        .unwrap()
+        .insert_torrent(&hash, "removed-engine", &bytes, "", "", 0., true, "")
+        .unwrap();
+    for id in ["race", "i2p"] {
+        assert!(
+            crate::engines::check_swarm_add(&s, s.engines.get(id).unwrap(), &meta.info_hash)
+                .is_ok()
+        );
+    }
+}

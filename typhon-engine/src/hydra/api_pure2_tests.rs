@@ -203,13 +203,13 @@ async fn an_unknown_category_lands_in_race_by_default() {
     assert!(path.is_empty());
 }
 
-/// Keep an explicit missing name so admission can refuse it without fallback.
+/// Standard-only placement retains its historical fallback for missing engines.
 #[tokio::test]
-async fn an_override_naming_no_engine_of_this_node_stays_explicit() {
+async fn an_override_naming_no_engine_keeps_standard_placement() {
     let s = state_from("placement-bad", &format!("[daemon]\napi_key = \"{KEY}\"\n"));
     let (engine, _) = placement(&s.state, "no-such-category", "no-such-engine");
     assert_eq!(
-        engine, "no-such-engine",
-        "the add must reject this missing engine without fallback"
+        engine, "race",
+        "standard-only installations keep their existing fallback"
     );
 }

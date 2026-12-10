@@ -300,11 +300,11 @@ pub async fn handoff(
             return Err("name an explicit standard engine for node handoff".into());
         }
     } else {
-        let target = list
-            .iter()
-            .find(|e| e["id"] == engine)
-            .ok_or("unknown remote engine")?;
-        if is_i2p(target) {
+        let target = list.iter().find(|e| e["id"] == engine);
+        if target.is_none() && list.iter().any(is_i2p) {
+            return Err("unknown remote engine on an I2P-capable node".into());
+        }
+        if target.is_some_and(is_i2p) {
             return Err("I2P node handoff is unsupported".into());
         }
     }

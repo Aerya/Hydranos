@@ -165,6 +165,9 @@ fn decode_destination(s: &str) -> Result<Vec<u8>, String> {
 /// Shared pre-DNS network boundary for announce, scrape and magnet trackers.
 pub fn validate_tracker(url: &str, i2p: bool) -> Result<(), String> {
     let parsed = url::Url::parse(url).map_err(|_| "invalid tracker URL")?;
+    if parsed.scheme() == "i2p" {
+        return Err("I2P tracker unavailable; no SAM route".into());
+    }
     let host = parsed
         .host_str()
         .unwrap_or("")
@@ -175,6 +178,20 @@ pub fn validate_tracker(url: &str, i2p: bool) -> Result<(), String> {
         return Err("tracker network does not match the engine (I2P/standard)".into());
     }
     Ok(())
+}
+
+/// Retain useful standard trackers without refusing a whole torrent/magnet.
+pub fn standard_tracker_tiers(tiers: &[Vec<String>]) -> Vec<Vec<String>> {
+    tiers
+        .iter()
+        .map(|tier| {
+            tier.iter()
+                .filter(|url| validate_tracker(url, false).is_ok())
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .filter(|tier| !tier.is_empty())
+        .collect()
 }
 
 fn i2p_name(s: &str) -> bool {
@@ -573,6 +590,9 @@ pub fn for_proxy(proxy: &str) -> Option<Arc<Session>> {
         .upgrade()
 }
 pub fn announce_url(proxy: &str, url: &str) -> Result<String, String> {
+    if url.starts_with("i2p://") {
+        return Err("I2P tracker unavailable; no SAM route".into());
+    }
     validate_tracker(url, for_proxy(proxy).is_some())?;
     let Some(session) = for_proxy(proxy) else {
         return Ok(url.to_string());

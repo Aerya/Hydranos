@@ -109,7 +109,7 @@ impl MagnetJobs {
     pub fn start(
         self: &Arc<Self>,
         info_hash: [u8; 20],
-        trackers: Vec<String>,
+        mut trackers: Vec<String>,
         seed_peers: Vec<SocketAddr>,
         config: &EngineConfig,
         binding_id: Option<u32>,
@@ -142,9 +142,8 @@ impl MagnetJobs {
         let refusal = if !config.i2p_sam.is_empty() {
             Some("I2P magnets are unsupported; add a .torrent file".to_string())
         } else {
-            trackers
-                .iter()
-                .find_map(|url| crate::i2p::validate_tracker(url, false).err())
+            trackers.retain(|url| crate::i2p::validate_tracker(url, false).is_ok());
+            None
         };
         if let Some(error) = refusal {
             if let Ok(mut map) = self.map.lock() {
@@ -741,17 +740,38 @@ mod tests {
 mod i2p_boundary_tests {
     #[test]
     fn i2p_magnets_are_rejected_before_starting_any_discovery() {
-        for (sam, trackers) in [
-            ("127.0.0.1:7656", vec![]),
-            ("", vec!["http://private.i2p/announce".to_string()]),
-        ] {
-            let jobs = std::sync::Arc::new(super::MagnetJobs::default());
-            let config = serde_json::from_value(serde_json::json!({"i2p_sam": sam})).unwrap();
-            assert!(jobs.start([9; 20], trackers, vec![], &config, None, None));
-            assert!(matches!(
-                jobs.state_of(&[9; 20]),
-                Some(super::JobState::Failed(_))
-            ));
-        }
+        let jobs = std::sync::Arc::new(super::MagnetJobs::default());
+        let config =
+            serde_json::from_value(serde_json::json!({"i2p_sam": "127.0.0.1:7656"})).unwrap();
+        assert!(jobs.start([9; 20], vec![], vec![], &config, None, None));
+        assert!(matches!(
+            jobs.state_of(&[9; 20]),
+            Some(super::JobState::Failed(_))
+        ));
+    }
+}
+
+#[cfg(test)]
+mod standard_compat_tests {
+    #[tokio::test]
+    async fn standard_magnets_skip_unusable_trackers_without_immediate_refusal() {
+        let jobs = std::sync::Arc::new(super::MagnetJobs::default());
+        let config = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(jobs.start(
+            [31; 20],
+            vec![
+                "not a URL".into(),
+                "http://private.i2p/announce".into(),
+                "http://127.0.0.1:9/announce".into()
+            ],
+            vec![],
+            &config,
+            None,
+            None
+        ));
+        assert!(matches!(
+            jobs.state_of(&[31; 20]),
+            Some(super::JobState::Resolving)
+        ));
     }
 }

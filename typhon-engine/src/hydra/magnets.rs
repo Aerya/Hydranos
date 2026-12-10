@@ -175,11 +175,12 @@ pub fn request_with_options(
     engine_override: &str,
     options: &AddOptions,
 ) -> Result<String, String> {
-    let _network_admission = crate::engines::SWARM_ADMISSION
-        .lock()
-        .map_err(|_| "network admission lock")?;
     let m = parse(uri)?;
     let hash = hex(&m.info_hash);
+    let admission = crate::engines::swarm_admission(&state.engines, &m.info_hash);
+    let _network_admission = admission
+        .as_ref()
+        .map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()));
     // The category's spread, decided once (see `api::add_torrent_bytes`). A
     // magnet's size is not known yet, so the byte and space figures it moves
     // are the ones measured, not its own.
@@ -234,14 +235,11 @@ fn validate_magnet_network(
     state: &AppState,
     engine: &crate::engines::Engine,
     hash: &[u8; 20],
-    trackers: &[String],
+    _trackers: &[String],
 ) -> Result<(), String> {
     crate::engines::check_swarm_add(state, engine, hash)?;
     if engine.swarm_network_i2p {
         return Err("I2P magnets are unsupported; add a .torrent file".into());
-    }
-    for tracker in trackers {
-        typhon_engine::i2p::validate_tracker(tracker, false)?;
     }
     Ok(())
 }

@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Gardes I2P limitées au transport et au hash : comportement IPv6 Docker conservé, trackers inutilisables ignorés individuellement, repli classique et ajouts en attente sous kill switch/Gluetun maintenus. Les lignes de moteurs supprimés ne créent plus de conflit réseau ; marqueur écrit par fichier temporaire et renommage, verrou par hash résistant aux paniques, refus explicite de `i2p://unavailable`.
+
 - Frontière I2P partagée avant DNS et ajout, séparation persistante au redémarrage, refus des magnets/RSS/transferts inter-nœuds I2P non pris en charge et de la répartition mixte. Les admissions SOCKS saturées attendent ; état SAM perdu visible dans la santé, identifiants Base64/b32 unifiés, limite par destination et scrape I2P de 210 secondes.
 
 - Blocage des moteurs à SAM public ou invalide avec kill switch, refus du speedtest iperf3 I2P et restauration dans le moteur source des graduations interrompues dont les moteurs ont changé de réseau.

@@ -655,3 +655,22 @@ async fn i2p_full_tracker_slots_wait_instead_of_refusing() {
         .unwrap();
     session.close();
 }
+
+#[test]
+fn i2p_unavailable_tracker_is_refused_explicitly() {
+    let error = announce_url("", "i2p://unavailable").unwrap_err();
+    assert!(error.contains("I2P tracker unavailable"));
+}
+#[test]
+fn i2p_standard_tracker_filter_preserves_usable_trackers() {
+    let valid = "https://tracker.example/announce".to_string();
+    assert_eq!(
+        standard_tracker_tiers(&[vec![
+            "not a url".into(),
+            "http://private.i2p/announce".into(),
+            "i2p://unavailable".into(),
+            valid.clone()
+        ]]),
+        vec![vec![valid]]
+    );
+}

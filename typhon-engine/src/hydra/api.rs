@@ -2802,7 +2802,9 @@ pub(crate) fn placement(
     // ("hoard" or "race"), which names a behaviour, not one of the engines a
     // node may host. Without this a torrent could never be placed in `vpn1`,
     // whatever the config said.
-    if !engine_override.is_empty() {
+    if !engine_override.is_empty()
+        && (state.engines.get(engine_override).is_some() || crate::engines::has_i2p(&state.engines))
+    {
         return (engine_override.to_string(), path);
     }
 
@@ -3039,9 +3041,6 @@ pub(crate) fn place_torrent_bytes(
     stop_if_isolated: bool,
     seed_only: bool,
 ) -> Result<Placed, String> {
-    let _network_admission = crate::engines::SWARM_ADMISSION
-        .lock()
-        .map_err(|_| "network admission lock")?;
     // Born seed-only: asked by this add or by the category it lands in. The
     // single funnel every add goes through, so no add path can miss it.
     let seed_only = born_seed_only(state, category, seed_only);
@@ -3052,6 +3051,10 @@ pub(crate) fn place_torrent_bytes(
     let meta = typhon_engine::torrent::metainfo::parse_torrent_bytes(bytes)
         .map_err(|e| format!("torrent file did not parse: {e}"))?;
     let hash = typhon_engine::torrent::hex_encode(&meta.info_hash);
+    let admission = crate::engines::swarm_admission(&state.engines, &meta.info_hash);
+    let _network_admission = admission
+        .as_ref()
+        .map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()));
 
     let (engine_id, category_path) = placement(state, category, engine_override);
     // No inferred destination: with neither an explicit savepath nor a category
@@ -3078,10 +3081,22 @@ pub(crate) fn place_torrent_bytes(
     };
 
     crate::engines::check_swarm_add(state, engine, &meta.info_hash)?;
-    for tracker in meta.tracker_tiers().iter().flatten() {
-        typhon_engine::i2p::validate_tracker(tracker, engine.swarm_network_i2p)?;
-    }
-    if engine.blocked.get().is_some() {
+    let cleaned;
+    let bytes = if engine.swarm_network_i2p {
+        for tracker in meta.tracker_tiers().iter().flatten() {
+            typhon_engine::i2p::validate_tracker(tracker, true)?;
+        }
+        bytes
+    } else {
+        let tiers = typhon_engine::i2p::standard_tracker_tiers(meta.tracker_tiers());
+        if tiers != meta.tracker_tiers() {
+            cleaned = crate::export::with_trackers(bytes, &tiers)?;
+            &cleaned
+        } else {
+            bytes
+        }
+    };
+    if engine.network_blocked {
         return Err("engine network is blocked".into());
     }
 

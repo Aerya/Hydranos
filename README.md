@@ -25,7 +25,7 @@ Les nouvelles installations système utilisent un compte `hydranos` dédié ; le
 
 **Contribution I2P proposée en amont**
 
-- **Moteurs Race/Hoard dédiés I2P** : routeur SAM externe sans VPN supplémentaire, séparation persistante des réseaux et refus explicite des fonctions non prises en charge ; [configuration, validations et limites](docs/I2P.md) · [PR amont #197](https://github.com/Kheopsian/Hydranos/pull/197).
+- **Moteurs Race/Hoard dédiés I2P** : routeur SAM externe sans VPN supplémentaire, séparation persistante des réseaux, compatibilité des installations classiques et refus explicite des fonctions non prises en charge ; [configuration, validations et limites](docs/I2P.md) · [PR amont #197](https://github.com/Kheopsian/Hydranos/pull/197).
 
 **Également intégrés au projet d’origine**
 
