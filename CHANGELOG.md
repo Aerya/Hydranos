@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Les sondes Internet du contrôle réseau ignorent les moteurs I2P, avec ou sans kill switch. Un timeout de résolution SAM échoue pour la requête concernée sans fermer la session ni les connexions existantes ; les réponses tardives sont lues avant la requête suivante.
+
 - Refus des mappings UPnP/NAT-PMP pour les moteurs I2P, même avec `auto_port_forward` : les connexions passent exclusivement par SAM. Quatre transferts synthétiques Java I2P/i2pd vérifiés sur le réseau public dans les deux sens ; limites de reprise documentées.
 
 - Synchronisation des 15 commits amont du 8 décembre 2026 : annonces et régulation par tracker, limites de partage, métadonnées, sécurité des filtres IP et installation système. Ajouts propres au fork conservés.

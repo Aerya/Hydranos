@@ -183,25 +183,28 @@ impl Session {
                 // Resolve on the control connection which owns the tunnels.
                 // A standalone SAM lookup socket cannot resolve uncached b32
                 // names with some router implementations.
-                let result = tokio::time::timeout(
-                    TIMEOUT,
-                    command(
+                // The caller owns its deadline. Keep reading a timed-out
+                // request's reply here: cancelling a partial SAM line would
+                // lose framing or give that late reply to the next lookup.
+                // A slow name must not destroy the identity or existing peers.
+                if reply.is_closed() {
+                    continue;
+                }
+                let lookup_command = format!("NAMING LOOKUP NAME={name}\n");
+                let result = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    response = command(
                         &mut control,
-                        &format!("NAMING LOOKUP NAME={name}\n"),
+                        &lookup_command,
                         "NAMING REPLY ",
-                    ),
-                )
-                .await;
+                    ) => response,
+                };
                 let result = match result {
-                    Ok(Ok(response)) => field(&response, "VALUE=")
+                    Ok(response) => field(&response, "VALUE=")
                         .filter(|s| b64_destination(s))
                         .map(str::to_string)
                         .ok_or_else(|| "SAM lookup returned invalid destination".into()),
-                    Ok(Err(e)) => Err(e.to_string()),
-                    Err(_) => {
-                        let _ = reply.send(Err("SAM lookup timed out".into()));
-                        break;
-                    }
+                    Err(e) => Err(e.to_string()),
                 };
                 let _ = reply.send(result);
             }
@@ -289,14 +292,18 @@ impl Session {
                 cached
             } else {
                 let (reply, result) = tokio::sync::oneshot::channel();
-                self.lookup
-                    .send((destination.to_string(), reply))
-                    .await
-                    .map_err(|_| invalid("SAM control disconnected"))?;
-                let value = result
-                    .await
-                    .map_err(|_| invalid("SAM control disconnected"))?
-                    .map_err(|e| invalid(&e))?;
+                let value = tokio::time::timeout(TIMEOUT, async {
+                    self.lookup
+                        .send((destination.to_string(), reply))
+                        .await
+                        .map_err(|_| invalid("SAM control disconnected"))?;
+                    result
+                        .await
+                        .map_err(|_| invalid("SAM control disconnected"))?
+                        .map_err(|e| invalid(&e))
+                })
+                .await
+                .map_err(|_| invalid("SAM lookup timed out"))??;
                 self.names
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())

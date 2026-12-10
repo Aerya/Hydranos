@@ -16623,6 +16623,13 @@ async fn post_network_check(
                 Some(crate::engines::session_socks5_url(session)).filter(|u| !u.is_empty())
             };
             let id = format!("{prefix}_{engine}");
+            if !session.i2p_sam.trim().is_empty() {
+                results.push(serde_json::json!({
+                    "id": id, "label": label, "status": "warn",
+                    "detail": "not measured: I2P-only engine uses SAM; no Internet echo request is sent on its behalf",
+                }));
+                continue;
+            }
             if let Some(why) = plan.blocked(engine) {
                 results.push(serde_json::json!({
                     "id": id, "label": label, "status": "warn",
