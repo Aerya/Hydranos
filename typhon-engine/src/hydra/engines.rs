@@ -206,7 +206,7 @@ pub(crate) fn check_swarm_add(
 }
 
 // Persist the engine's network before it can announce anything. A changed or
-// unreadable marker fails closed, including when a malformed override vanished.
+// unreadable I2P marker fails closed, including when an override vanished.
 fn pin_swarm_network(dir: &std::path::Path, i2p: bool) -> (bool, Option<String>) {
     pin_swarm_network_with(dir, i2p, write_network_marker)
 }
@@ -221,7 +221,7 @@ fn pin_swarm_network_with(
     match std::fs::read_to_string(&path) {
         Ok(saved) if saved.trim() == requested => return (i2p, None),
         Ok(saved) if !saved.trim().is_empty() => return (saved.trim() != "standard", Some("engine network changed; restore its configuration or empty its catalogue and explicitly reset swarm-network".into())),
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return (i2p, Some("cannot read engine network marker".into())),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return (i2p, i2p.then(|| "cannot read engine network marker".into())),
         _ => {}
     }
     if write(dir, requested).is_err() && i2p {
@@ -245,18 +245,20 @@ fn write_network_marker(dir: &std::path::Path, requested: &str) -> std::io::Resu
 /// caps, the peer idle timeout and the choker. Called when the engine is built
 /// and again whenever the settings are saved; `engine_config` hands the same
 /// values to `session::start`, so the two paths cannot disagree.
-pub fn apply_live_settings(manager: &TorrentManager, session: &crate::config::Session) {
+pub fn apply_live_settings(
+    manager: &TorrentManager,
+    session: &crate::config::Session,
+    swarm_network_i2p: bool,
+) {
     let (up, down) = session.rate_caps();
     manager.rates().engine.up.set_rate(up);
     manager.rates().engine.down.set_rate(down);
     manager.policy().set_idle_timeout_secs(session.peer_timeout);
-    manager
-        .policy()
-        .set_encryption(if session.i2p_sam.is_empty() {
-            &session.peer_encryption
-        } else {
-            "allow"
-        });
+    manager.policy().set_encryption(if !swarm_network_i2p {
+        &session.peer_encryption
+    } else {
+        "allow"
+    });
     manager
         .policy()
         .set_unknown_hash_limit(session.max_unknown_infohash_per_ip);
@@ -396,7 +398,7 @@ impl EngineHost {
 
             // Before resume, so no torrent ever runs a moment uncapped.
             manager.rates().set_client(client_rates.clone());
-            apply_live_settings(&manager, session);
+            apply_live_settings(&manager, session, swarm_network_i2p);
 
             // So the startup screen can count this engine's restore while
             // it runs (`startup::snapshot`).
@@ -488,7 +490,7 @@ impl EngineHost {
         let mut n = 0;
         for local in config.local_engines() {
             if let Some(e) = self.get(&local.id) {
-                apply_live_settings(&e.manager, &local.session);
+                apply_live_settings(&e.manager, &local.session, e.swarm_network_i2p);
                 e.announce_sort.set(local.session.announce_sort);
                 n += 1;
             }
@@ -916,13 +918,24 @@ impl EngineHost {
         };
         let policy = handle.read().unwrap_or_else(|p| p.into_inner()).clone();
         let port = engine.manager.announced_port(engine.session.listen_port);
+        let budget = if engine.swarm_network_i2p {
+            // depart visits trackers sequentially; each SAM HTTP request can take 210 s.
+            let trackers = t
+                .live_trackers
+                .read()
+                .iter()
+                .map(Vec::len)
+                .sum::<usize>()
+                .max(1);
+            std::time::Duration::from_secs(240u64.saturating_mul(trackers as u64))
+        } else {
+            std::time::Duration::from_secs(20)
+        };
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(20),
-                    crate::announce::runner::depart(t, policy, port),
-                )
-                .await;
+                let _ =
+                    tokio::time::timeout(budget, crate::announce::runner::depart(t, policy, port))
+                        .await;
             });
         }
     }
@@ -2311,5 +2324,17 @@ mod i2p_marker_compat_tests {
             (false, None)
         );
         assert!(pin_swarm_network_with(&s.dir, true, failure).1.is_some());
+    }
+}
+
+#[cfg(test)]
+mod i2p_unreadable_marker_tests {
+    #[test]
+    fn an_unreadable_marker_does_not_block_a_standard_engine() {
+        let s = crate::api::testing::state_from("marker-unreadable", "");
+        let dir = s.dir.join("unreadable-marker");
+        std::fs::create_dir_all(dir.join("swarm-network")).unwrap();
+        assert_eq!(super::pin_swarm_network(&dir, false), (false, None));
+        assert!(super::pin_swarm_network(&dir, true).1.is_some());
     }
 }

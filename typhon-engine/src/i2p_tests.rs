@@ -662,15 +662,84 @@ fn i2p_unavailable_tracker_is_refused_explicitly() {
     assert!(error.contains("I2P tracker unavailable"));
 }
 #[test]
-fn i2p_standard_tracker_filter_preserves_usable_trackers() {
-    let valid = "https://tracker.example/announce".to_string();
+fn standard_proxy_can_route_i2p_names_without_a_sam_session() {
+    let proxy = "http://127.0.0.1:4444";
+    assert!(validate_tracker_on("http://private.i2p/announce", proxy).is_ok());
+    assert!(validate_tracker_on("not a URL", proxy).is_err());
+    assert!(announce_url(proxy, "i2p://unavailable").is_err());
     assert_eq!(
-        standard_tracker_tiers(&[vec![
-            "not a url".into(),
-            "http://private.i2p/announce".into(),
-            "i2p://unavailable".into(),
-            valid.clone()
-        ]]),
-        vec![vec![valid]]
+        announce_url(proxy, "http://private.i2p/announce").unwrap(),
+        "http://private.i2p/announce"
+    );
+}
+
+#[tokio::test]
+async fn standard_i2p_tracker_announces_and_scrapes_use_the_configured_http_proxy() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            requests.push(http_line(&mut socket).await.unwrap());
+            while !http_line(&mut socket).await.unwrap().is_empty() {}
+            let body = b"d8:intervali1800e5:peers0:5:filesdee";
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            socket.write_all(body).await.unwrap();
+        }
+        requests
+    });
+    crate::tracker::http::announce_on(
+        "http://private.i2p/announce",
+        &[1; 20],
+        b"-HY0001-abcdefghijkl",
+        1,
+        0,
+        0,
+        1,
+        "",
+        "",
+        &proxy,
+    )
+    .await
+    .unwrap();
+    crate::tracker::scrape::http_scrape_on(
+        "http://private.i2p/scrape",
+        &[[1; 20]],
+        "test",
+        "",
+        &proxy,
+    )
+    .await
+    .unwrap();
+    let requests = server.await.unwrap();
+    assert!(requests[0].starts_with("GET http://private.i2p/announce?"));
+    assert!(requests[1].starts_with("GET http://private.i2p/scrape?"));
+}
+
+#[tokio::test]
+async fn i2p_extension_port_is_virtual_while_tcp_keeps_its_port() {
+    use crate::{crypto::stream::CryptoStream, peer::transport::PeerTransport};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (second, _) = listener.accept().await.unwrap();
+    assert_eq!(
+        CryptoStream::plain(PeerTransport::I2p(first)).advertised_port(54321),
+        6881
+    );
+    assert_eq!(
+        CryptoStream::plain(PeerTransport::Tcp(second)).advertised_port(54321),
+        54321
     );
 }

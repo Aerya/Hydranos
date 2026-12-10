@@ -1541,10 +1541,8 @@ async fn standard_only_adds_keep_fallback_and_wait_when_engine_is_blocked() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        typhon_engine::torrent::metainfo::parse_torrent_bytes(&stored)
-            .unwrap()
-            .into_trackers(),
-        vec![vec![valid.to_string()]]
+        stored, bytes,
+        "standard metainfo must remain byte-for-byte unchanged"
     );
     let uri = format!("magnet:?xt=urn:btih:{}&tr=not-a-url&tr=http%3A%2F%2Fprivate.i2p%2Fannounce&tr=https%3A%2F%2Ftracker.example%2Fannounce", "ab".repeat(20));
     assert!(crate::magnets::request(&s, &uri, "", &path, "", false, "removed-engine").is_ok());
@@ -1588,4 +1586,149 @@ fn i2p_admission_does_not_assign_removed_engine_rows_to_another_network() {
                 .is_ok()
         );
     }
+}
+
+#[tokio::test]
+async fn i2p_departure_is_not_cancelled_at_the_standard_twenty_second_budget() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use typhon_engine::torrent::meta::{tracker_key, TrackerSlot};
+    let s = i2p_boundary_state("i2p-slow-departure");
+    async fn sam_line(socket: &mut tokio::net::TcpStream) -> String {
+        let mut bytes = Vec::new();
+        loop {
+            let b = socket.read_u8().await.unwrap();
+            if b == b'\n' {
+                break;
+            }
+            bytes.push(b);
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sam = listener.local_addr().unwrap();
+    let (send_stream, receive_stream) = tokio::sync::oneshot::channel();
+    let send_stream = Arc::new(std::sync::Mutex::new(Some(send_stream)));
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let send_stream = send_stream.clone();
+            tokio::spawn(async move {
+                assert!(sam_line(&mut socket).await.starts_with("HELLO "));
+                socket
+                    .write_all(b"HELLO REPLY RESULT=OK VERSION=3.1\n")
+                    .await
+                    .unwrap();
+                let command = sam_line(&mut socket).await;
+                if command.starts_with("SESSION CREATE ") {
+                    socket
+                        .write_all(b"SESSION STATUS RESULT=OK DESTINATION=test-private\n")
+                        .await
+                        .unwrap();
+                    loop {
+                        assert!(sam_line(&mut socket).await.starts_with("NAMING LOOKUP "));
+                        socket
+                            .write_all(
+                                format!("NAMING REPLY RESULT=OK VALUE={}\n", "A".repeat(516))
+                                    .as_bytes(),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                } else {
+                    assert!(command.starts_with("STREAM CONNECT "));
+                    socket
+                        .write_all(b"STREAM STATUS RESULT=OK\n")
+                        .await
+                        .unwrap();
+                    send_stream
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap()
+                        .send(socket)
+                        .unwrap();
+                }
+            });
+        }
+    });
+    let session = typhon_engine::i2p::Session::start(&sam.to_string())
+        .await
+        .unwrap();
+    let url = "http://slow.i2p/announce".to_string();
+    let bytes =
+        crate::export::with_trackers(&torrent_bytes("slow-departure"), &[vec![url.clone()]])
+            .unwrap();
+    let path = s.dir.join("downloads").display().to_string();
+    let (hash, _) = add_torrent_bytes(&s, &bytes, "", &path, "", true, false, "race").unwrap();
+    let t = s
+        .engines
+        .get("race")
+        .unwrap()
+        .manager
+        .get(&crate::store::hex20(&hash).unwrap())
+        .unwrap();
+    t.announce_book.lock().unwrap().push(TrackerSlot {
+        key: tracker_key(&url),
+        started: true,
+        stopped_owed: true,
+        ..Default::default()
+    });
+    // The fake SAM router holds the real I2P request past the old deadline.
+    let engine = s.engines.get("i2p").unwrap();
+    let policy = crate::announce::policy::Policy {
+        peer_id: "-HY0001-abcdefghijkl".into(),
+        no_ipv6: true,
+        proxy: session.proxy_url(),
+        ..Default::default()
+    };
+    assert!(engine
+        .announce_policy
+        .set(Arc::new(std::sync::RwLock::new(Arc::new(policy))))
+        .is_ok());
+    s.engines.spawn_departure("i2p", t.clone());
+    let mut socket = tokio::time::timeout(std::time::Duration::from_secs(2), receive_stream)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        request.push(socket.read_u8().await.unwrap());
+    }
+    assert!(String::from_utf8_lossy(&request).contains("event=stopped"));
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(21)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        socket.try_read(&mut [0; 1]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "the I2P stopped request must still be waiting after 20 s"
+    );
+    tokio::time::resume();
+    let body = b"d8:intervali1800e5:peers0:e";
+    socket
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    socket.write_all(body).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while t
+            .announce_book
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|slot| slot.started)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }

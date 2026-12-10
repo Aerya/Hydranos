@@ -180,18 +180,20 @@ pub fn validate_tracker(url: &str, i2p: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Retain useful standard trackers without refusing a whole torrent/magnet.
-pub fn standard_tracker_tiers(tiers: &[Vec<String>]) -> Vec<Vec<String>> {
-    tiers
-        .iter()
-        .map(|tier| {
-            tier.iter()
-                .filter(|url| validate_tracker(url, false).is_ok())
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .filter(|tier| !tier.is_empty())
-        .collect()
+/// Validate the actual announce route: a configured conventional proxy may
+/// resolve .i2p itself. Direct standard announces must never ask host DNS.
+pub fn validate_tracker_on(url: &str, proxy: &str) -> Result<(), String> {
+    if for_proxy(proxy).is_some() {
+        validate_tracker(url, true)
+    } else if crate::tracker::http::announces_proxied(proxy) {
+        let parsed = url::Url::parse(url).map_err(|_| "invalid tracker URL")?;
+        if parsed.scheme() == "i2p" {
+            return Err("I2P tracker unavailable; no SAM route".into());
+        }
+        Ok(())
+    } else {
+        validate_tracker(url, false)
+    }
 }
 
 fn i2p_name(s: &str) -> bool {
@@ -593,7 +595,7 @@ pub fn announce_url(proxy: &str, url: &str) -> Result<String, String> {
     if url.starts_with("i2p://") {
         return Err("I2P tracker unavailable; no SAM route".into());
     }
-    validate_tracker(url, for_proxy(proxy).is_some())?;
+    validate_tracker_on(url, proxy)?;
     let Some(session) = for_proxy(proxy) else {
         return Ok(url.to_string());
     };

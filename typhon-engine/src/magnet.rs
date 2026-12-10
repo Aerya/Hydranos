@@ -109,7 +109,7 @@ impl MagnetJobs {
     pub fn start(
         self: &Arc<Self>,
         info_hash: [u8; 20],
-        mut trackers: Vec<String>,
+        trackers: Vec<String>,
         seed_peers: Vec<SocketAddr>,
         config: &EngineConfig,
         binding_id: Option<u32>,
@@ -142,7 +142,6 @@ impl MagnetJobs {
         let refusal = if !config.i2p_sam.is_empty() {
             Some("I2P magnets are unsupported; add a .torrent file".to_string())
         } else {
-            trackers.retain(|url| crate::i2p::validate_tracker(url, false).is_ok());
             None
         };
         if let Some(error) = refusal {

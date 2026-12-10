@@ -54,7 +54,7 @@ pub async fn http_scrape_on(
     device: &str,
     proxy: &str,
 ) -> Result<Vec<ScrapeEntry>, String> {
-    crate::i2p::validate_tracker(scrape_url, crate::i2p::for_proxy(proxy).is_some())?;
+    crate::i2p::validate_tracker_on(scrape_url, proxy)?;
     let mut url = scrape_url.to_string();
     for (i, h) in hashes.iter().take(BATCH).enumerate() {
         let sep = if i == 0 && !url.contains('?') {

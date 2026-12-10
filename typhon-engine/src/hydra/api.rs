@@ -3081,21 +3081,11 @@ pub(crate) fn place_torrent_bytes(
     };
 
     crate::engines::check_swarm_add(state, engine, &meta.info_hash)?;
-    let cleaned;
-    let bytes = if engine.swarm_network_i2p {
+    if engine.swarm_network_i2p {
         for tracker in meta.tracker_tiers().iter().flatten() {
             typhon_engine::i2p::validate_tracker(tracker, true)?;
         }
-        bytes
-    } else {
-        let tiers = typhon_engine::i2p::standard_tracker_tiers(meta.tracker_tiers());
-        if tiers != meta.tracker_tiers() {
-            cleaned = crate::export::with_trackers(bytes, &tiers)?;
-            &cleaned
-        } else {
-            bytes
-        }
-    };
+    }
     if engine.network_blocked {
         return Err("engine network is blocked".into());
     }

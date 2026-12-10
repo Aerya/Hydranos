@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Chiffrement à chaud fondé sur le réseau du moteur en cours, redémarrage requis après ajout/changement/retrait de SAM, conservation exacte des `.torrent` classiques et compatibilité des trackers `.i2p` derrière un proxy existant. Un marqueur illisible ne bloque plus un moteur classique ; port BEP 10 I2P virtuel 6881 et délai `stopped` de 240 secondes par tracker.
+
 - Gardes I2P limitées au transport et au hash : comportement IPv6 Docker conservé, trackers inutilisables ignorés individuellement, repli classique et ajouts en attente sous kill switch/Gluetun maintenus. Les lignes de moteurs supprimés ne créent plus de conflit réseau ; marqueur écrit par fichier temporaire et renommage, verrou par hash résistant aux paniques, refus explicite de `i2p://unavailable`.
 
 - Frontière I2P partagée avant DNS et ajout, séparation persistante au redémarrage, refus des magnets/RSS/transferts inter-nœuds I2P non pris en charge et de la répartition mixte. Les admissions SOCKS saturées attendent ; état SAM perdu visible dans la santé, identifiants Base64/b32 unifiés, limite par destination et scrape I2P de 210 secondes.
