@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Adaptateurs I2P : reprise après erreur d’acceptation SOCKS, 16 places de handshake réservées aux trackers sur 128 et signalement des ponts SAM publics comme non protégés.
+
 - Le drain exclut les graduations I2P/réseau classique impossibles avant de décider une suppression. `hydranos-update` refuse une sortie Internet via un moteur I2P. Normalisation de `i2p_sam` à la lecture et délai de 5 secondes pour un handshake SAM silencieux.
 
 - Les sondes Internet du contrôle réseau ignorent les moteurs I2P, avec ou sans kill switch. Un timeout de résolution SAM échoue pour la requête concernée sans fermer la session ni les connexions existantes ; les réponses tardives sont lues avant la requête suivante.

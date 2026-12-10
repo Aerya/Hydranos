@@ -51,6 +51,9 @@ async fn router(body: Vec<u8>) -> Router {
                         let _ = socket.read_u8().await;
                     } else {
                         assert!(cmd.starts_with("STREAM CONNECT "), "{cmd}");
+                        if field(&cmd, "DESTINATION=") == Some("H".repeat(516).as_str()) {
+                            std::future::pending::<()>().await;
+                        }
                         socket.write_all(b"STREAM STATUS RESULT=OK\n").await.unwrap();
                         let mut first = [0; 4];
                         socket.read_exact(&mut first).await.unwrap();
@@ -89,9 +92,14 @@ async fn connect_handle(
     s: &Session,
     addr: SocketAddr,
 ) -> std::io::Result<tokio_socks::tcp::Socks5Stream<TcpStream>> {
-    tokio_socks::tcp::Socks5Stream::connect_with_password(s.proxy, addr, "hydranos", &s.password)
-        .await
-        .map_err(std::io::Error::other)
+    tokio_socks::tcp::Socks5Stream::connect_with_password(
+        s.peer_proxy,
+        addr,
+        "hydranos",
+        &s.password,
+    )
+    .await
+    .map_err(std::io::Error::other)
 }
 
 #[tokio::test]
@@ -472,4 +480,93 @@ async fn i2p_silent_sam_hello_fails_within_five_seconds() {
     let error = startup.await.unwrap().unwrap_err();
     assert!(error.contains("SAM hello timed out"), "{error}");
     server.abort();
+}
+
+#[tokio::test]
+async fn i2p_adapter_retries_accept_errors_and_stays_cancellable() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let mut fail = true;
+    let accepted = accept_adapter(
+        &mut || {
+            let inject = std::mem::take(&mut fail);
+            let listener = &listener;
+            async move {
+                if inject {
+                    Err(std::io::Error::other("injected transient accept error"))
+                } else {
+                    listener.accept().await
+                }
+            }
+        },
+        &cancel,
+    )
+    .await;
+    assert!(
+        accepted.is_some(),
+        "a transient error must not kill the listener"
+    );
+    drop(client);
+    cancel.cancel();
+    assert!(accept_adapter(&mut || listener.accept(), &cancel)
+        .await
+        .is_none());
+}
+
+#[tokio::test]
+async fn i2p_dead_peers_cannot_consume_reserved_tracker_slots() {
+    let router = router(b"d8:intervali1800e5:peers0:e".to_vec()).await;
+    let session = Session::start(&router.at.to_string()).await.unwrap();
+    assert_ne!(session.proxy, session.peer_proxy);
+    let target = session.register(&"H".repeat(516)).unwrap();
+    let mut pending = tokio::task::JoinSet::new();
+    for _ in 0..128 {
+        let s = session.clone();
+        pending.spawn(async move { connect_handle(&s, target).await });
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let count = router
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.starts_with("STREAM CONNECT "))
+                .count();
+            if count == PEER_SLOTS {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("peer slots must actually be occupied by stalled SAM handshakes");
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::tracker::http::announce_on(
+            "http://tracker.i2p/announce",
+            &[7; 20],
+            b"-HY0001-abcdefghijkl",
+            6881,
+            0,
+            0,
+            1,
+            "started",
+            "",
+            &session.proxy_url(),
+        ),
+    )
+    .await
+    .expect("trackers retain admission while every peer slot is busy")
+    .unwrap();
+    assert!(result.peers.is_empty());
+    assert!(
+        for_socks(&session.socks()).is_some(),
+        "peer endpoint still identifies its SAM session"
+    );
+    session.close();
+    pending.abort_all();
 }

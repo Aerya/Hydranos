@@ -17,6 +17,8 @@ use tokio_util::sync::CancellationToken;
 const TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_LINE: usize = 8192;
 const MAX_DESTINATIONS: usize = 65536;
+const PEER_SLOTS: usize = 112;
+const TRACKER_SLOTS: usize = 16;
 type Lookup = (String, tokio::sync::oneshot::Sender<Result<String, String>>);
 type Routes = std::collections::HashMap<String, Weak<Session>>;
 static ROUTES: OnceLock<Mutex<Routes>> = OnceLock::new();
@@ -26,6 +28,7 @@ pub struct Session {
     id: String,
     pub destination: String,
     proxy: SocketAddr,
+    peer_proxy: SocketAddr,
     password: String,
     peers: Mutex<lru::LruCache<SocketAddr, String>>,
     cancel: CancellationToken,
@@ -51,6 +54,31 @@ impl Drop for Session {
 }
 fn invalid(message: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+}
+// A transient accept error must not leave the SAM identity alive with a dead
+// SOCKS listener. Retry with backoff; cancellation still shuts down promptly.
+async fn accept_adapter<F, Fut>(
+    accept: &mut F,
+    cancel: &CancellationToken,
+) -> Option<(TcpStream, SocketAddr)>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<(TcpStream, SocketAddr)>>,
+{
+    loop {
+        let result = tokio::select! {
+            _ = cancel.cancelled() => return None,
+            result = accept() => result,
+        };
+        match result {
+            Ok(stream) => return Some(stream),
+            Err(error) => tracing::warn!(%error, "I2P SOCKS accept failed; retrying"),
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return None,
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {},
+        }
+    }
 }
 /// Normalize once during both TOML and JSON configuration deserialization.
 pub fn deserialize_sam<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -156,12 +184,14 @@ impl Session {
             .ok_or_else(|| invalid("SAM returned no valid public destination"))?
             .to_string();
         let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await?;
         let (lookup, mut queries) = tokio::sync::mpsc::channel::<Lookup>(128);
         let session = Arc::new(Self {
             sam: at,
             id,
             destination,
             proxy: listener.local_addr()?,
+            peer_proxy: peer_listener.local_addr()?,
             password: format!("{:032x}", rand::random::<u128>()),
             peers: Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_DESTINATIONS).unwrap(),
@@ -219,24 +249,27 @@ impl Session {
             }
             cancel.cancel();
         });
-        let weak = Arc::downgrade(&session);
-        let slots = Arc::new(tokio::sync::Semaphore::new(128));
-        let cancel = session.cancel.clone();
-        tokio::spawn(async move {
-            loop {
-                let accepted =
-                    tokio::select! { _ = cancel.cancelled() => break, v = listener.accept() => v };
-                let Ok((stream, _)) = accepted else { break };
-                let Some(session) = weak.upgrade() else { break };
-                let Ok(permit) = slots.clone().try_acquire_owned() else {
-                    continue;
-                };
-                tokio::spawn(async move {
-                    let cancel = session.cancel.clone();
-                    tokio::select! { _ = cancel.cancelled() => {}, _ = session.serve(stream, permit) => {} }
-                });
-            }
-        });
+        // Distinct loopback endpoints keep tracker admission independent of
+        // pending peer handshakes. Both use the same SAM identity and password.
+        for (listener, limit) in [(listener, TRACKER_SLOTS), (peer_listener, PEER_SLOTS)] {
+            let weak = Arc::downgrade(&session);
+            let slots = Arc::new(tokio::sync::Semaphore::new(limit));
+            let cancel = session.cancel.clone();
+            tokio::spawn(async move {
+                while let Some((stream, _)) =
+                    accept_adapter(&mut || listener.accept(), &cancel).await
+                {
+                    let Some(session) = weak.upgrade() else { break };
+                    let Ok(permit) = slots.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    tokio::spawn(async move {
+                        let cancel = session.cancel.clone();
+                        tokio::select! { _ = cancel.cancelled() => {}, _ = session.serve(stream, permit) => {} }
+                    });
+                }
+            });
+        }
         Ok(session)
     }
     pub fn proxy_url(&self) -> String {
@@ -244,8 +277,8 @@ impl Session {
     }
     pub fn socks(&self) -> Arc<crate::peer::Socks5Config> {
         Arc::new((
-            self.proxy.ip().to_string(),
-            self.proxy.port(),
+            self.peer_proxy.ip().to_string(),
+            self.peer_proxy.port(),
             Some(("hydranos".into(), self.password.clone())),
         ))
     }
