@@ -25,7 +25,7 @@ Les nouvelles installations système utilisent un compte `hydranos` dédié ; le
 
 **Contribution I2P proposée en amont**
 
-- **Moteurs Race/Hoard dédiés I2P** : routeur externe via SAM 3.1, annonces et pairs avec la même destination, création depuis la WebUI, refus des connexions classiques et des transferts locaux entre les deux réseaux. Support expérimental, testé avec un pont simulé ; interopérabilité réelle Java I2P/i2pd encore à vérifier. [Configuration et limites](docs/I2P.md) · [PR amont #197](https://github.com/Kheopsian/Hydranos/pull/197).
+- **Moteurs Race/Hoard dédiés I2P** : routeur externe via SAM 3.1, annonces et pairs avec la même destination, création depuis la WebUI, refus des connexions classiques et des transferts locaux entre les deux réseaux. Aucune ouverture de port Internet via UPnP/NAT-PMP, même si `auto_port_forward` est activé. Support expérimental : quatre transferts de données synthétiques vérifiés par SHA-256 entre Java I2P et i2pd sur le réseau public, dans les deux sens, avec des réponses de tracker compactes et non compactes. Les routeurs de test utilisaient une sortie directe, sans VPN supplémentaire. [Configuration et limites](docs/I2P.md) · [PR amont #197](https://github.com/Kheopsian/Hydranos/pull/197).
 
 **Également intégrés au projet d’origine**
 

@@ -1,6 +1,6 @@
 # Moteurs I2P
 
-Hydranos peut dédier un moteur Race ou Hoard à I2P. Le routeur I2P est externe : Hydranos se connecte à son pont SAM 3.1, sans installer ni configurer le routeur. Le support est expérimental tant que l'interopérabilité avec Java I2P et i2pd n'a pas été vérifiée sur un réseau réel.
+Hydranos peut dédier un moteur Race ou Hoard à I2P. Le routeur I2P est externe : Hydranos se connecte à son pont SAM 3.1, sans installer ni configurer le routeur. Le support reste expérimental ; des transferts entre Java I2P et i2pd ont été vérifiés sur le réseau public avec des données synthétiques.
 
 ## Création
 
@@ -32,6 +32,7 @@ Sélectionner explicitement le moteur I2P lors de l'ajout d'un `.torrent` ou d'u
 
 Chaque moteur conserve une seule session SAM et une destination temporaire, partagées entre ses annonces et ses connexions entrantes/sortantes. Race I2P et Hoard I2P peuvent utiliser le même routeur tout en ayant des sessions distinctes. Limiter le nombre de moteurs I2P : chaque session consomme des tunnels sur le routeur.
 
+- Aucun mapping UPnP/NAT-PMP n'est demandé à la passerelle locale pour un moteur I2P, même avec `auto_port_forward` activé. Ses pairs passent par SAM et ne nécessitent aucun port Internet BitTorrent.
 - Les annonces HTTP/HTTPS visent exclusivement des hôtes `.i2p`, y compris `.b32.i2p`. Elles utilisent la destination publique complète du moteur dans `ip=`, pas l'adresse IP de l'hôte. Aucun DNS I2P n'est demandé au résolveur de l'hôte.
 - Les réponses compactes contiennent des hashes de destination de 32 octets ; les réponses non compactes peuvent fournir une destination Base64 avec ou sans `.i2p`. Les ports de pairs sont ignorés, conformément au protocole I2P.
 - DHT classique, PEX classique, découverte LAN, uTP, trackers UDP, webseeds, relais PROXY v2 et redirection de ports sont désactivés pour ces moteurs, même si leur profil Race/Hoard les active. Les réglages VPN/proxy hérités ne remplacent pas SAM.
@@ -46,6 +47,10 @@ Pas de mode mixte I2P/Internet, de DHT I2P, de `i2p_pex`, de trackers UDP I2P ni
 
 L'isolation décrite concerne le trafic BitTorrent des moteurs I2P. Les flux du démon (RSS, téléchargement d'un fichier `.torrent` depuis une URL, mises à jour, webhooks) continuent de suivre la configuration de sortie du démon. Un moteur I2P ne peut pas servir de sortie Internet au démon. Les transferts vers d'autres nœuds doivent être configurés avec un moteur I2P sur le nœud distant.
 
-Tests locaux : pont SAM simulé, annonces, formats de pairs, transport bidirectionnel, réception, isolation entre sessions, refus des destinations classiques et coupure. Ils ne constituent pas une validation sur le réseau I2P public.
+Tests locaux : pont SAM simulé, annonces, formats de pairs, transport bidirectionnel, réception, isolation entre sessions, refus des destinations classiques et coupure. Ils complètent les essais réels ci-dessous.
+
+Essais réels du 10 décembre 2026 : quatre transferts de données synthétiques, vérifiés par SHA-256, entre i2pd 3.0.0 (0.9.71) et Java I2P 2.14.1-2, dans les deux sens. Les trackers de test utilisaient des réponses compactes et non compactes. Les routeurs communiquaient via le réseau I2P public avec une sortie directe, sans VPN supplémentaire. Il n'est pas nécessaire de chercher un torrent public : un fichier synthétique et un tracker SAM contrôlé suffisent à vérifier ce chemin.
+
+La capture initiale a révélé des requêtes NAT-PMP/SSDP inutiles ; le refus de mapping des moteurs I2P les supprime. Après correction, les captures de l'hôte et des espaces réseau des applications n'ont montré aucune sortie IPv4/IPv6 inattendue dans les scénarios testés, y compris avec des trackers et pairs classiques refusés. La coupure des routeurs a fermé les sessions SAM sans repli direct observé. La reprise a nécessité d'attendre la disponibilité de SAM puis de redémarrer Hydranos ; la reconnexion automatique n'est pas validée. Ces essais ne mesurent pas les performances et ne couvrent pas l'interopérabilité avec un client complet tel qu'I2PSnark.
 
 Références : [SAM v3](https://i2p.net/en/docs/api/samv3/) et [BitTorrent sur I2P](https://i2p.net/en/docs/applications/bittorrent/).
