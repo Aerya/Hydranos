@@ -196,11 +196,21 @@ pub fn engine_verdict(
         }
     };
     let (state, how) = if !s.i2p_sam.trim().is_empty() {
-        (
-            Coverage::Covered,
-            "I2P only via SAM: trackers and peers share one destination; no clearnet fallback"
-                .into(),
-        )
+        let local = typhon_engine::i2p::endpoint(&s.i2p_sam).is_ok_and(|at| match at.ip() {
+            std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+            std::net::IpAddr::V6(ip) => {
+                ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+            }
+        });
+        if local {
+            (Coverage::Covered,
+                "I2P only via local/private SAM: trackers and peers share one destination; no clearnet fallback".into())
+        } else {
+            // SAM itself is not encrypted. I2P protects the router's overlay,
+            // not the application's connection to a public SAM endpoint.
+            gaps.push("SAM is unencrypted to this public or invalid endpoint; use loopback or a trusted private network".into());
+            refuse("I2P SAM endpoint is public or invalid; its unencrypted connection is not protected by I2P".into())
+        }
     } else if mode == "wireguard" {
         // The WireGuard block offers three choices per engine and nothing
         // else, so they are the only ones read here: an interface typed in
@@ -503,6 +513,10 @@ pub fn blocking_changed(cfg: &Config, host: &crate::engines::EngineHost) -> bool
         // mark (the restart is the unblocking), and the plan knows nothing of it.
         if e.blocked.get().is_some_and(|w| w == CONFIRM_HOLD) {
             return !cfg.network.mode_unconfirmed;
+        }
+        // A SAM failure or network marker is not a changed kill-switch plan.
+        if e.swarm_network_i2p || e.network_blocked {
+            return e.network_plan_blocked != p.blocked(&e.id).is_some();
         }
         let verify = e
             .blocked
@@ -1227,6 +1241,57 @@ mod tests {
                 .contains("via the proxy of engine hoard"),
             "{r:#}"
         );
+    }
+
+    #[test]
+    fn i2p_public_sam_is_blocked_by_the_kill_switch() {
+        for armed in [false, true] {
+            for (endpoint, covered) in [
+                ("127.0.0.1:7656", true),
+                ("192.168.1.2:7656", true),
+                ("[::1]:7656", true),
+                ("[fd00::2]:7656", true),
+                ("203.0.113.7:7656", false),
+                ("[2001:db8::7]:7656", false),
+                ("invalid:7656", false),
+            ] {
+                let p = plan_of(&format!(
+                    "[daemon]\nkill_switch = {armed}\n[race]\ni2p_sam = \"{endpoint}\"\n"
+                ));
+                assert_eq!(
+                    state(&p, "race"),
+                    if covered {
+                        Coverage::Covered
+                    } else if armed {
+                        Coverage::Blocked
+                    } else {
+                        Coverage::Uncovered
+                    },
+                    "{endpoint}"
+                );
+                let report = report_of(
+                    &toml::from_str::<Config>(&format!(
+                        "[daemon]\nkill_switch = {armed}\n[race]\ni2p_sam = \"{endpoint}\"\n"
+                    ))
+                    .unwrap(),
+                    &p,
+                    &|_| None,
+                );
+                assert_eq!(
+                    report["engines"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|r| r["engine"] == "race")
+                        .unwrap()["covered"],
+                    covered
+                );
+                if !covered {
+                    assert!(!p.verdict("race").unwrap().gaps.is_empty());
+                    assert_eq!(p.blocked("race").is_some(), armed);
+                }
+            }
+        }
     }
 
     #[test]

@@ -29,7 +29,15 @@ fn seed(s: &TestState, engine: &str, name: &str, dir: &std::path::Path) -> Strin
     std::fs::write(dir.join(name), vec![5u8; SIZE as usize]).unwrap();
     add_torrent_bytes(
         &s.state,
-        &torrent_bytes(name),
+        &if s.engines.get(engine).unwrap().swarm_network_i2p {
+            crate::export::with_trackers(
+                &torrent_bytes(name),
+                &[vec!["http://tracker.i2p/announce".into()]],
+            )
+            .unwrap()
+        } else {
+            torrent_bytes(name)
+        },
         "",
         dir.to_str().unwrap(),
         "",

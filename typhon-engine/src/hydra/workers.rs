@@ -2916,7 +2916,15 @@ mod decision_tests {
         std::fs::write(&file, vec![0u8; SIZE as usize]).unwrap();
         let (hash, _) = crate::api::add_torrent_bytes(
             &s.state,
-            &torrent_bytes(name),
+            &if s.engines.get(engine).unwrap().swarm_network_i2p {
+                crate::export::with_trackers(
+                    &torrent_bytes(name),
+                    &[vec!["http://tracker.i2p/announce".into()]],
+                )
+                .unwrap()
+            } else {
+                torrent_bytes(name)
+            },
             category,
             dir.to_str().unwrap(),
             "",

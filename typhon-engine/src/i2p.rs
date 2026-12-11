@@ -17,6 +17,8 @@ use tokio_util::sync::CancellationToken;
 const TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_LINE: usize = 8192;
 const MAX_DESTINATIONS: usize = 65536;
+const PEER_SLOTS: usize = 112;
+const TRACKER_SLOTS: usize = 16;
 type Lookup = (String, tokio::sync::oneshot::Sender<Result<String, String>>);
 type Routes = std::collections::HashMap<String, Weak<Session>>;
 static ROUTES: OnceLock<Mutex<Routes>> = OnceLock::new();
@@ -26,6 +28,7 @@ pub struct Session {
     id: String,
     pub destination: String,
     proxy: SocketAddr,
+    peer_proxy: SocketAddr,
     password: String,
     peers: Mutex<lru::LruCache<SocketAddr, String>>,
     cancel: CancellationToken,
@@ -51,6 +54,31 @@ impl Drop for Session {
 }
 fn invalid(message: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+}
+// A transient accept error must not leave the SAM identity alive with a dead
+// SOCKS listener. Retry with backoff; cancellation still shuts down promptly.
+async fn accept_adapter<F, Fut>(
+    accept: &mut F,
+    cancel: &CancellationToken,
+) -> Option<(TcpStream, SocketAddr)>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<(TcpStream, SocketAddr)>>,
+{
+    loop {
+        let result = tokio::select! {
+            _ = cancel.cancelled() => return None,
+            result = accept() => result,
+        };
+        match result {
+            Ok(stream) => return Some(stream),
+            Err(error) => tracing::warn!(%error, "I2P SOCKS accept failed; retrying"),
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return None,
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {},
+        }
+    }
 }
 /// Normalize once during both TOML and JSON configuration deserialization.
 pub fn deserialize_sam<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -112,6 +140,62 @@ fn b64_destination(s: &str) -> bool {
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"-~=".contains(&c))
 }
+fn decode_destination(s: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let (mut value, mut bits) = (0u32, 0u32);
+    for c in s.bytes().take_while(|c| *c != b'=') {
+        let n = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            b'~' => 63,
+            _ => return Err("invalid I2P destination encoding".into()),
+        };
+        value = (value << 6) | n as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((value >> bits) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Shared pre-DNS network boundary for announce, scrape and magnet trackers.
+pub fn validate_tracker(url: &str, i2p: bool) -> Result<(), String> {
+    let parsed = url::Url::parse(url).map_err(|_| "invalid tracker URL")?;
+    if parsed.scheme() == "i2p" {
+        return Err("I2P tracker unavailable; no SAM route".into());
+    }
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let target_i2p = host.ends_with(".i2p");
+    if i2p != target_i2p || (i2p && !matches!(parsed.scheme(), "http" | "https")) {
+        return Err("tracker network does not match the engine (I2P/standard)".into());
+    }
+    Ok(())
+}
+
+/// Validate the actual announce route: a configured conventional proxy may
+/// resolve .i2p itself. Direct standard announces must never ask host DNS.
+pub fn validate_tracker_on(url: &str, proxy: &str) -> Result<(), String> {
+    if for_proxy(proxy).is_some() {
+        validate_tracker(url, true)
+    } else if crate::tracker::http::announces_proxied(proxy) {
+        let parsed = url::Url::parse(url).map_err(|_| "invalid tracker URL")?;
+        if parsed.scheme() == "i2p" {
+            return Err("I2P tracker unavailable; no SAM route".into());
+        }
+        Ok(())
+    } else {
+        validate_tracker(url, false)
+    }
+}
+
 fn i2p_name(s: &str) -> bool {
     s.len() <= 2048
         && s.ends_with(".i2p")
@@ -156,12 +240,14 @@ impl Session {
             .ok_or_else(|| invalid("SAM returned no valid public destination"))?
             .to_string();
         let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await?;
         let (lookup, mut queries) = tokio::sync::mpsc::channel::<Lookup>(128);
         let session = Arc::new(Self {
             sam: at,
             id,
             destination,
             proxy: listener.local_addr()?,
+            peer_proxy: peer_listener.local_addr()?,
             password: format!("{:032x}", rand::random::<u128>()),
             peers: Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_DESTINATIONS).unwrap(),
@@ -219,24 +305,33 @@ impl Session {
             }
             cancel.cancel();
         });
-        let weak = Arc::downgrade(&session);
-        let slots = Arc::new(tokio::sync::Semaphore::new(128));
-        let cancel = session.cancel.clone();
-        tokio::spawn(async move {
-            loop {
-                let accepted =
-                    tokio::select! { _ = cancel.cancelled() => break, v = listener.accept() => v };
-                let Ok((stream, _)) = accepted else { break };
-                let Some(session) = weak.upgrade() else { break };
-                let Ok(permit) = slots.clone().try_acquire_owned() else {
-                    continue;
-                };
-                tokio::spawn(async move {
-                    let cancel = session.cancel.clone();
-                    tokio::select! { _ = cancel.cancelled() => {}, _ = session.serve(stream, permit) => {} }
-                });
-            }
-        });
+        // Distinct loopback endpoints keep tracker admission independent of
+        // pending peer handshakes. Both use the same SAM identity and password.
+        for (listener, limit) in [(listener, TRACKER_SLOTS), (peer_listener, PEER_SLOTS)] {
+            let weak = Arc::downgrade(&session);
+            let slots = Arc::new(tokio::sync::Semaphore::new(limit));
+            let cancel = session.cancel.clone();
+            tokio::spawn(async move {
+                while let Some((stream, _)) =
+                    accept_adapter(&mut || listener.accept(), &cancel).await
+                {
+                    let Some(session) = weak.upgrade() else { break };
+                    // Wait for admission instead of turning local saturation into
+                    // a false tracker/peer failure. The listener backlog is bounded.
+                    let permit = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        permit = slots.clone().acquire_owned() => match permit {
+                            Ok(permit) => permit,
+                            Err(_) => break,
+                        },
+                    };
+                    tokio::spawn(async move {
+                        let cancel = session.cancel.clone();
+                        tokio::select! { _ = cancel.cancelled() => {}, _ = session.serve(stream, permit) => {} }
+                    });
+                }
+            });
+        }
         Ok(session)
     }
     pub fn proxy_url(&self) -> String {
@@ -244,8 +339,8 @@ impl Session {
     }
     pub fn socks(&self) -> Arc<crate::peer::Socks5Config> {
         Arc::new((
-            self.proxy.ip().to_string(),
-            self.proxy.port(),
+            self.peer_proxy.ip().to_string(),
+            self.peer_proxy.port(),
             Some(("hydranos".into(), self.password.clone())),
         ))
     }
@@ -266,16 +361,30 @@ impl Session {
         } else {
             return Err("invalid I2P peer destination".into());
         };
-        let digest = Sha256::digest(target.as_bytes());
+        // Full destinations and compact b32 replies must use one peer
+        // handle, including inbound peers announced by their full destination.
+        let canonical = if b64_destination(&target) {
+            let raw = decode_destination(&target)?;
+            format!("{}.b32.i2p", base32(&Sha256::digest(raw)))
+        } else {
+            target.to_ascii_lowercase()
+        };
+        if b64_destination(&target) {
+            self.names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(canonical.clone(), target);
+        }
+        let digest = Sha256::digest(canonical.as_bytes());
         let mut bytes = [0u8; 16];
         bytes.copy_from_slice(&digest[..16]);
         bytes[0] = 0xfd;
         let addr = SocketAddr::new(Ipv6Addr::from(bytes).into(), 6881);
         let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
-        if peers.peek(&addr).is_some_and(|s| s != &target) {
+        if peers.peek(&addr).is_some_and(|s| s != &canonical) {
             return Err("I2P peer handle collision".into());
         }
-        peers.put(addr, target);
+        peers.put(addr, canonical);
         Ok(addr)
     }
     async fn connect(&self, destination: &str) -> std::io::Result<TcpStream> {
@@ -483,6 +592,10 @@ pub fn for_proxy(proxy: &str) -> Option<Arc<Session>> {
         .upgrade()
 }
 pub fn announce_url(proxy: &str, url: &str) -> Result<String, String> {
+    if url.starts_with("i2p://") {
+        return Err("I2P tracker unavailable; no SAM route".into());
+    }
+    validate_tracker_on(url, proxy)?;
     let Some(session) = for_proxy(proxy) else {
         return Ok(url.to_string());
     };

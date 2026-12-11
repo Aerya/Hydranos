@@ -51,6 +51,9 @@ async fn router(body: Vec<u8>) -> Router {
                         let _ = socket.read_u8().await;
                     } else {
                         assert!(cmd.starts_with("STREAM CONNECT "), "{cmd}");
+                        if field(&cmd, "DESTINATION=") == Some("H".repeat(516).as_str()) {
+                            std::future::pending::<()>().await;
+                        }
                         socket.write_all(b"STREAM STATUS RESULT=OK\n").await.unwrap();
                         let mut first = [0; 4];
                         socket.read_exact(&mut first).await.unwrap();
@@ -89,9 +92,14 @@ async fn connect_handle(
     s: &Session,
     addr: SocketAddr,
 ) -> std::io::Result<tokio_socks::tcp::Socks5Stream<TcpStream>> {
-    tokio_socks::tcp::Socks5Stream::connect_with_password(s.proxy, addr, "hydranos", &s.password)
-        .await
-        .map_err(std::io::Error::other)
+    tokio_socks::tcp::Socks5Stream::connect_with_password(
+        s.peer_proxy,
+        addr,
+        "hydranos",
+        &s.password,
+    )
+    .await
+    .map_err(std::io::Error::other)
 }
 
 #[tokio::test]
@@ -472,4 +480,266 @@ async fn i2p_silent_sam_hello_fails_within_five_seconds() {
     let error = startup.await.unwrap().unwrap_err();
     assert!(error.contains("SAM hello timed out"), "{error}");
     server.abort();
+}
+
+#[tokio::test]
+async fn i2p_adapter_retries_accept_errors_and_stays_cancellable() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let mut fail = true;
+    let accepted = accept_adapter(
+        &mut || {
+            let inject = std::mem::take(&mut fail);
+            let listener = &listener;
+            async move {
+                if inject {
+                    Err(std::io::Error::other("injected transient accept error"))
+                } else {
+                    listener.accept().await
+                }
+            }
+        },
+        &cancel,
+    )
+    .await;
+    assert!(
+        accepted.is_some(),
+        "a transient error must not kill the listener"
+    );
+    drop(client);
+    cancel.cancel();
+    assert!(accept_adapter(&mut || listener.accept(), &cancel)
+        .await
+        .is_none());
+}
+
+#[tokio::test]
+async fn i2p_dead_peers_cannot_consume_reserved_tracker_slots() {
+    let router = router(b"d8:intervali1800e5:peers0:e".to_vec()).await;
+    let session = Session::start(&router.at.to_string()).await.unwrap();
+    assert_ne!(session.proxy, session.peer_proxy);
+    let target = session.register(&"H".repeat(516)).unwrap();
+    let mut pending = tokio::task::JoinSet::new();
+    for _ in 0..128 {
+        let s = session.clone();
+        pending.spawn(async move { connect_handle(&s, target).await });
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let count = router
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.starts_with("STREAM CONNECT "))
+                .count();
+            if count == PEER_SLOTS {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("peer slots must actually be occupied by stalled SAM handshakes");
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::tracker::http::announce_on(
+            "http://tracker.i2p/announce",
+            &[7; 20],
+            b"-HY0001-abcdefghijkl",
+            6881,
+            0,
+            0,
+            1,
+            "started",
+            "",
+            &session.proxy_url(),
+        ),
+    )
+    .await
+    .expect("trackers retain admission while every peer slot is busy")
+    .unwrap();
+    assert!(result.peers.is_empty());
+    assert!(
+        for_socks(&session.socks()).is_some(),
+        "peer endpoint still identifies its SAM session"
+    );
+    session.close();
+    pending.abort_all();
+}
+
+#[tokio::test]
+async fn i2p_destination_encodings_share_one_handle() {
+    let router = router(vec![]).await;
+    let session = Session::start(&router.at.to_string()).await.unwrap();
+    let full = "A".repeat(516);
+    let name = format!("{}.b32.i2p", base32(&Sha256::digest(vec![0; 387])));
+    assert_eq!(
+        session.register(&full).unwrap(),
+        session.register(&name).unwrap()
+    );
+    session.close();
+}
+
+#[tokio::test]
+async fn i2p_standard_trackers_are_refused_before_dns_including_scrape() {
+    for url in [
+        "http://private.i2p/announce",
+        "http://PRIVATE.I2P./announce",
+    ] {
+        assert!(validate_tracker(url, false).is_err());
+        assert!(crate::tracker::http::announce_on(
+            url,
+            &[1; 20],
+            b"-HY0001-abcdefghijkl",
+            1,
+            0,
+            0,
+            1,
+            "",
+            "",
+            ""
+        )
+        .await
+        .unwrap_err()
+        .contains("network"));
+        assert!(
+            crate::tracker::scrape::http_scrape_on(url, &[[1; 20]], "test", "", "")
+                .await
+                .unwrap_err()
+                .contains("network")
+        );
+    }
+    assert!(validate_tracker("udp://private.i2p:6969/announce", false).is_err());
+}
+
+#[tokio::test]
+async fn i2p_full_tracker_slots_wait_instead_of_refusing() {
+    let router = router(b"d8:intervali1800e5:peers0:e".to_vec()).await;
+    let session = Session::start(&router.at.to_string()).await.unwrap();
+    let mut held = Vec::new();
+    for _ in 0..TRACKER_SLOTS {
+        let mut socket = TcpStream::connect(session.proxy).await.unwrap();
+        socket.write_all(&[5, 1, 2]).await.unwrap();
+        let mut reply = [0; 2];
+        socket.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, [5, 2]);
+        held.push(socket);
+    }
+    let s = session.clone();
+    let pending = tokio::spawn(async move {
+        crate::tracker::http::announce_on(
+            "http://tracker.i2p/announce",
+            &[1; 20],
+            b"-HY0001-abcdefghijkl",
+            1,
+            0,
+            0,
+            1,
+            "",
+            "",
+            &s.proxy_url(),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!pending.is_finished(), "local saturation must wait");
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(2), pending)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    session.close();
+}
+
+#[test]
+fn i2p_unavailable_tracker_is_refused_explicitly() {
+    let error = announce_url("", "i2p://unavailable").unwrap_err();
+    assert!(error.contains("I2P tracker unavailable"));
+}
+#[test]
+fn standard_proxy_can_route_i2p_names_without_a_sam_session() {
+    let proxy = "http://127.0.0.1:4444";
+    assert!(validate_tracker_on("http://private.i2p/announce", proxy).is_ok());
+    assert!(validate_tracker_on("not a URL", proxy).is_err());
+    assert!(announce_url(proxy, "i2p://unavailable").is_err());
+    assert_eq!(
+        announce_url(proxy, "http://private.i2p/announce").unwrap(),
+        "http://private.i2p/announce"
+    );
+}
+
+#[tokio::test]
+async fn standard_i2p_tracker_announces_and_scrapes_use_the_configured_http_proxy() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            requests.push(http_line(&mut socket).await.unwrap());
+            while !http_line(&mut socket).await.unwrap().is_empty() {}
+            let body = b"d8:intervali1800e5:peers0:5:filesdee";
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            socket.write_all(body).await.unwrap();
+        }
+        requests
+    });
+    crate::tracker::http::announce_on(
+        "http://private.i2p/announce",
+        &[1; 20],
+        b"-HY0001-abcdefghijkl",
+        1,
+        0,
+        0,
+        1,
+        "",
+        "",
+        &proxy,
+    )
+    .await
+    .unwrap();
+    crate::tracker::scrape::http_scrape_on(
+        "http://private.i2p/scrape",
+        &[[1; 20]],
+        "test",
+        "",
+        &proxy,
+    )
+    .await
+    .unwrap();
+    let requests = server.await.unwrap();
+    assert!(requests[0].starts_with("GET http://private.i2p/announce?"));
+    assert!(requests[1].starts_with("GET http://private.i2p/scrape?"));
+}
+
+#[tokio::test]
+async fn i2p_extension_port_is_virtual_while_tcp_keeps_its_port() {
+    use crate::{crypto::stream::CryptoStream, peer::transport::PeerTransport};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (second, _) = listener.accept().await.unwrap();
+    assert_eq!(
+        CryptoStream::plain(PeerTransport::I2p(first)).advertised_port(54321),
+        6881
+    );
+    assert_eq!(
+        CryptoStream::plain(PeerTransport::Tcp(second)).advertised_port(54321),
+        54321
+    );
 }

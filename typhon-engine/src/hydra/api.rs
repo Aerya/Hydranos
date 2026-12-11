@@ -1087,6 +1087,12 @@ async fn post_node_handoff(
             .into_response();
     }
 
+    if find_torrent(&state, &info_hash)
+        .is_some_and(|(id, _)| state.engines.get(&id).is_some_and(|e| e.swarm_network_i2p))
+    {
+        return bad_request("I2P node handoff is unsupported; keep this torrent on its I2P engine");
+    }
+
     // With no `from`, hand the target `auto:<port>` and let IT fill in the
     // address: it is the only side that knows which of ours it can reach. The
     // port is the listening port of the engine that actually holds the torrent,
@@ -1689,6 +1695,13 @@ async fn post_node_fetch(
     }
     if !state.engines.engines().iter().any(|e| e.id == engine) {
         return bad(format!("no engine named {engine} on this node"));
+    }
+    if state
+        .engines
+        .get(&engine)
+        .is_some_and(|e| e.swarm_network_i2p)
+    {
+        return bad_request("I2P node fetch is unsupported");
     }
     if find_torrent(&state, &info_hash).is_some() {
         return (
@@ -2790,11 +2803,7 @@ pub(crate) fn placement(
     // node may host. Without this a torrent could never be placed in `vpn1`,
     // whatever the config said.
     if !engine_override.is_empty()
-        && state
-            .engines
-            .engines()
-            .iter()
-            .any(|e| e.id == engine_override)
+        && (state.engines.get(engine_override).is_some() || crate::engines::has_i2p(&state.engines))
     {
         return (engine_override.to_string(), path);
     }
@@ -3042,6 +3051,10 @@ pub(crate) fn place_torrent_bytes(
     let meta = typhon_engine::torrent::metainfo::parse_torrent_bytes(bytes)
         .map_err(|e| format!("torrent file did not parse: {e}"))?;
     let hash = typhon_engine::torrent::hex_encode(&meta.info_hash);
+    let admission = crate::engines::swarm_admission(&state.engines, &meta.info_hash);
+    let _network_admission = admission
+        .as_ref()
+        .map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()));
 
     let (engine_id, category_path) = placement(state, category, engine_override);
     // No inferred destination: with neither an explicit savepath nor a category
@@ -3066,6 +3079,16 @@ pub(crate) fn place_torrent_bytes(
     let Some(engine) = state.engines.get(&engine_id) else {
         return Err(format!("no engine {engine_id}"));
     };
+
+    crate::engines::check_swarm_add(state, engine, &meta.info_hash)?;
+    if engine.swarm_network_i2p {
+        for tracker in meta.tracker_tiers().iter().flatten() {
+            typhon_engine::i2p::validate_tracker(tracker, true)?;
+        }
+    }
+    if engine.network_blocked {
+        return Err("engine network is blocked".into());
+    }
 
     // Refused BEFORE anything is written. The drain cannot win this race:
     // measured on this machine, /race to the pool moves ~520 MB/s while a race
@@ -5310,7 +5333,7 @@ fn engine_payload(state: &AppState) -> Vec<serde_json::Value> {
                 "role": e.role,
                 "listen_port": e.listen_port,
                 "bind_interface": e.bind_interface,
-                "network": if e.session.i2p_sam.is_empty() { "standard" } else { "i2p" },
+                "network": if e.swarm_network_i2p { "i2p" } else { "standard" },
                 "i2p_sam": e.session.i2p_sam,
                 "i2p_connected": e.engine_config.get().and_then(|c| c.i2p_session.as_ref()).is_some_and(|s| !s.stopped()),
                 "enable_ipv6": e.enable_ipv6,
@@ -10551,6 +10574,12 @@ async fn get_torrent_file(
 ) -> Response {
     let query = query.unwrap_or_default();
     guard!(state, headers, query);
+    if query_param(&query, "transfer").as_deref() == Some("standard")
+        && find_torrent(&state, &info_hash)
+            .is_some_and(|(id, _)| state.engines.get(&id).is_some_and(|e| e.swarm_network_i2p))
+    {
+        return bad_request("I2P node fetch is unsupported");
+    }
     let blob = {
         let store = state.store.lock().unwrap();
         store.torrent_blob(&info_hash).ok().flatten()

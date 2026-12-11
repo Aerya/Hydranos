@@ -23,9 +23,9 @@ Les nouvelles installations système utilisent un compte `hydranos` dédié ; le
 - **Client spoofing par moteur** : identité Hydranos ou qBittorrent, version configurable, Peer ID/User-Agent/BEP 10 cohérents ; validation, identité active et application après redémarrage. Compatible avec `HYDRANOS_CLIENT_IDENTITY`, le réglage du moteur étant prioritaire. [Détails](docs/CLIENT-IDENTITY.md) · [#186 refusée](https://github.com/Kheopsian/Hydranos/pull/186).
 - **Distribution et maintenance** : image `ghcr.io/aerya/hydranos:latest` AMD64/ARM64, installation et mises à jour depuis ce fork, [synchronisation amont tous les trois jours](docs/FORK-SYNC.md).
 
-**Contribution I2P proposée en amont**
+**Moteurs I2P**
 
-- **Moteurs Race/Hoard dédiés I2P** : routeur externe via SAM 3.1, annonces et pairs avec la même destination, création depuis la WebUI, refus des connexions classiques et des transferts locaux entre les deux réseaux. Aucune ouverture de port Internet via UPnP/NAT-PMP, même si `auto_port_forward` est activé. Les sondes Internet du contrôle réseau ignorent ces moteurs ; un timeout de résolution ne ferme plus leur session SAM. Le drain exclut les graduations entre réseaux incompatibles, l’updater refuse une sortie via I2P et `i2p_sam` est normalisé à la lecture. Un handshake SAM silencieux expire après 5 secondes. Support expérimental : quatre transferts de données synthétiques vérifiés par SHA-256 entre Java I2P et i2pd sur le réseau public, dans les deux sens, avec des réponses de tracker compactes et non compactes. Les routeurs de test utilisaient une sortie directe, sans VPN supplémentaire. [Configuration et limites](docs/I2P.md) · [PR amont #197](https://github.com/Kheopsian/Hydranos/pull/197).
+- **Moteurs Race/Hoard dédiés I2P** : routeur SAM externe sans VPN supplémentaire, séparation persistante des réseaux, compatibilité des installations classiques avec conservation des `.torrent` originaux et redémarrage requis pour les changements SAM et priorité aux moteurs classiques à l'arrêt et refus explicite des fonctions non prises en charge ; [configuration et limites](docs/I2P.md) · [PR amont #197](https://github.com/Kheopsian/Hydranos/pull/197).
 
 **Également intégrés au projet d’origine**
 
