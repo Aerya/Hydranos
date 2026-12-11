@@ -90,7 +90,7 @@ function setup() {
             h.calls.push({url,opts});
             return url==='/api/engines' ? [
                 {id:'VPN1',role:'hoard',default_save_path:'/downloads/vpn'},
-                {id:'Comics',role:'hoard',default_save_path:'/downloads/comics'},
+                {id:'archive',role:'hoard',default_save_path:'/downloads/archive'},
             ] : {engine:'VPN1'};
         };
         await h.context.refreshAddEngines();h.calls.length=0;
@@ -106,8 +106,8 @@ function setup() {
             assert.strictEqual(body.save_path,'/downloads/vpn',kind+' uses the selected engine default');
         }
         h.calls.length=0;
-        h.el('torrent-engine').value='Comics';h.events['torrent-engine:change']();
-        assert.strictEqual(h.el('save-path').placeholder,'/downloads/comics');
+        h.el('torrent-engine').value='archive';h.events['torrent-engine:change']();
+        assert.strictEqual(h.el('save-path').placeholder,'/downloads/archive');
         h.el('torrent-category').value='category';h.context.refreshAddFolder();
         assert.strictEqual(h.context._addDefaultFolder(),'','category folder stays server-side');
         h.el('torrent-category').value='';h.el('save-path').value='/manual';

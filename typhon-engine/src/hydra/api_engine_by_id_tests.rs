@@ -130,6 +130,13 @@ async fn default_add_folders_are_persistent_live_and_per_engine() {
             payload.iter().find(|e| e["id"] == id).unwrap()["default_save_path"],
             folder
         );
+        if id != "vpn1" {
+            assert_eq!(
+                payload.iter().find(|e| e["id"] == "vpn1").unwrap()["default_save_path"],
+                "",
+                "an extra engine must not inherit another engine's folder"
+            );
+        }
     }
     let saved = std::fs::read_to_string(&s.state.config_path).unwrap();
     let cfg: Config = toml::from_str(&saved).unwrap();
