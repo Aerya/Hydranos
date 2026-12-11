@@ -320,6 +320,10 @@ impl LiveAnnounceSort {
 /// and is served verbatim by /api/settings, which re-reads it.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Session {
+    /// Default folder offered by the WebUI for adds without a category.
+    /// An empty value requires an explicit folder or a category.
+    #[serde(default)]
+    pub default_save_path: String,
     /// I2P-only engine via an existing router's numeric SAM endpoint.
     #[serde(default, deserialize_with = "typhon_engine::i2p::deserialize_sam")]
     pub i2p_sam: String,

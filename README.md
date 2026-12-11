@@ -10,6 +10,8 @@ Les nouvelles installations système utilisent un compte `hydranos` dédié ; le
 
 **Ajouts et adaptations de ce fork**
 
+- **Dossier par défaut par moteur** : dans "Ajouter un torrent", choisissez un moteur, saisissez son dossier et cliquez sur "Définir ce dossier par défaut pour ce moteur". Ce réglage est enregistré côté serveur, sans redémarrage. Ensuite, laissez le dossier vide : le formulaire utilise celui de la catégorie ou, sans catégorie, celui du moteur choisi. Un chemin saisi reste prioritaire. Applicable aux glisser-déposer, fichiers, chemins serveur et magnets ; aucun déplacement des torrents existants.
+
 - **Filtre IP pendant la connexion** : une interdiction ajoutée entre la négociation du pair et le démarrage de sa boucle de session est prise en compte dès le premier tour. Les tests d’interopérabilité réinitialisent aussi le filtre en cas d’échec pour préserver les tests suivants.
 
 - **IP de sortie par moteur** : le badge ouvre le détail des chemins réseau avec le nom du moteur, son chemin configuré (VPN WireGuard/Gluetun, proxy, directe ou interface) et ses IP mesurées IPv4/IPv6. Une IP partagée reste associée à chaque moteur. I2P indique sa session SAM sans IP publique ; une sonde sans réponse reste inconnue. Le bouton d’actualisation est séparé dans le panneau. Le mode incognito masque aussi les IP du détail et des infobulles. Le type de chemin décrit la configuration, sans prouver à lui seul l’absence de fuite. La mesure est celle de la sonde HTTP du moteur : un proxy dédié aux annonces est distingué du proxy SOCKS5 des pairs.
