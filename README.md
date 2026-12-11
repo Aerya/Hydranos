@@ -10,7 +10,7 @@ Les nouvelles installations système utilisent un compte `hydranos` dédié ; le
 
 **Ajouts et adaptations de ce fork**
 
-- **Dossier par défaut par moteur** : dans "Ajouter un torrent", choisissez un moteur, saisissez son dossier et cliquez sur "Définir ce dossier par défaut pour ce moteur". Ce réglage est enregistré côté serveur, sans redémarrage. Les autres paramètres sont préservés lors des changements de dossier. Ensuite, laissez le dossier vide : le formulaire utilise celui de la catégorie ou, sans catégorie, celui du moteur choisi. Un chemin saisi reste prioritaire. Applicable aux glisser-déposer, fichiers, chemins serveur et magnets ; aucun déplacement des torrents existants.
+- **Dossier par défaut par moteur** : dans "Ajouter un torrent", choisissez un moteur, saisissez son dossier et cliquez sur "Définir par défaut pour {moteur}". Ce réglage est enregistré côté serveur, sans redémarrage. Les boutons affichent le moteur concerné et restent masqués tant qu'aucun moteur n'est choisi. La liste se recharge à l'ouverture du formulaire. Les autres paramètres sont préservés lors des changements de dossier. Ensuite, laissez le dossier vide : le formulaire utilise celui de la catégorie ou, sans catégorie, celui du moteur choisi. Un chemin saisi reste prioritaire. Applicable aux glisser-déposer, fichiers, chemins serveur et magnets ; aucun déplacement des torrents existants.
 
 - **Filtre IP pendant la connexion** : une interdiction ajoutée entre la négociation du pair et le démarrage de sa boucle de session est prise en compte dès le premier tour. Les tests d’interopérabilité réinitialisent aussi le filtre en cas d’échec pour préserver les tests suivants.
 
