@@ -320,6 +320,10 @@ impl LiveAnnounceSort {
 /// and is served verbatim by /api/settings, which re-reads it.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Session {
+    /// Default folder offered by the WebUI for adds without a category.
+    /// An empty value requires an explicit folder or a category.
+    #[serde(default)]
+    pub default_save_path: String,
     /// I2P-only engine via an existing router's numeric SAM endpoint.
     #[serde(default, deserialize_with = "typhon_engine::i2p::deserialize_sam")]
     pub i2p_sam: String,
@@ -1415,6 +1419,38 @@ impl Config {
         out
     }
 
+    /// Read one folder from the live config without rebuilding engine sessions.
+    /// Later local engine blocks win, like `local_engines_as_written`.
+    pub fn engine_default_save_path(&self, id: &str) -> &str {
+        for entry in self.agent.iter().chain(self.engine.iter()).rev() {
+            let entry_id = if entry.engine_id.trim().is_empty() {
+                entry.name.trim()
+            } else {
+                entry.engine_id.trim()
+            };
+            if entry_id != id || !entry.addr.trim().is_empty() {
+                continue;
+            }
+            let Some(profile) = self.profile_for_role(entry.role.trim()) else {
+                continue;
+            };
+            return entry
+                .session
+                .get("default_save_path")
+                .and_then(toml::Value::as_str)
+                .unwrap_or_else(|| {
+                    if id == "race" || id == "hoard" {
+                        profile.default_save_path.as_str()
+                    } else {
+                        ""
+                    }
+                });
+        }
+        self.profile_for_role(id)
+            .map(|p| p.default_save_path.as_str())
+            .unwrap_or_default()
+    }
+
     fn local_engines_as_written(&self) -> Vec<LocalEngine> {
         let mut out = vec![
             LocalEngine {
@@ -1454,6 +1490,11 @@ impl Config {
                 continue;
             }
             let mut session = merge_session(profile, &agent.session);
+            // A folder belongs to one engine, not to its race/hoard role.
+            // Never send an unconfigured extra engine to the profile's data.
+            if id != "race" && id != "hoard" && !agent.session.contains_key("default_save_path") {
+                session.default_save_path.clear();
+            }
             // An extra engine inherits its role's way OUT -- the SOCKS5 proxy,
             // the announce proxy -- which any number of engines can share, as
             // 3.x had it. Not the two things that exist once per host: the
@@ -1751,5 +1792,66 @@ mod i2p_override_tests {
                 .i2p_sam,
             "127.0.0.1:7656"
         );
+    }
+}
+
+#[cfg(test)]
+mod default_add_folder_tests {
+    use super::*;
+
+    #[test]
+    fn direct_folder_lookup_matches_engine_precedence_and_reads_live_values() {
+        let mut cfg: Config = toml::from_str(
+            r#"
+[race]
+default_save_path = "/downloads/race"
+[hoard]
+default_save_path = "/downloads/hoard"
+[[agent]]
+name = "vpn"
+role = "hoard"
+[agent.session]
+default_save_path = "/downloads/legacy"
+[[engine]]
+name = "not-the-id"
+engine_id = " vpn "
+role = "race"
+[engine.session]
+default_save_path = "/downloads/vpn"
+[[engine]]
+name = "spare"
+role = "hoard"
+[[engine]]
+name = " hoard "
+role = " race "
+[[engine]]
+name = "vpn"
+addr = "https://node.example"
+role = "race"
+[engine.session]
+default_save_path = "/downloads/remote"
+[[engine]]
+name = "vpn"
+role = "invalid"
+[engine.session]
+default_save_path = "/downloads/invalid"
+"#,
+        )
+        .unwrap();
+        for engine in cfg.local_engines() {
+            assert_eq!(
+                cfg.engine_default_save_path(&engine.id),
+                engine.session.default_save_path
+            );
+        }
+        assert_eq!(cfg.engine_default_save_path("vpn"), "/downloads/vpn");
+        assert_eq!(cfg.engine_default_save_path("spare"), "");
+        assert_eq!(cfg.engine_default_save_path("hoard"), "/downloads/race");
+        assert_eq!(cfg.engine_default_save_path("unknown"), "");
+        cfg.engine[0].session.insert(
+            "default_save_path".into(),
+            toml::Value::String("/downloads/live".into()),
+        );
+        assert_eq!(cfg.engine_default_save_path("vpn"), "/downloads/live");
     }
 }
