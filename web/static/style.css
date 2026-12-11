@@ -4778,7 +4778,7 @@ body.torrent-dragging #torrent-drop-overlay { display: flex; }
 .storage-setting > span { max-width: 250px; overflow-wrap: anywhere; }
 .storage-setting input[type=text] { width: 240px; min-width: 140px; max-width: 100%; }
 
-#trackers-table th button { background: none; border: 0; color: inherit; font: inherit; cursor: pointer; padding: 0; }
+#trackers-table th button { background: none; border: 0; color: inherit; font: inherit; text-transform: inherit; letter-spacing: inherit; cursor: pointer; padding: 0; }
 #trackers-table th[aria-sort="ascending"] button::after { content: " ▲"; }
 #trackers-table th[aria-sort="descending"] button::after { content: " ▼"; }
 .header-stats { flex-wrap: wrap; }

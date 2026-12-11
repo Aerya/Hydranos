@@ -963,6 +963,9 @@
   "No peers connected": "Nenhum par ligado",
   "set category (files stay)": "definir categoria (os ficheiros ficam)",
   "move files to a folder": "mover ficheiros para uma pasta",
+  "move to the other engine (graduate)": "mover para o outro motor (graduate)",
+  "Moves the data to the engine of the other mode (race to hoard, or back) and files the torrent in this category, as Graduate does. A torrent whose engine is already of this category's mode, or whose graduation is refused (hardlinks, space, a folder outside the roots...), is reported as failed and takes no place: at most 20 graduations are queued per pass, and at most 200 are tried.": "Move os dados para o motor do outro modo (race para hoard, ou o inverso) e arquiva o torrent nesta categoria, como faz a ação graduate. Um torrent cujo motor já é do modo desta categoria, ou cuja graduação é recusada (hardlinks, espaço, uma pasta fora das raízes...), é reportado como falhado e não ocupa nenhum lugar: por passagem são colocadas em fila no máximo 20 graduações e tentadas no máximo 200.",
+  "Cannot run as written:": "Não pode ser executado tal como está:",
   "add trackers": "adicionar trackers",
   "one announce URL per line": "um URL de anúncio por linha",
   "or the URL of a list, e.g. https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt": "ou o URL de uma lista, p. ex. https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt",
@@ -1513,5 +1516,6 @@
   "Clear selection ({n})": "Limpar seleção ({n})",
   "Before you go on": "Antes de continuar",
   "Download folders are not limited": "As pastas de download não estão limitadas",
-  "The API may name any folder except the configuration folder. Set [daemon] download_roots in the configuration file to limit the folders torrents can be added to, moved to and listed from (this protects your media library).": "A API pode indicar qualquer pasta exceto a de configuração. Defina [daemon] download_roots no arquivo de configuração para limitar as pastas onde os torrents podem ser adicionados, movidos e listados (protege a sua mediateca)."
+  "The API may name any folder except the configuration folder, the data folder and an engine's state folder. Set [daemon] download_roots in the configuration file to limit the folders torrents can be added to, moved to and listed from (this protects your media library).": "A API pode indicar qualquer pasta exceto a de configuração, a de dados e a pasta de estado de um motor. Defina [daemon] download_roots no arquivo de configuração para limitar as pastas onde os torrents podem ser adicionados, movidos e listados (protege a sua mediateca).",
+  "Counting…": "A contar…"
 }

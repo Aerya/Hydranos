@@ -42,6 +42,7 @@ mod cfgfile;
 mod config;
 mod deadkeys;
 mod dedup;
+mod dupstats;
 mod engines;
 mod errclass;
 mod export;
@@ -1092,6 +1093,7 @@ async fn async_main(workers: usize) -> anyhow::Result<()> {
 
     let state = api::AppState {
         imports: Default::default(),
+        listing_slots: fslist::slots(),
         boot_roots: Arc::new(pathroots::BootRoots::from_config(&config)),
         config: Arc::new(std::sync::RwLock::new(Arc::new(config))),
         engines: engine_host,
@@ -1128,6 +1130,9 @@ async fn async_main(workers: usize) -> anyhow::Result<()> {
         );
     }
     pathclaim::install_claim_probe(&state);
+    // A data file reached through a link is opened only if its target is
+    // allowed like any folder the API names.
+    typhon_engine::disk::set_link_policy(Some(pathroots::link_policy(&state)));
     // Started once the shared config exists, so a changed `[daemon] exit_probe`
     // applies at the next pass.
     netprobe::spawn(
@@ -1258,6 +1263,7 @@ async fn async_main(workers: usize) -> anyhow::Result<()> {
         shutdown::spawn_stop_event_listener();
         tray::spawn(
             port,
+            &state.config_path,
             std::sync::Arc::new(move || {
                 let (up, down) = engines.session_totals();
                 let torrents = engines.total_torrents();

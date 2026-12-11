@@ -1512,6 +1512,11 @@ pub fn evaluate_with(
     let mut out = Vec::new();
     let deletes = w.then.iter().any(Action::is_delete);
     let mut would_delete = 0usize;
+    // ⚠️ A pass that graduates is NOT bounded here by `MAX_GRADUATIONS_PER_PASS`:
+    // whether a graduation is queued or refused is only known when it is tried
+    // (`GraduationBudget`, in phase two), and counting matches would let the
+    // refused ones fill the places for ever.
+    let pass_cap = w.cap.min(rules::MAX_CAP);
 
     for f in facts {
         if !matcher(f) {
@@ -1539,7 +1544,7 @@ pub fn evaluate_with(
         if todo.iter().any(Action::is_delete) {
             would_delete += 1;
         }
-        if out.len() >= w.cap.min(rules::MAX_CAP) {
+        if out.len() >= pass_cap {
             report.capped = true;
             // A delete rule keeps counting past the cap: the breaker below
             // judges the whole share of the catalogue the rule would take,
@@ -1745,6 +1750,48 @@ pub fn log(store: &Store, w: &Workflow, m: &Match, action: &str, outcome: &str, 
     });
 }
 
+/// What a pass of a workflow that graduates may still try and still queue.
+///
+/// ⭐ Phase two, not the decision: a refusal (hardlinks without the box,
+/// `space`, a folder outside the roots, files another torrent reads) is only
+/// found by trying. Only a graduation that was queued (or that this torrent
+/// already had queued) takes one of `MAX_GRADUATIONS_PER_PASS` places; a
+/// refused one takes none and the pass goes on. Every try, refused or not,
+/// counts against `MAX_GRADUATION_ATTEMPTS_PER_PASS`, which bounds what a pass
+/// full of refusals costs.
+#[derive(Debug, Default)]
+pub struct GraduationBudget {
+    queued: std::cell::Cell<usize>,
+    attempts: std::cell::Cell<usize>,
+}
+
+impl GraduationBudget {
+    /// Tried once more; `queued` is whether the graduation is now (or already
+    /// was) in the queue.
+    pub fn record(&self, queued: bool) {
+        self.attempts.set(self.attempts.get() + 1);
+        if queued {
+            self.queued.set(self.queued.get() + 1);
+        }
+    }
+
+    /// No place or no try left: the pass takes no further torrent.
+    pub fn exhausted(&self) -> bool {
+        self.queued.get() >= rules::MAX_GRADUATIONS_PER_PASS
+            || self.attempts.get() >= rules::MAX_GRADUATION_ATTEMPTS_PER_PASS
+    }
+
+    #[cfg(test)]
+    pub fn queued(&self) -> usize {
+        self.queued.get()
+    }
+
+    #[cfg(test)]
+    pub fn attempts(&self) -> usize {
+        self.attempts.get()
+    }
+}
+
 /// Phase two: carry out one torrent's actions.
 ///
 /// Takes the store lock per action rather than for the pass: a workflow
@@ -1762,6 +1809,12 @@ pub fn apply(
     delete_hook: &dyn Fn(&str, &str, bool) -> Result<(), String>,
     // Queue a data move (engine, hash, folder, allow breaking hardlinks).
     move_hook: &dyn Fn(&str, &str, &str, bool) -> Result<(), String>,
+    // Queue a graduation (engine, hash, target category, allow breaking
+    // hardlinks): the job the graduate route queues, after its checks.
+    graduate_hook: &dyn Fn(&str, &str, &str, bool) -> Result<(), String>,
+    // May this engine's torrent wear this label (engine, category)? Refuses a
+    // category of the other mode: only a graduation moves the data there.
+    category_hook: &dyn Fn(&str, &str) -> Result<(), String>,
     // Add announce URLs (engine, hash, urls); answers whether anything changed.
     trackers_hook: &dyn Fn(&str, &str, &[String]) -> Result<bool, String>,
     // The scan's answer for this torrent, when the rule depended on it.
@@ -1804,9 +1857,12 @@ pub fn apply(
                     .map_err(|e| e.to_string())?;
             }
             Action::SetCategory { to } => {
-                // Only the label here. Moving the bytes is a job, submitted by
-                // the caller: a pass that copied terabytes inline would hold
-                // itself open for hours.
+                // Only the label here, and nothing moves the bytes: no caller
+                // submits a job for it (the `graduate` and `set_location`
+                // actions are the ones that do). So a label that claims the
+                // other engine's mode is refused for this torrent, before it
+                // is written -- it would say hoard over data on the race disk.
+                category_hook(&m.engine, to)?;
                 let store = store.lock().map_err(|_| "store lock")?;
                 // Per COPY, unlike the tag write above: a tag identifies the
                 // content, a category decides where THIS copy lives and what
@@ -1844,6 +1900,17 @@ pub fn apply(
                 allow_breaking_hardlinks,
             } => {
                 move_hook(
+                    &m.engine,
+                    &m.info_hash,
+                    to.trim(),
+                    *allow_breaking_hardlinks,
+                )?;
+            }
+            Action::Graduate {
+                to,
+                allow_breaking_hardlinks,
+            } => {
+                graduate_hook(
                     &m.engine,
                     &m.info_hash,
                     to.trim(),
@@ -2397,6 +2464,49 @@ mod tests {
         assert!(report.capped);
     }
 
+    /// The decision does not bound a graduation by the number of places: a
+    /// refusal is only known when it is tried, in phase two (see
+    /// `GraduationBudget`, and the tests of `rulesapi`). The cap of the
+    /// workflow is the one it always had, for graduate as for the rest.
+    #[test]
+    fn a_pass_that_graduates_keeps_the_cap_of_its_workflow() {
+        let grad = Action::Graduate {
+            to: "films".into(),
+            allow_breaking_hardlinks: false,
+        };
+        let w = wf(vec![grad.clone()], 500);
+        let (matches, report) = evaluate(&w, &facts(100)).unwrap();
+        assert_eq!(matches.len(), 100, "nothing is dropped before it is tried");
+        assert!(!report.capped);
+
+        let w = wf(vec![grad], 3);
+        let (matches, report) = evaluate(&w, &facts(100)).unwrap();
+        assert_eq!(matches.len(), 3);
+        assert!(report.capped);
+    }
+
+    /// The places and the tries are counted by what the graduation did.
+    #[test]
+    fn the_budget_counts_queued_places_and_all_tries() {
+        let b = GraduationBudget::default();
+        for _ in 0..50 {
+            b.record(false);
+        }
+        assert!(!b.exhausted(), "refusals take no place");
+        assert_eq!((b.queued(), b.attempts()), (0, 50));
+        for _ in 0..rules::MAX_GRADUATIONS_PER_PASS {
+            assert!(!b.exhausted());
+            b.record(true);
+        }
+        assert!(b.exhausted());
+        let b = GraduationBudget::default();
+        for _ in 0..rules::MAX_GRADUATION_ATTEMPTS_PER_PASS {
+            assert!(!b.exhausted());
+            b.record(false);
+        }
+        assert!(b.exhausted());
+    }
+
     /// ⭐ A delete pass that would take more than half of the catalogue is
     /// stopped whole; any other action, or a delete of a small share, is not.
     #[test]
@@ -2621,6 +2731,8 @@ mod tests {
             &|_, _, _| {},
             &hook,
             &|_, _, _, _| Ok(()),
+            &|_, _, _, _| Ok(()),
+            &|_, _| Ok(()),
             &|_, _, _| Ok(false),
             facts,
         )
@@ -2921,6 +3033,8 @@ mod tests {
                 &|_, _, _| {},
                 &hook,
                 &|_, _, _, _| Ok(()),
+                &|_, _, _, _| Ok(()),
+                &|_, _| Ok(()),
                 &|_, _, _| Ok(false),
                 None,
             )

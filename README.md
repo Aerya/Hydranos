@@ -1,14 +1,14 @@
 # Hydranos — fork Aerya
 
-Basé sur [Hydranos de Kheopsian](https://github.com/Kheopsian/Hydranos). Synchronisé avec la branche amont `main` le 8 décembre 2026 (Hydranos 4.12.0, commit `a2b52e76`).
+Basé sur [Hydranos de Kheopsian](https://github.com/Kheopsian/Hydranos). Synchronisé avec la branche amont `main` le 11 décembre 2026 (Hydranos 4.12.0, commit `551fbadd`).
 
 La synchronisation inclut `serde_json` 1.0.157, qui corrige RUSTSEC-2026-0649.
 
-Les 15 derniers commits amont corrigent notamment les annonces et leur régulation par tracker, les limites de partage et les métadonnées. Le test Windows conserve l’attente de suppression complète désormais intégrée en amont.
+Cette synchronisation intègre 72 commits amont : protection CSP de la WebUI, confinement des accès aux fichiers, corrections des workflows, des trackers et du stockage, et fragments de changelog. Les fonctions propres au fork, dont I2P et la passerelle Gluetun, sont conservées.
 
 Les nouvelles installations système utilisent un compte `hydranos` dédié ; les installations existantes conservent leur utilisateur sauf migration explicite avec `--drop-root`. Les listes de filtrage IP locales doivent être placées dans une racine de téléchargement autorisée, hors des dossiers de configuration et de données internes.
 
-**Uniquement dans ce fork**
+**Ajouts et adaptations de ce fork**
 
 - **Filtre IP pendant la connexion** : une interdiction ajoutée entre la négociation du pair et le démarrage de sa boucle de session est prise en compte dès le premier tour. Les tests d’interopérabilité réinitialisent aussi le filtre en cas d’échec pour préserver les tests suivants.
 
@@ -74,10 +74,6 @@ Same machine, ~290,000 torrents, four clients ([method and caveats](docs/scale-2
 | Announces/s | 146-155 | 13.6 default, 61 raised | ~15 default, 86 raised | ~4-12 |
 
 <!-- GIF: scrolling the 100k-row list -->
-
-Configuration shows each engine’s active interface and exit IP, with an interface selector and Save button on its row. Saving affects only that engine’s interface, preserves proxy/DNS/kill-switch policy and requires a restart to change its running route. A shortcut opens the engine creation form (name and Race/Hoard role) under Nodes. Names come from the engine list, never a fixed VPN name.
-
-The Trackers page distinguishes a successful announce from presence in the returned peer list: “presence unconfirmed” is neutral, because trackers may omit the requesting peer. Tracker statistics and chart legends show actual engine names, with a separate upload series for each engine (including custom engines).
 
 ## Quick start
 
@@ -235,7 +231,9 @@ the **[Wiki](https://github.com/Kheopsian/Hydranos/wiki)**:
 - [Troubleshooting](https://github.com/Kheopsian/Hydranos/wiki/Troubleshooting) · [Known Limitations](https://github.com/Kheopsian/Hydranos/wiki/Known-Limitations)
 
 RSS feed types, Torznab URLs and where the API key goes:
-[`docs/RSS-FEEDS.md`](docs/RSS-FEEDS.md). API reference: [`docs/API.md`](docs/API.md). Companion VPS relay:
+[`docs/RSS-FEEDS.md`](docs/RSS-FEEDS.md). Adding torrents from the browser and reading
+the exit-IP panel: [`docs/WEB-UI.md`](docs/WEB-UI.md). API reference:
+[`docs/API.md`](docs/API.md). Contributing: [`CONTRIBUTING.md`](CONTRIBUTING.md). Companion VPS relay:
 [hydra-relay](https://github.com/Kheopsian/hydra-relay).
 
 ---

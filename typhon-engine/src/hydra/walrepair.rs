@@ -126,7 +126,10 @@ fn is_network(path: &Path) -> bool {
     crate::platform::is_network_fs(parent)
 }
 
-/// Copy the database beside itself before anything rewrites it.
+/// Copy the database beside itself before anything rewrites it. At most two
+/// copies are kept: the oldest, taken before any repair touched the file, and
+/// this one; once the new one is complete, the ones in between are removed, so
+/// repeating a repair never fills the volume with copies.
 ///
 /// The -wal and -shm are deliberately NOT copied: a conversion only ever runs
 /// against a checkpointed database, so they hold nothing the copy would need,
@@ -144,7 +147,43 @@ pub fn backup(path: &Path) -> Result<String, String> {
         let _ = std::fs::remove_file(&destination);
         return Err(e.to_string());
     }
+    remove_older_backups(path, Path::new(&destination));
     Ok(destination)
+}
+
+/// Remove the `.bak-preconvert-*` copies of `db` other than `keep` and the
+/// oldest one (smallest stamp), the copy of the file as it was before any
+/// repair.
+fn remove_older_backups(db: &Path, keep: &Path) {
+    let (Some(dir), Some(name)) = (db.parent(), db.file_name()) else {
+        return;
+    };
+    let prefix = format!("{}.bak-preconvert-", name.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let others: Vec<(u64, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let stamp = e
+                .file_name()
+                .to_string_lossy()
+                .strip_prefix(&prefix)?
+                .parse()
+                .ok()?;
+            Some((stamp, e.path()))
+        })
+        .filter(|(_, p)| p != keep)
+        .collect();
+    let oldest = others
+        .iter()
+        .min_by_key(|(s, _)| *s)
+        .map(|(_, p)| p.clone());
+    for (_, p) in others {
+        if Some(&p) != oldest.as_ref() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 /// Take a database out of WAL mode.

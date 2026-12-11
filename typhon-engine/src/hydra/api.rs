@@ -246,6 +246,9 @@ pub struct AppState {
     /// FILE said at startup. Never the live configuration: a settings edit
     /// that changes `data_dir` must not move what a caller may read.
     pub boot_roots: Arc<crate::pathroots::BootRoots>,
+    /// Places for folder listings (`fslist`): at most a few read at once, and
+    /// a caller that cannot get one in time is told so.
+    pub listing_slots: Arc<tokio::sync::Semaphore>,
     /// The live configuration.
     ///
     /// Swappable because the settings endpoints edit default.toml and the
@@ -3401,52 +3404,28 @@ async fn get_dedup_stats(
     guard!(state, headers, query);
     let cfg = state.cfg();
 
-    let groups = {
-        let store = state.store.lock().unwrap();
-        match store.content_duplicate_groups() {
-            Ok(g) => g,
-            Err(e) => {
-                return Json(serde_json::json!({"error": e.to_string()})).into_response();
-            }
+    let answer = crate::dupstats::summary(&state.store).await;
+    let s = match answer.last {
+        Some(Ok(s)) => s,
+        Some(Err(e)) => return Json(serde_json::json!({"error": e})).into_response(),
+        // The first count of a large library: ask again in a moment.
+        None => {
+            return Json(serde_json::json!({
+                "enabled": cfg.dedup.enabled, "method": cfg.dedup.method,
+                "pending": true, "counting": answer.counting,
+            }))
+            .into_response()
         }
     };
 
-    let mut same_location = 0usize;
-    let mut separate = 0usize;
-    let mut torrents = 0usize;
-    let mut shared_files = 0usize;
-    let mut distinct_files = 0usize;
-    let mut unmeasured = 0usize;
-    let mut cross_seed_torrents = 0usize;
-    for g in &groups {
-        torrents += g.len();
-        let locations: std::collections::HashSet<&str> =
-            g.iter().map(|m| m.save_path.as_str()).collect();
-        if locations.len() == 1 {
-            same_location += 1;
-        } else {
-            separate += 1;
-        }
-        for m in g {
-            // Metadata identifies management, never physical disk sharing.
-            if m.category == "cross-seed-link" || m.tags.iter().any(|t| t == "cross-seed") {
-                cross_seed_torrents += 1;
-            }
-        }
-        let measurements: Vec<_> = g.iter().map(|m| m.stats.as_deref()).collect();
-        match crate::linkindex::shared_payload_files(&measurements) {
-            Some(true) => shared_files += 1,
-            Some(false) => distinct_files += 1,
-            None => unmeasured += 1,
-        }
-    }
-
     Json(serde_json::json!({
         "enabled": cfg.dedup.enabled, "method": cfg.dedup.method,
-        "groups": groups.len(), "torrents": torrents,
-        "groups_same_location": same_location, "groups_separate_location": separate,
-        "groups_shared_files": shared_files, "groups_distinct_files": distinct_files,
-        "groups_unmeasured": unmeasured, "cross_seed_torrents": cross_seed_torrents,
+        // True: these are the last figures, and newer ones are being counted.
+        "counting": answer.counting,
+        "groups": s.groups, "torrents": s.torrents,
+        "groups_same_location": s.same_location, "groups_separate_location": s.separate,
+        "groups_shared_files": s.shared_files, "groups_distinct_files": s.distinct_files,
+        "groups_unmeasured": s.unmeasured, "cross_seed_torrents": s.cross_seed_torrents,
     }))
     .into_response()
 }
@@ -5318,6 +5297,28 @@ async fn get_engines(
     Json(engine_payload(&state)).into_response()
 }
 
+/// What the Hoard strip needs from one engine beyond its `stats`, as the parts
+/// of the figures that are not sums: a client adds the parts over the engines
+/// it shows and divides once. Every value is an atomic, a cache length or a
+/// figure the 30 s pass keeps, so no catalogue walk happens here.
+fn engine_figures(e: &crate::engines::Engine) -> serde_json::Value {
+    let ratio = crate::benchsampler::latest_ratio_parts(&e.id);
+    let share = crate::benchsampler::latest_share_parts(&e.id);
+    serde_json::json!({
+        "announced": e.announce_cache.len(),
+        "swarm_leechers": e.announce_cache.swarm_totals().1,
+        "unseeded_peers": e
+            .manager
+            .cached_unseeded_peers
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "grabbed": e.manager.added_this_session(),
+        "ratio_uploaded": ratio.map(|p| p.0),
+        "ratio_base": ratio.map(|p| p.1),
+        "share_sum": crate::row::num_json(share.map_or(0.0, |p| p.0)),
+        "share_count": share.map_or(0, |p| p.1),
+    })
+}
+
 /// One card per engine, for `/api/engines` and for the status frame, so the
 /// Overview and the Performance cards follow the stream instead of polling.
 fn engine_payload(state: &AppState) -> Vec<serde_json::Value> {
@@ -5346,6 +5347,7 @@ fn engine_payload(state: &AppState) -> Vec<serde_json::Value> {
                 "stats": s,
                 // All time, over the torrents it holds (`latest_ratio`).
                 "ratio": crate::benchsampler::latest_ratio(&e.id),
+                "figures": engine_figures(e),
             })
         })
         .collect()
@@ -6702,7 +6704,14 @@ async fn get_fs_browse(
 
     let asked = query_param(&query, "path");
     let st = state.clone();
-    let listed = tokio::task::spawn_blocking(move || {
+    let Some(slot) = crate::fslist::slot(&state).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": crate::fslist::BUSY})),
+        )
+            .into_response();
+    };
+    let listed = crate::fslist::holding(slot, move || {
         let path = asked.unwrap_or_else(|| {
             st.boot_roots
                 .explicit()
@@ -6722,22 +6731,28 @@ async fn get_fs_browse(
                 .unwrap_or_else(|| "/".to_string())
         });
         let real = crate::pathroots::within_roots(&st, &path)?;
-        let mut dirs: Vec<String> = std::fs::read_dir(&real)
-            .map(|entries| {
-                entries
-                    .filter_map(|e| e.ok())
-                    .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .collect()
-            })
-            .map_err(|_| crate::pathroots::OUTSIDE_ROOTS.to_string())?;
-        dirs.sort();
-        Ok::<_, String>((dirs, path))
+        // Folders only, and no more of them than a picker can show: a folder
+        // of a million entries is cut (`truncated`), not read whole.
+        let r = crate::fslist::read_capped(
+            &real,
+            crate::fslist::BROWSE_MAX_DIRS,
+            true,
+            crate::fslist::LIST_BUDGET,
+        )
+        .map_err(|_| crate::pathroots::OUTSIDE_ROOTS.to_string())?;
+        let dirs: Vec<String> = r.entries.into_iter().map(|(n, _)| n).collect();
+        Ok::<_, String>((dirs, path, r.truncated))
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
     match listed {
-        Ok((dirs, path)) => Json(serde_json::json!({"dirs": dirs, "path": path})).into_response(),
+        Ok((dirs, path, truncated)) => {
+            let mut out = serde_json::json!({"dirs": dirs, "path": path});
+            if truncated {
+                out["truncated"] = true.into();
+            }
+            Json(out).into_response()
+        }
         Err(why) => outside_roots_response(why),
     }
 }
@@ -9120,9 +9135,24 @@ fn category_change(
     hash: &str,
     category: &str,
 ) -> Result<CategoryChange, Response> {
-    let refuse = |code: StatusCode, msg: String| {
-        (code, Json(serde_json::json!({"error": msg}))).into_response()
-    };
+    category_change_checked(state, engine, hash, category).map_err(|(code, msg)| {
+        if code == StatusCode::NOT_FOUND {
+            not_found()
+        } else {
+            (code, Json(serde_json::json!({"error": msg}))).into_response()
+        }
+    })
+}
+
+/// `category_change`, its refusal as a status and a sentence, for a caller
+/// that is not a route (a workflow action).
+fn category_change_checked(
+    state: &AppState,
+    engine: &str,
+    hash: &str,
+    category: &str,
+) -> Result<CategoryChange, (StatusCode, String)> {
+    let refuse = |code: StatusCode, msg: String| (code, msg);
     let Some(cat) = category_entry(state, category) else {
         return Err(refuse(
             StatusCode::BAD_REQUEST,
@@ -9136,16 +9166,10 @@ fn category_change(
         ));
     }
     let Some(torrent) = find_copy(state, engine, hash) else {
-        return Err(not_found());
+        return Err(refuse(StatusCode::NOT_FOUND, "torrent not found".into()));
     };
-    let role = state
-        .engines
-        .engines()
-        .iter()
-        .find(|e| e.id == engine)
-        .map(|e| e.role.clone())
-        .unwrap_or_default();
-    let target = if (cat.mode == "hoard") == (role == "hoard") {
+    let role = role_of_engine(state, engine).unwrap_or_default();
+    let target = if category_fits_role(&cat, &role) {
         engine.to_string()
     } else {
         placement(state, category, "").0
@@ -9270,6 +9294,17 @@ fn queue_data_move(
     }
 }
 
+/// Held while a move or graduation is checked for room and queued: see
+/// `queue_data_move_core`. Its own lock, so that the store is not held for it.
+static MOVE_QUEUING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    /// How long a test thread waits between the room check and the queuing.
+    pub(crate) static QUEUING_PAUSE: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
 // Every argument is a distinct input the caller already holds; a parameter struct would only move the list.
 #[allow(clippy::too_many_arguments)]
 fn queue_data_move_core(
@@ -9309,17 +9344,51 @@ fn queue_data_move_core(
             }),
         ));
     }
-    if let Some(free) = crate::jobs::free_space_near(&plan.new_root) {
-        if free < plan.copy_bytes() {
-            return Err((
-                StatusCode::CONFLICT,
-                serde_json::json!({
-                    "error": "not enough free space at the target",
-                    "reason": "space",
-                    "plan": plan.summary(),
-                }),
-            ));
+    // ⭐ The check of the room and the queuing of the job (with the room it
+    // reserves) are one step. Apart, two requests at once both read the same
+    // free space and the same reservations, both fit, and together they do
+    // not. Held only for that: a statvfs, two short store reads and the job's
+    // insert, never the copy itself, and not the store's own lock across them.
+    let _one_at_a_time = MOVE_QUEUING.lock().unwrap_or_else(|e| e.into_inner());
+    let already = || {
+        (
+            StatusCode::CONFLICT,
+            serde_json::json!({"error": "a move is already queued or running for this torrent"}),
+        )
+    };
+    // Before the room: what this torrent's own job reserves would count
+    // against it, and the answer would be "no space" for a move under way.
+    let pending = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.job_pending_for("graduate", hash) || store.job_pending_for("move_data", hash)
+    };
+    if pending {
+        return Err(already());
+    }
+    // What this copy needs, on top of what the moves already queued to the
+    // same volume will take: each of them saw the whole free space.
+    let needed = plan.copy_bytes();
+    if needed > 0 {
+        if let Some(free) = crate::jobs::free_space_near(&plan.new_root) {
+            let promised = crate::jobsrun::reserved_copy_bytes(state, &plan.new_root);
+            if free < needed.saturating_add(promised) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    serde_json::json!({
+                        "error": "not enough free space at the target",
+                        "reason": "space",
+                        "reserved_bytes": promised,
+                        "plan": plan.summary(),
+                    }),
+                ));
+            }
         }
+    }
+    // A test widens the gap between the check and the queuing, to prove that
+    // nothing gets in it.
+    #[cfg(test)]
+    if let Some(pause) = QUEUING_PAUSE.with(|c| c.get()) {
+        std::thread::sleep(pause);
     }
     let save_path = plan.new_root.to_string_lossy().to_string();
     let (kind, queued) = match &to {
@@ -9337,13 +9406,13 @@ fn queue_data_move_core(
         ),
     };
     match queued {
-        Some(job) => Ok(
-            serde_json::json!({"status": "moving", "job": job, "kind": kind, "plan": plan.summary()}),
-        ),
-        None => Err((
-            StatusCode::CONFLICT,
-            serde_json::json!({"error": "a move is already queued or running for this torrent"}),
-        )),
+        Some(job) => {
+            crate::jobsrun::set_reserve(state, &job, needed);
+            Ok(
+                serde_json::json!({"status": "moving", "job": job, "kind": kind, "plan": plan.summary()}),
+            )
+        }
+        None => Err(already()),
     }
 }
 
@@ -9478,6 +9547,116 @@ pub(crate) fn queue_location_move(
             Ok(())
         }
         Err((_, v)) => Err(v["error"].as_str().unwrap_or("move refused").to_string()),
+    }
+}
+
+/// Does a category of this mode belong to an engine of this role? A hoard
+/// category to a hoard engine, anything else to anything else.
+fn category_fits_role(cat: &Category, role: &str) -> bool {
+    (cat.mode == "hoard") == (role == "hoard")
+}
+
+fn role_of_engine(state: &AppState, engine: &str) -> Option<String> {
+    state
+        .engines
+        .engines()
+        .iter()
+        .find(|e| e.id == engine)
+        .map(|e| e.role.clone())
+}
+
+/// May a LABEL put this copy in `category`? Not when the category is of the
+/// other mode than the engine that holds it: the label would say hoard over
+/// bytes that sit on the race disk, and nothing would ever move them -- only
+/// a graduation does. A category that does not exist is only a label, and an
+/// engine this node does not run is not judged.
+///
+/// Where a workflow's `set_category` is checked: when it is saved for a
+/// workflow limited to one engine, and for every torrent when it runs.
+pub(crate) fn check_category_label(
+    state: &AppState,
+    engine: &str,
+    category: &str,
+) -> Result<(), String> {
+    let Some(cat) = category_entry(state, category) else {
+        return Ok(());
+    };
+    let Some(role) = role_of_engine(state, engine) else {
+        return Ok(());
+    };
+    if category_fits_role(&cat, &role) {
+        return Ok(());
+    }
+    let (of, held) = if cat.mode == "hoard" {
+        ("hoard", "race")
+    } else {
+        ("race", "hoard")
+    };
+    Err(format!(
+        "category {category:?} is a {of} category and engine {engine} holds {held} torrents: set_category only changes the label, the data would stay where it is. Use the graduate action to move the torrent to the engine of the other mode"
+    ))
+}
+
+/// Queue the graduation of one copy into `category`, as the graduate route
+/// does: the engine is the one the category's mode names, and the same plan
+/// and the same refusals apply (unsafe path, files another torrent reads,
+/// hardlinks, free space). For a workflow action.
+///
+/// Refused, with the reason, when the category does not exist, has no folder,
+/// is of the same mode as the engine that holds the copy (that is a label or
+/// a move inside the engine, not a graduation), or names an engine this node
+/// does not run. Already being moved is not an error: the next pass sees the
+/// job settle.
+pub(crate) fn queue_category_graduation(
+    state: &AppState,
+    engine: &str,
+    hash: &str,
+    category: &str,
+    allow: bool,
+) -> Result<(), String> {
+    let change = category_change_checked(state, engine, hash, category).map_err(|(_, why)| why)?;
+    let CategoryChange::Graduate {
+        to,
+        plan,
+        name,
+        total,
+    } = change
+    else {
+        return Err(format!(
+            "category {category:?} is of the same mode as engine {engine}: there is nothing to graduate (a graduation moves a torrent to the engine of the other mode)"
+        ));
+    };
+    if state.engines.get(&to).is_none() {
+        return Err(format!(
+            "category {category:?} files torrents in engine {to}, which this node does not run"
+        ));
+    }
+    match queue_data_move_core(
+        state,
+        hash,
+        engine,
+        category,
+        plan,
+        &name,
+        total,
+        Some(to),
+        allow,
+    ) {
+        Ok(_) => Ok(()),
+        Err((_, v))
+            if v["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("already queued")) =>
+        {
+            Ok(())
+        }
+        Err((_, v)) => {
+            let why = v["error"].as_str().unwrap_or("graduation refused");
+            Err(match v["reason"].as_str() {
+                Some(r) => format!("{why} ({r})"),
+                None => why.to_string(),
+            })
+        }
     }
 }
 
@@ -9823,7 +10002,9 @@ fn rename_category_references(
         };
         let mut n = walk(&mut w.when, old, new);
         for a in w.then.iter_mut() {
-            if let crate::rules::Action::SetCategory { to } = a {
+            if let crate::rules::Action::SetCategory { to }
+            | crate::rules::Action::Graduate { to, .. } = a
+            {
                 if to == old {
                     *to = new.to_string();
                     n += 1;
@@ -12129,7 +12310,12 @@ async fn get_job(
 /// 3.x embeds it too (embed.go) rather than reading a file: a release is one
 /// binary, and a changelog that lives beside it is a changelog that goes
 /// missing in a container. Compiled in, it cannot.
-const CHANGELOG: &str = include_str!("../../../CHANGELOG.md");
+///
+/// Not the file as it is: `build.rs` writes CHANGELOG.md, with the fragments of
+/// `changelog.d/` that no release has assembled yet above it as a
+/// `## Unreleased` section, to OUT_DIR. A binary built between two releases
+/// says what it carries; one built from a release is the file itself.
+const CHANGELOG: &str = include_str!(concat!(env!("OUT_DIR"), "/CHANGELOG.md"));
 
 async fn get_changelog() -> Response {
     (
@@ -16361,19 +16547,52 @@ fn default_true() -> bool {
 /// `.torrent` and one `.resume` read per torrent.
 // The error is an axum Response returned as it is; boxing it would touch every caller.
 #[allow(clippy::result_large_err)]
-async fn transmission_library(body: &str) -> Result<crate::importer::TransmissionScan, Response> {
+async fn transmission_library(
+    state: &AppState,
+    body: &str,
+) -> Result<crate::importer::TransmissionScan, Response> {
     let req: TransmissionReq =
         serde_json::from_str(body).map_err(|_| bad_request("invalid body: dir"))?;
     if req.dir.trim().is_empty() {
         return Err(bad_request("no folder given"));
     }
     let dir = std::path::PathBuf::from(req.dir.trim());
-    tokio::task::spawn_blocking(move || {
-        crate::importer::scan_transmission(&dir, req.categories_from_dirs, req.import_labels)
+    let st = state.clone();
+    let scanned = tokio::task::spawn_blocking(move || {
+        // Under the download roots, like every folder the API is told to read,
+        // or the folder an uploaded archive was unpacked into, which the data
+        // folder holds. `None` for every other case (not there, outside, with
+        // or without torrents in it): one refusal, so nothing about the disk
+        // is learned from it.
+        let dir = unpacked_import_dir(&st, &dir)
+            .or_else(|| crate::pathroots::within_roots(&st, &dir.to_string_lossy()).ok())?;
+        Some(crate::importer::scan_transmission(
+            &dir,
+            req.categories_from_dirs,
+            req.import_labels,
+        ))
     })
     .await
-    .map_err(|e| bad_request(&e.to_string()))?
-    .map_err(|e| bad_request(&e))
+    .map_err(|e| bad_request(&e.to_string()))?;
+    match scanned {
+        None => Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": crate::pathroots::OUTSIDE_ROOTS})),
+        )
+            .into_response()),
+        Some(scan) => scan.map_err(|e| bad_request(&e)),
+    }
+}
+
+/// `dir` canonicalised, if it lies under `<data folder>/import`: where
+/// [`post_transmission_upload`] unpacks an uploaded archive. The roots refuse
+/// the data folder, and this one place in it is the import's own.
+fn unpacked_import_dir(state: &AppState, dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let canon = std::fs::canonicalize(dir).ok()?;
+    let import =
+        std::fs::canonicalize(std::path::Path::new(&state.cfg().daemon.data_dir).join("import"))
+            .ok()?;
+    (canon != import && canon.starts_with(&import)).then_some(canon)
 }
 
 /// Unpack an uploaded zip of a Transmission config folder, for a Transmission
@@ -16463,7 +16682,7 @@ async fn post_transmission_preview(
 ) -> Response {
     let query = query.unwrap_or_default();
     guard!(state, headers, query);
-    let scan = match transmission_library(&body).await {
+    let scan = match transmission_library(&state, &body).await {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -16487,7 +16706,7 @@ async fn post_transmission_import_start(
 ) -> Response {
     let query = query.unwrap_or_default();
     guard!(state, headers, query);
-    let scan = match transmission_library(&body).await {
+    let scan = match transmission_library(&state, &body).await {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -17963,7 +18182,9 @@ fn rescue_status_json(state: &RescueState) -> serde_json::Value {
     let d = &state.diagnosis;
     serde_json::json!({
         "needed": d.needs_repair(),
-        "targets": [{"name": "store", "path": d.path}],
+        // The name only: this answer is open to anyone who reaches the port,
+        // and where the store lives is for the person with the key.
+        "targets": [{"name": "store"}],
         "on_network": d.on_network,
         "in_wal": d.in_wal,
         // A hot -wal is the one case the two-byte rewrite must refuse: the
@@ -18993,6 +19214,10 @@ mod api_bulk_body_tests;
 #[path = "api_general_tests.rs"]
 mod api_general_tests;
 
+#[cfg(test)]
+#[path = "api_changelog_tests.rs"]
+mod api_changelog_tests;
+
 /// Fixtures shared by the handler tests of this binary.
 ///
 /// `AppState` is what every `/api` route takes, so until it could be built in
@@ -19052,6 +19277,7 @@ pub(crate) mod testing {
             // Tests name save folders anywhere (`/data/films`): a harness
             // daemon with no roots does not confine a SAVE path, unless the
             // test lists `download_roots` or runs the start-up capture.
+            listing_slots: crate::fslist::slots(),
             boot_roots: Arc::new({
                 let mut roots = crate::pathroots::BootRoots::from_config(&config);
                 roots.lenient_saves = true;
@@ -19153,6 +19379,18 @@ mod api_cfgwrite_tests;
 #[cfg(test)]
 #[path = "api_shim_tests.rs"]
 mod api_shim_tests;
+
+#[cfg(test)]
+#[path = "api_qbit_add_tests.rs"]
+mod api_qbit_add_tests;
+
+#[cfg(test)]
+#[path = "api_fslist_bounds_tests.rs"]
+mod api_fslist_bounds_tests;
+
+#[cfg(test)]
+#[path = "api_category_partial_tests.rs"]
+mod api_category_partial_tests;
 
 #[cfg(test)]
 #[path = "api_access_tests.rs"]

@@ -1,44 +1,3 @@
-## Unreleased
-
-- Arrêt : départs classiques prioritaires avant I2P ; auto-contrôle de port ignoré pour les pairs I2P. Un blocage SAM ou de marqueur ne provoque plus à lui seul un faux redémarrage ; un magnet échoué ne réserve plus son hash contre un torrent sur l'autre réseau et sa relance est revalidée. Documentation de configuration séparée des rapports de tests conservés dans la PR.
-
-- Chiffrement à chaud fondé sur le réseau du moteur en cours, redémarrage requis après ajout/changement/retrait de SAM, conservation exacte des `.torrent` classiques et compatibilité des trackers `.i2p` derrière un proxy existant. Un marqueur illisible ne bloque plus un moteur classique ; port BEP 10 I2P virtuel 6881 et délai `stopped` de 240 secondes par tracker.
-
-- Gardes I2P limitées au transport et au hash : comportement IPv6 Docker conservé, trackers inutilisables ignorés individuellement, repli classique et ajouts en attente sous kill switch/Gluetun maintenus. Les lignes de moteurs supprimés ne créent plus de conflit réseau ; marqueur écrit par fichier temporaire et renommage, verrou par hash résistant aux paniques, refus explicite de `i2p://unavailable`.
-
-- Frontière I2P partagée avant DNS et ajout, séparation persistante au redémarrage, refus des magnets/RSS/transferts inter-nœuds I2P non pris en charge et de la répartition mixte. Les admissions SOCKS saturées attendent ; état SAM perdu visible dans la santé, identifiants Base64/b32 unifiés, limite par destination et scrape I2P de 210 secondes.
-
-- Blocage des moteurs à SAM public ou invalide avec kill switch, refus du speedtest iperf3 I2P et restauration dans le moteur source des graduations interrompues dont les moteurs ont changé de réseau.
-
-- Adaptateurs I2P : reprise après erreur d’acceptation SOCKS, 16 places de handshake réservées aux trackers sur 128 et signalement des ponts SAM publics comme non protégés.
-
-- Le drain exclut les graduations I2P/réseau classique impossibles avant de décider une suppression. `hydranos-update` refuse une sortie Internet via un moteur I2P. Normalisation de `i2p_sam` à la lecture et délai de 5 secondes pour un handshake SAM silencieux.
-
-- Les sondes Internet du contrôle réseau ignorent les moteurs I2P, avec ou sans kill switch. Un timeout de résolution SAM échoue pour la requête concernée sans fermer la session ni les connexions existantes ; les réponses tardives sont lues avant la requête suivante.
-
-- Refus des mappings UPnP/NAT-PMP pour les moteurs I2P, même avec `auto_port_forward` : les connexions passent exclusivement par SAM. Quatre transferts synthétiques Java I2P/i2pd vérifiés sur le réseau public dans les deux sens ; limites de reprise documentées.
-
-- Synchronisation des 15 commits amont du 8 décembre 2026 : annonces et régulation par tracker, limites de partage, métadonnées, sécurité des filtres IP et installation système. Ajouts propres au fork conservés.
-
-- Affichage des capacités physiques par volume de données dans le bandeau, avec regroupement des bind mounts et état indisponible explicite.
-- Classement des erreurs de tracker sur le message réel, sans interpréter les mots et numéros contenus dans son URL d’annonce.
-- Tri mémorisé des colonnes trackers et alertes de connexion détaillées par moteur, avec priorité de gravité indépendante de l'ordre des moteurs.
-- Correction du filtrage du bridge Docker interne dans la passerelle Gluetun ; test isolé reproduisant le blocage, la coupure du VPN et la recréation de Gluetun.
-
-- Synchronisation amont 4.12.0 et mise à jour de `serde_json` vers 1.0.157 (RUSTSEC-2026-0649).
-
-- Moteurs Race/Hoard I2P via un routeur SAM externe : création depuis la WebUI, annonces et pairs I2P, refus du repli direct et séparation des moteurs classiques. Support expérimental ; validation réseau et limites détaillées dans `docs/I2P.md`.
-
-- Dépôt de fichiers `.torrent` sur toute la WebUI, aperçu local et choix explicite du moteur avant validation de l’ajout.
-
-- Passerelle Gluetun externe par moteur : contrôleur réseau isolé, DNS lié à l’interface, redirection TCP/UDP et reprise après recréation de Gluetun, sans seconde instance Hydranos.
-
-Fork Aerya — 2026-12-02
-
-- Identité Hydranos ou qBittorrent configurable par moteur local dans `/#config`, avec validation, affichage de l’identité active et application après redémarrage.
-- Actualisation de la liste après les ajouts externes : le flux transmet les changements de bibliothèque et la WebUI relit la page filtrée, y compris après saturation du relais.
-- Publication Docker depuis Aerya/Hydranos vers `ghcr.io/aerya/hydranos`.
-
 # Changelog
 
 All notable changes to Hydranos are documented here.
@@ -57,33 +16,17 @@ This file is compiled into the binary and served at `/api/changelog`, so a
 release with no entry here is a release that cannot describe itself. CI checks
 that the top entry matches `HYDRANOS_VERSION` (`.github/scripts/version_guard.py`).
 
-During the week, changes go under `## Unreleased -- title`. The number is only
-decided when the release is cut, by looking at what went in: whoever tags it
-renames the heading to `## v<major>.<release>.<patch> -- title` and sets
-`HYDRANOS_VERSION` in the same commit.
-
-## Unreleased -- optional client identity
-
-- Add an explicit, restart-only `HYDRANOS_CLIENT_IDENTITY=qBittorrent/X.Y.Z` preset. It changes the peer-id prefix and shared User-Agent/BEP 10 version together for every engine; native Hydranos remains the default. Invalid values stop startup before listeners or engines start. Legacy per-tracker settings remain ignored, and this does not imply tracker approval or qBittorrent protocol compatibility.
-
-## Unreleased -- IP filter sources are confined, new system installs no longer run as root, and a crafted peer id no longer panics its session
-
-### Changed
-
-- A new system-mode install made by `install.sh` runs the daemon as a `hydranos` account instead of root. **That account can only write in its own folder (`--dir`, `/opt/hydranos` by default): a download folder elsewhere has to be given to it** (`chown -R hydranos: <folder>`). An existing install that runs as root stays so unless `--drop-root` is passed, and the same then applies to its download folders. A `--dir` that is not Hydranos's own folder is refused. The unit keeps `CAP_NET_ADMIN` for managed WireGuard and `CAP_NET_BIND_SERVICE` for ports below 1024.
-
-- A local IP filter source has to lie under a download root, like any other path the API names. **After upgrading, a list kept in the data folder or the config folder no longer loads** (nor does one outside `[daemon] download_roots` when that list is set): move it to an allowed folder and save the source again.
-
-### Fixed
-
-- `serde_json` raised from 1.0.149 to 1.0.157, which answers RUSTSEC-2026-0649.
-- A tracker that refuses for a reason waiting cannot change -- an invalid passkey, a client it does not allow, a disabled account -- no longer gets the race registration retries. Those retries (every 5 s for up to 6 minutes, about 72 announces per torrent) are for a tracker that has not registered a new upload yet; a refusal that will not change was getting them too. A torrent "unregistered", "not registered", "not found" or "unknown" keeps them, whatever else the message names, and so does any refusal not recognised as permanent.
-- What a backup tracker answers -- a 429, a timeout, its latency -- is now charged to that tracker. It was charged to the torrent's first tracker, whose announce limit shrank for another host's slowness; a pass that never reached the first tracker still counted against it.
-- A peer whose `-TR` peer id held a multi-byte character in its version made the session task panic. Such an id is now treated as following no convention.
-- A seeding-time or inactivity limit too large to count in seconds wrapped negative and was reached at once, stopping or removing the torrent. It is now never reached. `nan` sent with a qBittorrent add is ignored instead of becoming a limit of zero minutes.
+A change is not written here: it is a file in `changelog.d/`
+(`<zone>-<slug>.<type>.md`, see its README), so that open pull requests never
+conflict on this file, and CI refuses a pull request that edits it. The number
+is decided when the release is cut, by looking at what went in: whoever tags it
+runs `sh packaging/changelog-assemble.sh v<major>.<release>.<patch> "title"`,
+which writes the section below this header and removes the fragments, and sets
+`HYDRANOS_VERSION` in the same commit. A build made between two releases adds
+the fragments not yet released to the page it serves, as a `## Unreleased`
+section; this file never holds one.
 
 ## v4.12.0 -- download roots bound every path the API names, with race drain and endgame fixes
-
 
 ### Added
 

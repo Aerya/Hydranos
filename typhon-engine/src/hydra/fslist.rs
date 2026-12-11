@@ -31,10 +31,14 @@ use std::path::{Component, Path, PathBuf};
 /// Most entries one listing returns.
 pub(crate) const MAX_ENTRIES: usize = 100_000;
 
+/// Most folders the picker (`/api/fs/browse`) returns.
+pub(crate) const BROWSE_MAX_DIRS: usize = 10_000;
+
 enum Refusal {
     BadRequest(&'static str),
     Forbidden,
     NotFound,
+    Busy,
 }
 
 impl Refusal {
@@ -43,6 +47,7 @@ impl Refusal {
             Refusal::BadRequest(_) => StatusCode::BAD_REQUEST,
             Refusal::Forbidden => StatusCode::FORBIDDEN,
             Refusal::NotFound => StatusCode::NOT_FOUND,
+            Refusal::Busy => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
     fn message(&self) -> &'static str {
@@ -50,6 +55,7 @@ impl Refusal {
             Refusal::BadRequest(m) => m,
             Refusal::Forbidden => "path is outside the download folders",
             Refusal::NotFound => "no such folder",
+            Refusal::Busy => BUSY,
         }
     }
 }
@@ -101,31 +107,124 @@ struct Listing {
     truncated: bool,
 }
 
+/// Longest a listing reads before it answers with what it has, as `truncated`.
+/// A folder of hundreds of thousands of entries on a slow or network disk used
+/// to be read whole, however long that took.
+pub(crate) const LIST_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Listings (this route, the shim's and the folder picker) read at once. The
+/// others wait their turn on the async side, so a handful of big folders cannot
+/// take every thread of the blocking pool away from the rest of the daemon.
+const SLOTS: usize = 4;
+
+/// The daemon's listing places (`AppState::listing_slots`).
+pub(crate) fn slots() -> std::sync::Arc<tokio::sync::Semaphore> {
+    std::sync::Arc::new(tokio::sync::Semaphore::new(SLOTS))
+}
+
+/// Longest a listing waits for a place. Past it the caller gets 503 rather
+/// than a wait with no end: listings stuck on a disk that does not answer
+/// must not hold up every later one.
+pub(crate) const SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The answer when no place frees up in time.
+pub(crate) const BUSY: &str = "too many folder listings at once, try again";
+
+/// What a read of one folder kept: `(name, is a real folder)` and whether it
+/// stopped before the end (too many entries, or out of time).
+pub(crate) struct Read {
+    pub(crate) entries: Vec<(String, bool)>,
+    pub(crate) truncated: bool,
+}
+
+/// Read `dir`, keeping at most `keep` entries (only folders with `dirs_only`)
+/// and looking at no more than `MAX_ENTRIES`, within `budget`. Blocking: one
+/// call to the disk that does not come back is not cut, the next entry is.
+pub(crate) fn read_capped(
+    dir: &Path,
+    keep: usize,
+    dirs_only: bool,
+    budget: std::time::Duration,
+) -> std::io::Result<Read> {
+    let started = std::time::Instant::now();
+    let mut entries = Vec::new();
+    let (mut seen, mut truncated) = (0usize, false);
+    for e in std::fs::read_dir(dir)?.filter_map(|e| e.ok()) {
+        if entries.len() >= keep || seen >= MAX_ENTRIES || started.elapsed() >= budget {
+            truncated = true;
+            break;
+        }
+        seen += 1;
+        let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if dirs_only && !is_dir {
+            continue;
+        }
+        entries.push((e.file_name().to_string_lossy().into_owned(), is_dir));
+    }
+    entries.sort();
+    Ok(Read { entries, truncated })
+}
+
 fn list_blocking(state: &AppState, raw: &str, cap: usize) -> Result<Listing, Refusal> {
+    list_within(state, raw, cap, LIST_BUDGET)
+}
+
+fn list_within(
+    state: &AppState,
+    raw: &str,
+    cap: usize,
+    budget: std::time::Duration,
+) -> Result<Listing, Refusal> {
     let dir = permitted(state, raw)?;
     if !dir.is_dir() {
         return Err(Refusal::BadRequest("path is not a folder"));
     }
-    let rd = std::fs::read_dir(&dir).map_err(|_| Refusal::Forbidden)?;
-    let mut entries = Vec::new();
-    let mut truncated = false;
-    for e in rd.filter_map(|e| e.ok()) {
-        if entries.len() >= cap {
-            truncated = true;
-            break;
-        }
-        let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        entries.push((e.file_name().to_string_lossy().into_owned(), is_dir));
-    }
-    entries.sort();
-    Ok(Listing { entries, truncated })
+    let r = read_capped(&dir, cap, false, budget).map_err(|_| Refusal::Forbidden)?;
+    Ok(Listing {
+        entries: r.entries,
+        truncated: r.truncated,
+    })
 }
 
 async fn list(state: &AppState, raw: String) -> Result<Listing, Refusal> {
     let st = state.clone();
-    tokio::task::spawn_blocking(move || list_blocking(&st, &raw, MAX_ENTRIES))
+    let Some(slot) = slot(state).await else {
+        return Err(Refusal::Busy);
+    };
+    holding(slot, move || list_blocking(&st, &raw, MAX_ENTRIES))
         .await
         .unwrap_or(Err(Refusal::BadRequest("listing failed")))
+}
+
+/// Run a blocking read that holds `slot` until the read itself is over: a
+/// caller that goes away while the disk does not answer gives the place back
+/// only when the thread is free again, so no more than [`SLOTS`] reads ever
+/// run at once.
+pub(crate) fn holding<T: Send + 'static>(
+    slot: tokio::sync::OwnedSemaphorePermit,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        read()
+    })
+}
+
+/// One place in the listing pool, for the folder picker too, which reads a
+/// folder the same way; `None` when none frees up within [`SLOT_WAIT`].
+pub(crate) async fn slot(state: &AppState) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    take(state.listing_slots.clone(), SLOT_WAIT).await
+}
+
+/// A place in `slots`, waiting at most `wait`.
+async fn take(
+    slots: std::sync::Arc<tokio::sync::Semaphore>,
+    wait: std::time::Duration,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    tokio::time::timeout(wait, slots.acquire_owned())
+        .await
+        .ok()
+        .and_then(Result::ok)
 }
 
 /// `GET /api/fs/list?path=`: the entries of a download folder.
@@ -215,6 +314,56 @@ mod tests {
 
     const KEY: &str = "0123456789abcdef0123456789abcdef";
 
+    /// A caller that goes away during a read does not give its place back
+    /// before the read is over.
+    #[tokio::test]
+    async fn a_place_is_held_until_the_read_itself_ends() {
+        let slots = slots();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (started, has_started) = std::sync::mpsc::channel::<()>();
+        let slot = slots.clone().try_acquire_owned().unwrap();
+        let read = holding(slot, move || {
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+        });
+        has_started.recv().unwrap();
+        drop(read); // the caller is gone; the read is still blocked
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            slots.available_permits(),
+            SLOTS - 1,
+            "the place came back early"
+        );
+        go.send(()).unwrap();
+        let back = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while slots.available_permits() < SLOTS {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(back.is_ok(), "the place never came back");
+    }
+
+    /// With every place held (listings stuck on a disk that does not answer),
+    /// the next listing gets its refusal within the wait, never a wait with no
+    /// end; a place given back is taken again.
+    #[tokio::test]
+    async fn a_listing_with_every_place_held_is_refused_in_time() {
+        let slots = slots();
+        let held: Vec<_> = (0..SLOTS)
+            .map(|_| slots.clone().try_acquire_owned().unwrap())
+            .collect();
+        let wait = std::time::Duration::from_millis(200);
+        let got =
+            tokio::time::timeout(std::time::Duration::from_secs(5), take(slots.clone(), wait))
+                .await
+                .expect("the fifth listing waited past its limit");
+        assert!(got.is_none(), "a fifth place was handed out");
+        drop(held);
+        assert!(take(slots, wait).await.is_some());
+        assert_eq!(Refusal::Busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     fn st(tag: &str) -> TestState {
         state_from(tag, &format!("[daemon]\napi_key = \"{KEY}\"\n"))
     }
@@ -265,6 +414,34 @@ mod tests {
             .await
             .unwrap();
         (status, String::from_utf8_lossy(&bytes).into_owned(), ctype)
+    }
+
+    /// Every listing route, with all its places held, answers 503 within the
+    /// wait, and lists again once a place is given back.
+    #[tokio::test]
+    async fn every_listing_route_answers_busy_when_no_place_frees_up() {
+        let mut s = st("fsl-busy");
+        let (root, _) = tree(&mut s);
+        let dir = root.join("films");
+        let dir = dir.to_str().unwrap();
+        let held: Vec<_> = (0..SLOTS)
+            .map(|_| s.state.listing_slots.clone().try_acquire_owned().unwrap())
+            .collect();
+        let browse = format!("/api/fs/browse?path={}", enc(dir));
+        let (n, b, q) = tokio::time::timeout(SLOT_WAIT * 3, async {
+            tokio::join!(
+                native(&s, dir),
+                call(&s, "GET", &browse, "", true),
+                shim(&s, "GET", dir, None)
+            )
+        })
+        .await
+        .expect("a listing route waited past its limit");
+        assert_eq!(n.0, StatusCode::SERVICE_UNAVAILABLE, "{}", n.1);
+        assert_eq!(b.0, StatusCode::SERVICE_UNAVAILABLE, "{}", b.1);
+        assert_eq!(q.0, StatusCode::SERVICE_UNAVAILABLE, "{}", q.1);
+        drop(held);
+        assert_eq!(native(&s, dir).await.0, StatusCode::OK);
     }
 
     fn enc(v: &str) -> String {
@@ -640,5 +817,36 @@ mod tests {
             assert!(ctype.starts_with("text/plain"), "{ctype}");
             assert!(!body.is_empty());
         }
+    }
+
+    fn fill(dir: &std::path::Path, n: usize, folders: bool) {
+        std::fs::create_dir_all(dir).unwrap();
+        for i in 0..n {
+            let p = dir.join(format!("e{i:06}"));
+            if folders {
+                std::fs::create_dir(&p).unwrap();
+            } else {
+                std::fs::File::create(&p).unwrap();
+            }
+        }
+    }
+
+    /// A read out of time answers with what it has, marked cut, instead of
+    /// going on to the end of the folder.
+    #[tokio::test]
+    async fn a_listing_out_of_time_is_cut_and_says_so() {
+        let mut s = st("fsl-budget");
+        let (root, _) = tree(&mut s);
+        let dir = root.join("slow");
+        fill(&dir, 200, false);
+        let p = dir.to_str().unwrap();
+        let l = list_within(&s.state, p, MAX_ENTRIES, std::time::Duration::ZERO)
+            .ok()
+            .unwrap();
+        assert!(l.truncated && l.entries.is_empty());
+        let l = list_within(&s.state, p, MAX_ENTRIES, std::time::Duration::from_secs(60))
+            .ok()
+            .unwrap();
+        assert!(!l.truncated && l.entries.len() == 200);
     }
 }

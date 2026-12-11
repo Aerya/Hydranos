@@ -1421,6 +1421,7 @@ impl TorrentManager {
         // Seed-only never trusts the caller's word for the data: it is checked.
         let seed_mode = seed_mode && !seed_only;
         let meta = metainfo::parse_torrent_bytes(bytes)?;
+        metainfo::check_new_torrent(&meta)?;
         meta.restore_renamed_files(renames);
         let ih = meta.info_hash;
         let name = meta.name.clone();
@@ -1583,41 +1584,26 @@ impl TorrentManager {
         // is about to be moved or handed to another engine, and a descriptor
         // kept on the old path pins the old inode once the move unlinks it.
         let mut kept: Vec<std::path::PathBuf> = Vec::new();
-        let to_delete: Option<(Vec<std::path::PathBuf>, Vec<std::path::PathBuf>)> =
-            if let Some(t) = entry {
-                t.is_removed.store(true, Ordering::Relaxed);
-                // Its pieces in flight go now, not when the last session
-                // holding the TorrentState notices the flag and ends.
-                if let Some(p) = t.picker.get() {
-                    p.lock().unwrap().clear_pending();
-                }
-                // is_removed is only observed when the get_peers stream next
-                // yields, which may be never — cancel the task outright.
-                self.untrack_in_dht(info_hash);
-                let files = data_files(&t);
-                if keep_data {
-                    kept = files;
-                    None
-                } else {
-                    // Every folder the files sit in: more than one once files
-                    // were renamed into another.
-                    let mut folders: Vec<std::path::PathBuf> = Vec::new();
-                    if t.meta.multi_file {
-                        let save = t.save_path.read().clone();
-                        for i in 0..t.meta.files.len() {
-                            if let (Some(folder), _) = t.meta.folder_split(i) {
-                                let f = save.join(folder);
-                                if !folders.contains(&f) {
-                                    folders.push(f);
-                                }
-                            }
-                        }
-                    }
-                    Some((files, folders))
-                }
-            } else {
+        let to_delete: Option<(Vec<std::path::PathBuf>, LeftFolders)> = if let Some(t) = entry {
+            t.is_removed.store(true, Ordering::Relaxed);
+            // Its pieces in flight go now, not when the last session
+            // holding the TorrentState notices the flag and ends.
+            if let Some(p) = t.picker.get() {
+                p.lock().unwrap().clear_pending();
+            }
+            // is_removed is only observed when the get_peers stream next
+            // yields, which may be never — cancel the task outright.
+            self.untrack_in_dht(info_hash);
+            let files = data_files(&t);
+            if keep_data {
+                kept = files;
                 None
-            };
+            } else {
+                Some((files, LeftFolders::of(&t)))
+            }
+        } else {
+            None
+        };
         tm.map_hold = got.elapsed();
         let stage = Instant::now();
         self.skey_index
@@ -1676,16 +1662,9 @@ impl TorrentManager {
                 // frees their blocks now (else /race leaks: the fd cache pins
                 // deleted inodes until LRU eviction, which ~never happens).
                 (tm.evict_wait, tm.evict_hold) = crate::disk::evict_fds_timed(&files);
-                // Multi-file: walk the torrent folder and remove empty subdirs
-                // bottom-up. remove_dir() only succeeds when empty, so any
-                // foreign file in there keeps its containing dir alive.
-                if !folders.is_empty() {
-                    let stage = Instant::now();
-                    for folder in &folders {
-                        remove_empty_dirs_recursive(folder);
-                    }
-                    tm.dirs = stage.elapsed();
-                }
+                let stage = Instant::now();
+                folders.remove_empty();
+                tm.dirs = stage.elapsed();
             }
             if !kept.is_empty() {
                 (tm.evict_wait, tm.evict_hold) = crate::disk::evict_fds_timed(&kept);
@@ -4068,15 +4047,85 @@ fn data_files(t: &TorrentState) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+/// The folders a torrent removed with its data may leave empty.
+struct LeftFolders {
+    save: std::path::PathBuf,
+    /// The torrent's own folders, below `save`: walked whole. More than one
+    /// once files were renamed into another.
+    own: Vec<std::path::PathBuf>,
+    /// Folders below `save` that its files named, each looked at alone. Only
+    /// for a torrent with no name (refused at the add, but one may have been
+    /// held before that): its folder is the save path, which holds everything
+    /// else too and is neither walked nor removed.
+    named: std::collections::BTreeSet<std::path::PathBuf>,
+}
+
+impl LeftFolders {
+    fn of(t: &TorrentState) -> Self {
+        let mut left = Self {
+            save: t.save_path.read().clone(),
+            own: Vec::new(),
+            named: Default::default(),
+        };
+        for i in 0..t.meta.files.len() {
+            // A single-file torrent has no folder.
+            let (Some(folder), rest) = t.meta.folder_split(i) else {
+                continue;
+            };
+            if folder.components().next().is_none() {
+                left.named.extend(
+                    rest.ancestors()
+                        .skip(1)
+                        .filter(|d| !d.as_os_str().is_empty())
+                        .map(|d| d.to_path_buf()),
+                );
+            } else if !left.own.contains(&folder) {
+                left.own.push(folder);
+            }
+        }
+        left
+    }
+
+    /// Remove those that are empty, deepest first. `remove_dir` only succeeds
+    /// on an empty folder, so a foreign file keeps the ones above it.
+    fn remove_empty(&self) {
+        for folder in &self.own {
+            remove_empty_dirs_recursive(&self.save.join(folder));
+        }
+        // A folder sorts before what it holds. One that is a link is left
+        // alone, with everything behind it.
+        let mut real: std::collections::BTreeSet<&std::path::Path> = Default::default();
+        for d in &self.named {
+            let at_top = d.components().count() == 1;
+            if (at_top || d.parent().is_some_and(|above| real.contains(above)))
+                && is_real_dir(&self.save.join(d))
+            {
+                real.insert(d);
+            }
+        }
+        for d in real.iter().rev() {
+            let _ = std::fs::remove_dir(self.save.join(d));
+        }
+    }
+}
+
+/// A real folder: a link, even to a folder, is not one (`Path::is_dir`
+/// follows it).
+fn is_real_dir(p: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir())
+}
+
+/// Walks the whole of `dir`: only for a folder that is a torrent's own, never
+/// for a save path (see `LeftFolders`).
 fn remove_empty_dirs_recursive(dir: &std::path::Path) {
-    if !dir.is_dir() {
+    // A link is neither walked into nor removed.
+    if !is_real_dir(dir) {
         return;
     }
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                remove_empty_dirs_recursive(&p);
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                remove_empty_dirs_recursive(&entry.path());
             }
         }
     }
@@ -6356,6 +6405,30 @@ mod lifecycle_tests {
             "a file not there yet is on its folder's disk"
         );
         assert!(!a.is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Pruning the empty folders of a torrent never leaves its folder: a
+    /// link in the tree is a name, not a folder to walk into and empty.
+    #[cfg(unix)]
+    #[test]
+    fn pruning_empty_folders_does_not_follow_a_link_out() {
+        let root = std::env::temp_dir().join(format!("typhon_prune_{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let folder = root.join("torrent");
+        std::fs::create_dir_all(folder.join("empty_inside")).unwrap();
+        std::fs::create_dir_all(root.join("outside").join("empty_beyond")).unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), folder.join("link")).unwrap();
+        remove_empty_dirs_recursive(&folder);
+        assert!(
+            root.join("outside").join("empty_beyond").is_dir(),
+            "a folder behind a link was removed"
+        );
+        assert!(
+            !folder.join("empty_inside").exists(),
+            "own empty folder stays"
+        );
+        assert!(folder.join("link").is_symlink(), "a link is left alone");
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -9072,6 +9145,109 @@ mod manager_tests {
         blob
     }
 
+    /// ⭐ A folder of files with no name is refused when it is ADDED (it would
+    /// make the save path the torrent's folder), but one already held keeps
+    /// reading from the store: after an update it must still load and verify.
+    #[test]
+    fn an_unnamed_folder_is_refused_at_the_add_but_reads_back_from_the_store() {
+        let (mgr, root) = manager("unnamed");
+        let save = root.join("data").to_string_lossy().into_owned();
+        let unnamed = multi_blob("");
+        let e = mgr
+            .add_torrent_bytes(&unnamed, &save, true, false)
+            .unwrap_err();
+        assert!(e.contains("has no name"), "{e}");
+        let unnamed_ih = metainfo::parse_torrent_bytes(&unnamed).unwrap().info_hash;
+        assert!(!mgr.has(&unnamed_ih), "added although refused");
+
+        // A record of a torrent that is held, whose stored metainfo is that one.
+        let named = torrent_bytes("alpha", &["https://tracker.example/announce"]);
+        let (ih, _) = mgr.add_torrent_bytes(&named, &save, true, false).unwrap();
+        let rd = TorrentManager::build_resume_data(&mgr.get(&ih).unwrap());
+        let stored = unnamed.clone();
+        mgr.set_blob_source(Arc::new(move |_: &str| Some(stored.clone())));
+        let meta = mgr.metainfo_for(&rd).expect("a held torrent still reads");
+        assert!(meta.multi_file && meta.name.is_empty());
+        assert_eq!(meta.files.len(), 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A torrent of several files with no name that was held before such an
+    /// add was refused, with its two files at `save`.
+    fn hold_unnamed(mgr: &Arc<TorrentManager>, save: &std::path::Path) -> InfoHash {
+        let save_str = save.to_string_lossy().into_owned();
+        let named = torrent_bytes("alpha", &["https://tracker.example/announce"]);
+        let (seed, _) = mgr
+            .add_torrent_bytes(&named, &save_str, true, false)
+            .unwrap();
+        let mut record = TorrentManager::build_resume_data(&mgr.get(&seed).unwrap());
+        mgr.remove_torrent(&seed, true).unwrap();
+        let blob = multi_blob("");
+        let ih = metainfo::parse_torrent_bytes(&blob).unwrap().info_hash;
+        record.info_hash = hex_encode(&ih);
+        mgr.import_state_bytes(&record, &blob).unwrap();
+        std::fs::create_dir_all(save.join("sub")).unwrap();
+        std::fs::write(save.join("a.bin"), b"x").unwrap();
+        std::fs::write(save.join("sub").join("b.bin"), b"x").unwrap();
+        ih
+    }
+
+    /// ⭐ Removing a torrent with no name and its data takes its files and the
+    /// folders they named, once empty: its folder is the save path, which is
+    /// neither walked nor removed.
+    #[test]
+    fn removing_an_unnamed_torrent_leaves_the_save_path_and_its_other_folders() {
+        let (mgr, root) = manager("unnamed-remove");
+        let save = root.join("downloads");
+        let ih = hold_unnamed(&mgr, &save);
+        std::fs::create_dir_all(save.join("category").join("empty")).unwrap();
+        mgr.remove_torrent(&ih, false).unwrap();
+        assert!(!save.join("a.bin").exists(), "its file stays");
+        assert!(!save.join("sub").exists(), "the folder it named stays");
+        assert!(
+            save.join("category").join("empty").is_dir(),
+            "a folder that is not the torrent's was removed"
+        );
+
+        // Nothing else in the save path: it stays, empty.
+        let alone = root.join("alone");
+        let ih = hold_unnamed(&mgr, &alone);
+        mgr.remove_torrent(&ih, false).unwrap();
+        assert!(alone.is_dir(), "the save path was removed");
+        assert_eq!(std::fs::read_dir(&alone).unwrap().count(), 0);
+
+        // A folder it named that holds something else stays, with it.
+        let shared = root.join("shared");
+        let ih = hold_unnamed(&mgr, &shared);
+        std::fs::create_dir_all(shared.join("sub").join("theirs")).unwrap();
+        mgr.remove_torrent(&ih, false).unwrap();
+        assert!(!shared.join("sub").join("b.bin").exists());
+        assert!(
+            shared.join("sub").join("theirs").is_dir(),
+            "a folder no file of the torrent named was removed"
+        );
+
+        // A folder it named that is a link: the link stays, and so do the
+        // folders behind it.
+        #[cfg(unix)]
+        {
+            let linked = root.join("linked");
+            let ih = hold_unnamed(&mgr, &linked);
+            let t = mgr.get(&ih).unwrap();
+            t.meta.set_disk_rel(1, "link/inner/b.bin".into());
+            let behind = root.join("behind");
+            std::fs::create_dir_all(behind.join("inner")).unwrap();
+            std::os::unix::fs::symlink(&behind, linked.join("link")).unwrap();
+            mgr.remove_torrent(&ih, false).unwrap();
+            assert!(linked.join("link").is_symlink(), "the link was removed");
+            assert!(
+                behind.join("inner").is_dir(),
+                "a folder behind a link was removed"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// A saved record is not trusted: a path that is not a relative path of
     /// plain names is ignored, the rest is applied.
     #[test]
@@ -10351,7 +10527,7 @@ mod manager_tests {
         let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let a = asked.clone();
         mgr.set_announce_hook(Arc::new(move |_ih| {
-            a.fetch_add(1, Ordering::Release);
+            a.fetch_add(1, Ordering::Relaxed);
         }));
 
         // The lift waits on this lock once the files are judged back.
@@ -10368,12 +10544,17 @@ mod manager_tests {
             t.files_absent.load(Ordering::Relaxed),
             "the lift was meant to outlive the probe"
         );
-        let before = asked.load(Ordering::Acquire);
+        let before = asked.load(Ordering::Relaxed);
         holder.join().unwrap();
         for _ in 0..300 {
-            // files_absent clears before the status and the queue are restored.
-            // The announce hook is the completion signal, after the whole lift.
-            if asked.load(Ordering::Acquire) > before {
+            // The absent mark is cleared before lift_absent_park publishes
+            // its restored status, and the announce hook runs after that.
+            // Wait for the complete asynchronous result, not its first flag.
+            if !t.files_absent.load(Ordering::Relaxed)
+                && t.status.load(Ordering::Relaxed) == TorrentStatus::Downloading as u8
+                && mgr.incomplete.contains(&ih)
+                && asked.load(Ordering::Relaxed) > before
+            {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));

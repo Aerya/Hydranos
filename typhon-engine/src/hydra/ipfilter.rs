@@ -136,25 +136,17 @@ fn is_url(src: &str) -> bool {
     src.starts_with("http://") || src.starts_with("https://")
 }
 
-/// A local source must lie under a download root, like any other path a caller
-/// names: otherwise any file the daemon can read is an IP-filter source.
-/// The answer is the same for every refusal.
-///
-/// Returns what to read: a URL as it is, a path in the canonical form that was
-/// judged. Opening the path as written would follow a link changed since.
+/// What to read for a source: a URL as it is, a local path in the canonical
+/// form [`allowed_local`] judged (opening the path as written would follow a
+/// link changed since). The same refusal for every local path not allowed.
 async fn confine_source(state: &AppState, src: &str) -> Result<String, String> {
     if is_url(src) {
         return Ok(src.to_string());
     }
     let (st, p) = (state.clone(), src.to_string());
-    tokio::task::spawn_blocking(move || {
-        crate::pathroots::within_roots(&st, &p)?
-            .into_os_string()
-            .into_string()
-            .map_err(|_| crate::pathroots::OUTSIDE_ROOTS.to_string())
-    })
-    .await
-    .unwrap_or_else(|e| Err(e.to_string()))
+    tokio::task::spawn_blocking(move || allowed_local(&st, &p))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
 }
 
 pub(crate) async fn fetch(source: &str) -> Result<Vec<u8>, String> {
@@ -196,7 +188,7 @@ pub(crate) async fn fetch(source: &str) -> Result<Vec<u8>, String> {
             // One answer for a missing path, a directory, a device and a file
             // that cannot be read: the status row is not a way to probe the
             // filesystem. The cause goes to the log.
-            let unreadable = || "cannot read this file".to_string();
+            let unreadable = || UNREADABLE.to_string();
             let meta = std::fs::metadata(&path).map_err(|e| {
                 tracing::debug!(error = %e, "ip filter source not readable");
                 unreadable()
@@ -223,6 +215,33 @@ pub(crate) async fn fetch(source: &str) -> Result<Vec<u8>, String> {
         .await
         .map_err(|e| e.to_string())?
     }
+}
+
+/// The one answer for a local source that is refused or cannot be read.
+const UNREADABLE: &str = "cannot read this file";
+
+/// The folder, under the data folder, that holds list files meant for the IP
+/// filter: always allowed, whatever `download_roots` says.
+const LISTS_DIR: &str = "ipfilter";
+
+/// A local source's canonical path if it lies under a folder the daemon allows:
+/// `<data_dir>/ipfilter/`, or the download roots (`pathroots::within_roots`).
+/// Blocking. The same refusal for every other case, the cause kept for the log.
+fn allowed_local(state: &AppState, path: &str) -> Result<String, String> {
+    let canon = std::fs::canonicalize(path).map_err(|_| UNREADABLE.to_string())?;
+    let own = std::fs::canonicalize(state.boot_roots.data_dir.join(LISTS_DIR))
+        .ok()
+        .filter(|d| d.parent().is_some());
+    let ok = own.is_some_and(|d| canon.starts_with(d))
+        || crate::pathroots::within_roots(state, &canon.to_string_lossy()).is_ok();
+    if !ok {
+        tracing::debug!("ip filter source outside the allowed folders");
+        return Err(UNREADABLE.to_string());
+    }
+    canon
+        .to_str()
+        .map(str::to_string)
+        .ok_or_else(|| UNREADABLE.to_string())
 }
 
 /// Load every source again, keeping the last good copy of any that fails.
@@ -449,9 +468,6 @@ async fn put_settings(
                 "{src:?}: a source is an absolute path on this node or an http(s) URL"
             ));
         }
-        if let Err(e) = confine_source(&state, src).await {
-            return bad(format!("{src:?}: {e}"));
-        }
     }
     let json = serde_json::to_string(&s).unwrap_or_default();
     if let Err(e) = state
@@ -571,18 +587,26 @@ mod tests {
     static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn st(tag: &str) -> TestState {
-        state_from(tag, &format!("[daemon]\napi_key = \"{KEY}\"\n"))
+        st_with(tag, "").0
     }
 
-    /// A folder for list files beside the data folder: a path under the data
-    /// folder is refused as a source, as it is anywhere a caller names a path.
-    fn lists_dir(s: &TestState) -> std::path::PathBuf {
-        let d = s.dir.with_file_name(format!(
-            "{}-lists",
-            s.dir.file_name().unwrap().to_string_lossy()
-        ));
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    /// A daemon whose data folder (with its `ipfilter/` folder) is `base/data`,
+    /// `extra` being more `[daemon]` lines. Returns the state and `base`.
+    fn st_with(tag: &str, extra: &str) -> (TestState, std::path::PathBuf) {
+        let base = std::env::temp_dir().join(format!("ipf-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data = base.join("data");
+        std::fs::create_dir_all(data.join("ipfilter")).unwrap();
+        let toml = format!(
+            "[daemon]\napi_key = \"{KEY}\"\ndata_dir = '{}'\n{extra}",
+            data.display()
+        );
+        (state_from(tag, &toml), base)
+    }
+
+    /// The folder meant for list files.
+    fn lists(s: &TestState) -> std::path::PathBuf {
+        s.state.boot_roots.data_dir.join("ipfilter")
     }
 
     fn ip(s: &str) -> IpAddr {
@@ -605,10 +629,9 @@ mod tests {
     async fn sources_and_bans_become_one_filter() {
         let _one = SERIAL.lock().await;
         let s = st("ipf-sources");
-        let lists = lists_dir(&s);
-        let plain = lists.join("list.p2p");
+        let plain = lists(&s).join("list.p2p");
         std::fs::write(&plain, "Test range:198.51.100.0-198.51.100.127\n").unwrap();
-        let gz = lists.join("list.gz");
+        let gz = lists(&s).join("list.gz");
         {
             use std::io::Write;
             let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -680,8 +703,7 @@ mod tests {
     async fn a_source_that_fails_keeps_its_last_copy() {
         let _one = SERIAL.lock().await;
         let s = st("ipf-keep");
-        let lists = lists_dir(&s);
-        let f = lists.join("keep.txt");
+        let f = lists(&s).join("keep.txt");
         std::fs::write(&f, "198.51.100.77\n").unwrap();
         put(&s, serde_json::json!({"enabled": true, "sources": [f]})).await;
         assert!(typhon_engine::ipfilter::blocked(ip("198.51.100.77")));
@@ -700,20 +722,6 @@ mod tests {
             "{v}"
         );
         put(&s, serde_json::json!({"enabled": false, "sources": []})).await;
-        let _ = std::fs::remove_dir_all(lists);
-    }
-
-    /// A local source is a path a caller names, so it is confined like one:
-    /// the data folder (config, database) is never a source.
-    #[tokio::test]
-    async fn a_source_in_the_data_folder_is_refused() {
-        let _one = SERIAL.lock().await;
-        let s = st("ipf-confine");
-        let f = s.dir.join("list.txt");
-        std::fs::write(&f, "198.51.100.9\n").unwrap();
-        let r = put(&s, serde_json::json!({"enabled": true, "sources": [f]})).await;
-        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-        assert!(!typhon_engine::ipfilter::blocked(ip("198.51.100.9")));
     }
 
     #[tokio::test]
@@ -728,6 +736,76 @@ mod tests {
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         let r = status(State(s.state.clone()), RawQuery(None), HeaderMap::new()).await;
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// The status row of a source the daemon will not read says the same
+    /// thing whether the path exists, is outside the allowed folders, or does
+    /// not exist, with no count and no system text.
+    fn row_of(v: &serde_json::Value) -> serde_json::Value {
+        let mut r = v["sources"][0].clone();
+        r["source"] = serde_json::Value::Null;
+        r["loaded_at"] = serde_json::Value::Null;
+        r
+    }
+
+    /// A local source is read only from a folder the daemon allows
+    /// (`download_roots`) or from its own `ipfilter/` folder: any other file
+    /// it can read is not a list, and the status says nothing about it.
+    #[tokio::test]
+    async fn a_local_source_is_confined_to_the_allowed_folders() {
+        let _one = SERIAL.lock().await;
+        let root = std::env::temp_dir().join(format!("ipf-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (s, base) = st_with(
+            "ipf-confine",
+            &format!("download_roots = ['{}']\n", root.display()),
+        );
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+
+        let outside = elsewhere.join("outside.txt");
+        std::fs::write(&outside, "203.0.113.1\n").unwrap();
+        let ghost = elsewhere.join("ghost.txt");
+        let in_data = s.state.boot_roots.data_dir.join("not-a-list.txt");
+        std::fs::write(&in_data, "203.0.113.2\n").unwrap();
+        let in_root = root.join("rooted.txt");
+        std::fs::write(&in_root, "203.0.113.3\n").unwrap();
+        let in_lists = lists(&s).join("own.txt");
+        std::fs::write(&in_lists, "203.0.113.4\n").unwrap();
+
+        let mut rows = Vec::new();
+        for p in [&outside, &ghost, &in_data] {
+            let r = put(&s, serde_json::json!({"enabled": true, "sources": [p]})).await;
+            assert!(r.status().is_success());
+            let v = body_json(r).await;
+            assert_eq!(v["sources"][0]["error"], "cannot read this file", "{v}");
+            assert_eq!(v["sources"][0]["ranges"], 0, "{v}");
+            rows.push(row_of(&v));
+        }
+        assert_eq!(
+            rows[0], rows[1],
+            "an existing file outside differs from a missing one"
+        );
+        assert_eq!(
+            rows[0], rows[2],
+            "the data folder differs from any other refusal"
+        );
+        assert!(!typhon_engine::ipfilter::blocked(ip("203.0.113.1")));
+        assert!(!typhon_engine::ipfilter::blocked(ip("203.0.113.2")));
+
+        for (p, addr) in [(&in_root, "203.0.113.3"), (&in_lists, "203.0.113.4")] {
+            let r = put(&s, serde_json::json!({"enabled": true, "sources": [p]})).await;
+            let v = body_json(r).await;
+            assert_eq!(v["sources"][0]["ranges"], 1, "{v}");
+            assert!(
+                typhon_engine::ipfilter::blocked(ip(addr)),
+                "{addr} not loaded"
+            );
+        }
+        put(&s, serde_json::json!({"enabled": false, "sources": []})).await;
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -1386,6 +1386,193 @@ async fn a_graduation_needs_room_for_exactly_the_bytes_it_copies() {
     assert_eq!(s.store.lock().unwrap().list_jobs(10).unwrap().len(), 1);
 }
 
+/// ⭐ Each graduation checked the free space as if it were the only one: a
+/// thousand queued together all saw the whole disk, and together overflowed
+/// it. Room for two of three: the third is refused, for the space, with the
+/// two already queued counted against it.
+#[cfg(target_os = "linux")] // needs /dev/shm as a second filesystem
+#[tokio::test]
+async fn graduations_queued_together_share_the_room_there_is() {
+    struct Clean(std::path::PathBuf);
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+            crate::jobs::FREE_SPACE.with(|c| c.set(None));
+        }
+    }
+    let s = st("grad-shared-room", "");
+    let shm = std::path::Path::new("/dev/shm");
+    if !shm.exists() || crate::jobs::same_filesystem(shm, &s.dir) {
+        crate::jobs::no_second_filesystem();
+        return;
+    }
+    let src = shm.join(format!("hydra-grad-shared-{}", std::process::id()));
+    let _clean = Clean(src.clone());
+    std::fs::create_dir_all(&src).unwrap();
+    let body =
+        serde_json::json!({"engine": "hoard", "save_path": s.dir.join("pool").to_str().unwrap()})
+            .to_string();
+    let mut hashes = Vec::new();
+    for name in ["gr1", "gr2", "gr3"] {
+        std::fs::write(src.join(name), vec![0u8; SIZE as usize]).unwrap();
+        let (hash, _) = add_torrent_bytes(
+            &s.state,
+            &torrent_bytes(name),
+            "",
+            src.to_str().unwrap(),
+            "",
+            true,
+            true,
+            "race",
+        )
+        .expect("added");
+        hashes.push(hash);
+    }
+
+    crate::jobs::FREE_SPACE.with(|c| c.set(Some(2 * SIZE)));
+    let (code, v) = graduate(&s, &hashes[0], &body).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let (code, v) = graduate(&s, &hashes[1], &body).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let (code, v) = graduate(&s, &hashes[2], &body).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["reason"], "space");
+    assert_eq!(v["reserved_bytes"], 2 * SIZE);
+    assert_eq!(
+        s.store.lock().unwrap().list_jobs(10).unwrap().len(),
+        2,
+        "only the two that fit are queued"
+    );
+}
+
+/// ⭐ The room is checked, and the job queued with the room it reserves, in
+/// two steps that other requests could get between: two graduations at once
+/// both read the same free space and the same (empty) reservations, both
+/// fit, and together they do not. Each fits alone, not both: exactly one
+/// is queued, whichever comes first. The pause between the two steps is
+/// widened so that the race does not depend on the scheduler.
+#[test]
+fn two_graduations_at_once_do_not_share_the_same_free_space() {
+    struct Clean;
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            crate::jobs::FREE_SPACE.with(|c| c.set(None));
+        }
+    }
+    let _clean = Clean;
+    let s = st("grad-race-room", "");
+    let target = s.dir.join("pool");
+    let plan_for = |name: &str| crate::jobsrun::MovePlan {
+        old_root: s.dir.join("race"),
+        new_root: target.clone(),
+        files: vec![crate::jobsrun::MoveFile {
+            from: s.dir.join("race").join(name),
+            to: target.join(name),
+            size: SIZE,
+            present: true,
+            rename: false,
+            hardlinked: false,
+        }],
+        unsafe_path: None,
+        shared_with: Vec::new(),
+        occupied: Vec::new(),
+        old_root_is_own: false,
+    };
+    let go = |hash: &str, name: &str| {
+        // Per thread: the free space is a thread-local in tests.
+        crate::jobs::FREE_SPACE.with(|c| c.set(Some(SIZE + SIZE / 2)));
+        QUEUING_PAUSE.with(|c| c.set(Some(std::time::Duration::from_millis(300))));
+        queue_data_move_core(
+            &s.state,
+            hash,
+            "race",
+            "pool",
+            plan_for(name),
+            name,
+            SIZE as i64,
+            Some("hoard".to_string()),
+            false,
+        )
+    };
+
+    let (a, b) = std::thread::scope(|sc| {
+        let a = sc.spawn(|| go(&"a".repeat(40), "ga"));
+        let b = sc.spawn(|| go(&"b".repeat(40), "gb"));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+
+    let queued = [&a, &b].iter().filter(|r| r.is_ok()).count();
+    assert_eq!(queued, 1, "each fits alone, not both: {a:?} {b:?}");
+    let refused = [a, b]
+        .into_iter()
+        .find_map(|r| r.err())
+        .expect("one refused");
+    assert_eq!(refused.0, StatusCode::CONFLICT);
+    assert_eq!(refused.1["reason"], "space");
+    assert_eq!(refused.1["reserved_bytes"], SIZE);
+    assert_eq!(s.store.lock().unwrap().list_jobs(10).unwrap().len(), 1);
+}
+
+/// A torrent whose move is queued already is told so, and not that the room
+/// is short: the room its own job reserves is not counted against it. A
+/// workflow pass reads that answer as "left to its job", and any other as a
+/// failure.
+#[test]
+fn a_torrent_already_queued_is_not_refused_for_its_own_reservation() {
+    struct Clean;
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            crate::jobs::FREE_SPACE.with(|c| c.set(None));
+        }
+    }
+    let _clean = Clean;
+    let s = st("grad-own-room", "");
+    let target = s.dir.join("pool");
+    crate::jobs::FREE_SPACE.with(|c| c.set(Some(SIZE + SIZE / 2)));
+    let go = |to: Option<String>| {
+        let plan = crate::jobsrun::MovePlan {
+            old_root: s.dir.join("race"),
+            new_root: target.clone(),
+            files: vec![crate::jobsrun::MoveFile {
+                from: s.dir.join("race").join("own"),
+                to: target.join("own"),
+                size: SIZE,
+                present: true,
+                rename: false,
+                hardlinked: false,
+            }],
+            unsafe_path: None,
+            shared_with: Vec::new(),
+            occupied: Vec::new(),
+            old_root_is_own: false,
+        };
+        let hash = "c".repeat(40);
+        queue_data_move_core(
+            &s.state,
+            &hash,
+            "race",
+            "pool",
+            plan,
+            "own",
+            SIZE as i64,
+            to,
+            false,
+        )
+    };
+    let first = go(Some("hoard".to_string()));
+    assert!(first.is_ok(), "{first:?}");
+    // Whichever kind is asked next: one job per torrent.
+    for to in [Some("hoard".to_string()), None] {
+        let (code, v) = go(to).expect_err("already queued");
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(
+            v["error"], "a move is already queued or running for this torrent",
+            "{v}"
+        );
+    }
+    assert_eq!(s.store.lock().unwrap().list_jobs(10).unwrap().len(), 1);
+}
+
 // ---------------------------------------------------------------------------
 // The reannounce button
 // ---------------------------------------------------------------------------

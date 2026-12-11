@@ -963,6 +963,9 @@
   "No peers connected": "Geen peers verbonden",
   "set category (files stay)": "categorie instellen (bestanden blijven)",
   "move files to a folder": "bestanden naar een map verplaatsen",
+  "move to the other engine (graduate)": "naar de andere engine verplaatsen (graduate)",
+  "Moves the data to the engine of the other mode (race to hoard, or back) and files the torrent in this category, as Graduate does. A torrent whose engine is already of this category's mode, or whose graduation is refused (hardlinks, space, a folder outside the roots...), is reported as failed and takes no place: at most 20 graduations are queued per pass, and at most 200 are tried.": "Verplaatst de gegevens naar de engine van de andere modus (race naar hoard, of terug) en zet de torrent in deze categorie, zoals de actie graduate doet. Een torrent waarvan de engine al van de modus van deze categorie is, of waarvan de graduatie wordt geweigerd (hardlinks, ruimte, een map buiten de roots...), wordt als mislukt gemeld en neemt geen plaats in: per ronde worden hoogstens 20 graduaties in de wachtrij gezet en hoogstens 200 geprobeerd.",
+  "Cannot run as written:": "Kan zo niet worden uitgevoerd:",
   "add trackers": "trackers toevoegen",
   "one announce URL per line": "één announce-URL per regel",
   "or the URL of a list, e.g. https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt": "of de URL van een lijst, bijv. https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt",
@@ -1515,5 +1518,6 @@
   "Clear selection ({n})": "Selectie wissen ({n})",
   "Before you go on": "Voordat u verdergaat",
   "Download folders are not limited": "Downloadmappen zijn niet beperkt",
-  "The API may name any folder except the configuration folder. Set [daemon] download_roots in the configuration file to limit the folders torrents can be added to, moved to and listed from (this protects your media library).": "De API mag elke map noemen behalve de configuratiemap. Stel [daemon] download_roots in het configuratiebestand in om de mappen te beperken waarin torrents kunnen worden toegevoegd, verplaatst en weergegeven (dit beschermt uw mediabibliotheek)."
+  "The API may name any folder except the configuration folder, the data folder and an engine's state folder. Set [daemon] download_roots in the configuration file to limit the folders torrents can be added to, moved to and listed from (this protects your media library).": "De API mag elke map noemen behalve de configuratiemap, de gegevensmap en de statusmap van een engine. Stel [daemon] download_roots in het configuratiebestand in om de mappen te beperken waarin torrents kunnen worden toegevoegd, verplaatst en weergegeven (dit beschermt uw mediabibliotheek).",
+  "Counting…": "Bezig met tellen…"
 }
