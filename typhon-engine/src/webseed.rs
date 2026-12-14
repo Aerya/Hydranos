@@ -185,6 +185,23 @@ fn file_url(base: &str, meta: &TorrentMeta, f: &FileEntry) -> String {
     }
 }
 
+/// A mirror URL as an error may name it: scheme, host and port. Some sites put
+/// a per-user key in the path, the query or the user name, and these errors
+/// are logged.
+fn shown_url(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(u) => {
+            let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+            format!(
+                "{}://{}{port}",
+                u.scheme(),
+                u.host_str().unwrap_or_default()
+            )
+        }
+        Err(_) => "<webseed url>".into(),
+    }
+}
+
 /// GET one byte range. `to` is inclusive, as in the HTTP header.
 ///
 /// A server that ignores `Range` answers 200 with the whole file. Accepting
@@ -198,40 +215,39 @@ async fn fetch_range(
     file_len: u64,
 ) -> Result<Vec<u8>, String> {
     let want = (to - from + 1) as usize;
+    let shown = shown_url(url);
     let resp = client
         .get(url)
         .header("Range", format!("bytes={}-{}", from, to))
         .send()
         .await
-        .map_err(|e| format!("GET {}: {}", url, e))?;
+        .map_err(|e| {
+            // reqwest's own text repeats the URL.
+            let why = crate::tracker::http::fmt_err_chain(&e.without_url());
+            format!("GET {shown}: {why}")
+        })?;
 
     let status = resp.status();
     let whole_file = from == 0 && to + 1 >= file_len;
     if status.as_u16() != 206 && !(status.is_success() && whole_file) {
-        return Err(format!(
-            "{} answered {} for bytes={}-{}",
-            url, status, from, to
-        ));
+        return Err(format!("{shown} answered {status} for bytes={from}-{to}"));
     }
     // Never more than the range asked for: a mirror that keeps sending is cut
     // off at `want` bytes, not read to the end of the 120 s timeout.
     let body = crate::tracker::http::read_capped(resp, want)
         .await
-        .map_err(|e| format!("body {}: {}", url, e))?;
+        .map_err(|e| format!("body {shown}: {e}"))?;
     if body.len() != want {
         return Err(format!(
-            "{} returned {} bytes for a {}-byte range",
-            url,
-            body.len(),
-            want
+            "{shown} returned {} bytes for a {want}-byte range",
+            body.len()
         ));
     }
     Ok(body)
 }
 
 /// Whether `host` (a URL's `host_str`) names something only this machine or
-/// its LAN can reach: `localhost`, or a loopback, private, link-local, CGNAT,
-/// unique-local or unspecified address, IPv4-mapped forms included.
+/// its LAN can reach: `localhost`, or an address `is_internal_ip` refuses.
 pub fn is_internal_host(host: &str) -> bool {
     let h = host
         .trim_start_matches('[')
@@ -247,9 +263,31 @@ pub fn is_internal_host(host: &str) -> bool {
     }
 }
 
-/// Whether `ip` is an address only this machine or its LAN can reach, in the
-/// forms `is_internal_host` lists.
-pub fn is_internal_ip(ip: std::net::IpAddr) -> bool {
+/// The IPv4 addresses an IPv6 address carries inside it: a translator or a
+/// tunnel on the way delivers the packet to them. IPv4-compatible, NAT64
+/// (`64:ff9b::/96`), 6to4 (`2002::/16`) and Teredo (`2001::/32`, its server
+/// and its client, the client's bits inverted).
+fn embedded_v4(v6: std::net::Ipv6Addr) -> Vec<std::net::Ipv4Addr> {
+    let s = v6.segments();
+    let v4 = |a: u16, b: u16| std::net::Ipv4Addr::from(((a as u32) << 16) | b as u32);
+    match s {
+        [0, 0, 0, 0, 0, 0, a, b] => vec![v4(a, b)],
+        [0x64, 0xff9b, 0, 0, 0, 0, a, b] => vec![v4(a, b)],
+        // NAT64 for a network's own use (`64:ff9b:1::/48`).
+        [0x64, 0xff9b, 1, _, _, _, a, b] => vec![v4(a, b)],
+        [0x2002, a, b, ..] => vec![v4(a, b)],
+        [0x2001, 0, a, b, _, _, c, d] => vec![v4(a, b), v4(!c, !d)],
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `ip` is an address of this machine or its LAN: loopback, private,
+/// link-local, CGNAT, unique-local or unspecified, IPv4-mapped forms included.
+///
+/// The narrow list, for what LIFTS a check: a fetch that began on one of these
+/// may be redirected anywhere (`StartGuard`). To refuse an address, ask
+/// `is_internal_ip`.
+fn is_lan_ip(ip: std::net::IpAddr) -> bool {
     let ip = match ip {
         std::net::IpAddr::V6(v6) => v6
             .to_ipv4_mapped()
@@ -273,6 +311,32 @@ pub fn is_internal_ip(ip: std::net::IpAddr) -> bool {
                 || v6.is_unspecified()
                 || (s0 & 0xfe00) == 0xfc00
                 || (s0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Whether `ip` is refused as an internal address but is not one of the LAN's
+/// own (`is_lan_ip`): it never counts as where a fetch began.
+pub(crate) fn is_refused_only(ip: std::net::IpAddr) -> bool {
+    is_internal_ip(ip) && !is_lan_ip(ip)
+}
+
+/// Whether a fetch must not be sent to `ip`: the LAN's own addresses
+/// (`is_lan_ip`), site-local, "this network" (`0.0.0.0/8`), and an IPv6
+/// address that carries an internal IPv4 one.
+pub fn is_internal_ip(ip: std::net::IpAddr) -> bool {
+    if is_lan_ip(ip) {
+        return true;
+    }
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => v4.octets()[0] == 0,
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            // The old site-local (fec0::/10).
+            (s[0] & 0xffc0) == 0xfec0
+                || embedded_v4(v6)
+                    .into_iter()
+                    .any(|v4| is_internal_ip(v4.into()))
         }
     }
 }
@@ -353,8 +417,8 @@ impl StartGuard {
         };
         let state = match parsed.as_ref().and_then(|u| u.host()) {
             Some(url::Host::Domain(d)) if is_internal_host(d) => START_INTERNAL,
-            Some(url::Host::Ipv4(ip)) => decided(is_internal_ip(ip.into())),
-            Some(url::Host::Ipv6(ip)) => decided(is_internal_ip(ip.into())),
+            Some(url::Host::Ipv4(ip)) => decided(is_lan_ip(ip.into())),
+            Some(url::Host::Ipv6(ip)) => decided(is_lan_ip(ip.into())),
             _ => START_UNDECIDED,
         };
         StartGuard(std::sync::atomic::AtomicU8::new(state))
@@ -1044,6 +1108,9 @@ fn build_client_hosts(
 ) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder()
         .user_agent(cfg.user_agent.clone())
+        // A redirect to another host would otherwise be told the whole URL it
+        // came from, key and all.
+        .referer(false)
         .timeout(Duration::from_secs(120))
         .connect_timeout(Duration::from_secs(20))
         .pool_idle_timeout(Duration::from_secs(90))
@@ -1906,6 +1973,79 @@ mod gate_tests {
 }
 
 #[cfg(test)]
+mod embedded_address_tests {
+    use super::*;
+
+    fn internal(s: &str) -> bool {
+        is_internal_ip(s.parse().unwrap())
+    }
+
+    #[test]
+    fn an_internal_address_in_another_form_is_still_internal() {
+        for a in [
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::192.168.50.1",
+            "64:ff9b:1:ffff::10.0.0.1",
+            "::10.0.0.1",
+            "2002:c0a8:1::",
+            // Teredo: client 192.168.0.1, written inverted.
+            "2001:0:808:808:0:0:3f57:fffe",
+            // Teredo: server 10.0.0.1.
+            "2001:0:a00:1:0:0:f7f7:f7f7",
+            "fec0::1",
+            "febf::1",
+            "0.1.2.3",
+        ] {
+            assert!(internal(a), "{a}");
+        }
+    }
+
+    /// The wider list refuses; it does not let a fetch count as one that
+    /// began on the LAN, which would lift the check on its redirects.
+    #[test]
+    fn a_fetch_does_not_begin_inside_on_the_wider_list() {
+        let began_inside =
+            |host: &str| StartGuard::for_url(&format!("http://{host}/")).began_internal();
+        for h in [
+            "0.1.2.3",
+            "[fec0::1]",
+            "[64:ff9b::a00:1]",
+            "[2002:c0a8:1::]",
+        ] {
+            assert!(!began_inside(h), "{h}");
+            assert!(is_internal_host(h), "{h} is still refused");
+        }
+        for h in [
+            "127.0.0.1",
+            "192.168.50.1",
+            "100.64.0.1", // leak-ok
+            "[fd00::1]",
+            "localhost",
+        ] {
+            assert!(began_inside(h), "{h}");
+        }
+    }
+
+    #[test]
+    fn a_public_address_in_those_forms_stays_public() {
+        for a in [
+            "64:ff9b::8.8.8.8",
+            "2002:808:808::",
+            "2001:0:808:808:0:0:f7f7:f7f7",
+            "2001:db8::1",
+            "2606:4700::1111",
+            "64:ff9b:1::8.8.8.8",
+            // What a "fake-ip" DNS answers: refusing it would break every
+            // fetch by name behind one.
+            "198.18.0.1", // leak-ok
+            "1.0.0.1",
+        ] {
+            assert!(!internal(a), "{a}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod hostless_mirror_tests {
     use super::*;
 
@@ -1927,5 +2067,31 @@ mod hostless_mirror_tests {
             assert!(mirror_allowed(base, true).is_err(), "{base:?}");
         }
         assert!(mirror_allowed("https://mirror.example/d/", false).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod url_masking_tests {
+    use super::*;
+
+    const URL: &str = "http://user:hunter2@127.0.0.1:1/SECRETPATH/f?passkey=SECRETQUERY";
+
+    #[test]
+    fn a_mirror_is_named_by_its_scheme_host_and_port() {
+        assert_eq!(shown_url(URL), "http://127.0.0.1:1");
+        assert_eq!(shown_url("https://m.example/k/f"), "https://m.example");
+        assert_eq!(shown_url("nonsense SECRETPATH"), "<webseed url>");
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_does_not_repeat_the_url() {
+        let client = reqwest::Client::new();
+        let e = fetch_range(&client, URL, 0, 3, 4)
+            .await
+            .expect_err("nothing listens on port 1");
+        for secret in ["hunter2", "SECRETPATH", "SECRETQUERY"] {
+            assert!(!e.contains(secret), "{e}");
+        }
+        assert!(e.contains("127.0.0.1:1"), "{e}");
     }
 }

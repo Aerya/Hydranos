@@ -609,6 +609,9 @@ pub struct PeerStats {
     /// timer at all, so without a wake it would drain the queue at its next
     /// scrap of traffic -- long after the hole at the other end has closed.
     pub punch_wake: tokio::sync::Notify,
+    /// How many introductions this peer has been sent lately. The outbox is
+    /// emptied as fast as it fills, so it bounds nothing over time.
+    pub punches_sent: std::sync::Mutex<crate::peer::holepunch::ConnectBudget>,
     /// Set once this session is on its way out: asked to close to make room
     /// for a new peer at the connection ceiling (`peer::turnover`), or its
     /// guard already dropped. Whoever flips it first decides; a session is
@@ -656,6 +659,7 @@ impl PeerStats {
             listen_port: std::sync::atomic::AtomicU16::new(0),
             punch_outbox: std::sync::Mutex::new(Vec::new()),
             punch_wake: tokio::sync::Notify::new(),
+            punches_sent: Default::default(),
             closing: AtomicBool::new(false),
             evict_wake: tokio::sync::Notify::new(),
         }
@@ -852,8 +856,8 @@ impl PeerRegistry {
     }
 
     /// Register `stats`, unless it is a second connection to a peer already
-    /// here: same IP and same peer ID (the port differs, as one side of a
-    /// connection is always an ephemeral port). Returns whether it was
+    /// here: same IP and same peer ID (usually on another port, as one side
+    /// of a connection is an ephemeral port). Returns whether it was
     /// registered; on `false` the caller must end the session, with no ban
     /// and no dial backoff, since the peer did nothing wrong.
     ///
@@ -882,7 +886,6 @@ impl PeerRegistry {
             .find(|e| {
                 e.peer_id == stats.peer_id
                     && e.addr.ip() == stats.addr.ip()
-                    && e.addr != stats.addr
                     && !e.closing.load(Ordering::Relaxed)
             })
             .cloned();
@@ -898,8 +901,14 @@ impl PeerRegistry {
             // never show one peer twice.
             map.remove(&existing.addr);
         }
-        g.get_or_insert_with(Box::default)
-            .insert(stats.addr, stats.clone());
+        // The map holds one session per address. Another one still at this
+        // address (a TCP and a uTP connection from one port, under two peer
+        // IDs) is closed: left running, no choker or peer list would see it.
+        if let Some(replaced) = map.insert(stats.addr, stats.clone()) {
+            if replaced.evict(torrent) {
+                DUP_DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         true
     }
 
@@ -1517,6 +1526,8 @@ pub struct TorrentState {
     /// a check; what `checking_progress` is made of. The verdict itself is
     /// still installed in one go at the end, so `progress` stays what it was.
     pub recheck_done: AtomicU32,
+    /// Which slices of the read cache are this copy's, see `read_copy`.
+    read_copy: AtomicU32,
     /// What `write_piece` works with besides the data, empty and unallocated
     /// for nearly every torrent. See `WriteState`.
     write_state: RwLock<WriteState>,
@@ -1642,7 +1653,26 @@ pub fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// A number no copy of any torrent in this process has had.
+fn next_read_copy() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl TorrentState {
+    /// What the read cache keys this torrent's files by, with the info hash:
+    /// no two engines holding one hash have the same.
+    pub fn read_copy(&self) -> u32 {
+        self.read_copy.load(Ordering::Acquire)
+    }
+
+    /// The files behind this torrent may no longer be those the read cache
+    /// read (moved, renamed, about to be checked): nothing cached before this
+    /// is served again.
+    pub fn forget_cached_reads(&self) {
+        self.read_copy.store(next_read_copy(), Ordering::Release);
+    }
+
     /// Close the open seeding interval and start a new one if still seeding.
     ///
     /// Called at every state change and at the five-minute sweep, so the
@@ -2258,6 +2288,7 @@ impl TorrentState {
             check_waiting: AtomicU32::new(0),
             proof_gen: AtomicU64::new(0),
             recheck_done: AtomicU32::new(0),
+            read_copy: AtomicU32::new(next_read_copy()),
             write_state: RwLock::new(WriteState::default()),
             recheck_note: AtomicBool::new(false),
             piece_hashes: Mutex::new(None),
@@ -4568,6 +4599,28 @@ mod announce_session_tests {
             ],
         );
         assert_eq!(left, ["new"], "two inbound: the new one wins");
+    }
+
+    /// ⭐ The registry is keyed by address: a second session at one address
+    /// must not leave the first running outside it, whatever its peer ID.
+    #[test]
+    fn a_second_session_at_one_address_leaves_no_ghost() {
+        // Two peer IDs: the new session replaces the old one.
+        let t = torrent_arc("same-addr");
+        let first = conn("10.1.1.2:6881", 3, 9, false, "first");
+        let second = conn("10.1.1.2:6881", 4, 9, false, "second");
+        let (left, _g) = register(&t, &[first.clone(), second]);
+        assert_eq!(left, ["second"]);
+        assert!(first.closing.load(Ordering::Relaxed), "the first runs on");
+        assert_eq!(t.peers_connected.load(Ordering::Relaxed), 1);
+
+        // One peer ID: the rule for duplicates picks the survivor.
+        let t = torrent_arc("same-addr-dup");
+        let outbound = conn("10.1.1.2:6881", 3, 9, true, "out");
+        let inbound = conn("10.1.1.2:6881", 3, 9, false, "in");
+        let (left, _g) = register(&t, &[outbound, inbound]);
+        assert_eq!(left, ["out"]);
+        assert_eq!(t.peers_connected.load(Ordering::Relaxed), 1);
     }
 
     /// A peer ID is free to forge: it must not push out a session of another IP.

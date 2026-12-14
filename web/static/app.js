@@ -9,13 +9,20 @@
 // server: it appears in no access log and in no Referer. What it leaves behind
 // is an entry in THIS origin's localStorage -- the same place, and the same
 // exposure, as a key typed into the login box by hand.
+//
+// Any page can link here with a fragment of its own, and nothing tells that
+// link from the fleet page's. So a key this browser already holds is replaced
+// only if the user says so.
 (function adoptKeyFromFragment() {
     try {
         const m = /(?:^|[#&])key=([^&]+)/.exec(location.hash || "");
         if (!m) return;
-        const key = decodeURIComponent(m[1]);
-        if (key) localStorage.setItem("hydra_api_key", key);
         history.replaceState(null, "", location.pathname + location.search);
+        const key = decodeURIComponent(m[1]);
+        const held = localStorage.getItem("hydra_api_key");
+        if (!key || key === held) return;
+        if (held && !confirm(t("This link carries another API key. Replace the one saved in this browser? Only accept if you opened it from your own Hydranos."))) return;
+        localStorage.setItem("hydra_api_key", key);
     } catch (e) { /* a hostile fragment must not stop the page loading */ }
 })();
 
@@ -46,7 +53,9 @@ function ensureSession(force) {
             const res = await fetch("/api/v2/auth/login", {
                 method: "POST",
                 credentials: "same-origin",
-                headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                // The key header also tells the daemon this is its own page,
+                // whatever a proxy did to Host.
+                headers: { "Content-Type": "application/x-www-form-urlencoded", "X-Api-Key": API_KEY },
                 body: "username=hydranos&password=" + encodeURIComponent(API_KEY),
             });
             return (await res.text()).trim() === "Ok.";
@@ -3052,7 +3061,8 @@ function trackerRowHtml(tr) {
         : "";
 
     const scrapeStr = seeds >= 0 ? `${seeds}s/${leechers}l` : "";
-    return `<tr><td class="mono" title="${esc(tr.url)}">${esc(domain)}</td>`
+    // The tooltip is the announce URL, passkey included: both are masked.
+    return `<tr><td class="mono" title="${esc(incoAnnounce(tr.url))}">${esc(incoTracker(domain))}</td>`
         + `<td>${statusHtml}</td>`
         + `<td class="mono">${formatAgo(lastAnn)}</td>`
         + `<td class="mono"${nextTitle}>${esc(nextStr)}</td>`
@@ -8900,6 +8910,7 @@ function _storagePreferences() {
     try { return JSON.parse(localStorage.getItem("hydra_storage_display") || "{}") || {}; }
     catch (_) { return {}; }
 }
+let _storageExpanded = false;
 function _storageRoots(paths) {
     const sorted = [...new Set(paths || [])].sort((a,b) => a.length - b.length || a.localeCompare(b));
     return sorted.filter((p,i) => !sorted.slice(0,i).some(root => p.startsWith(root.replace(/[\\/]$/, "") + (root.includes("\\") ? "\\" : "/"))));
@@ -8913,7 +8924,7 @@ function _storageBytes(n) {
     const i = n > 0 ? Math.min(5, Math.floor(Math.log(n) / Math.log(1024))) : 0;
     return new Intl.NumberFormat(document.documentElement.lang || "en", {maximumFractionDigits: 1}).format(n / 1024 ** i) + " " + t(units[i]);
 }
-function _renderStorageVolumes(volumes) {
+function _renderHeaderStorage(volumes) {
     _storageVolumes = volumes;
     const value = document.getElementById("header-storage-value");
     const box = document.getElementById("header-storage-volumes");
@@ -8967,15 +8978,56 @@ function saveStoragePreferences() {
     try {
         localStorage.setItem("hydra_storage_display", JSON.stringify(prefs));
         document.getElementById("storage-settings-result").textContent = t("Saved");
-        _renderStorageVolumes(_storageVolumes);
+        _renderHeaderStorage(_storageVolumes);
     } catch (_) { document.getElementById("storage-settings-result").textContent = t("Could not save preferences"); }
 }
+function _orderedStorageVolumes(volumes) {
+    return volumes.filter(v => !(v.roles?.length === 1 && v.roles[0] === "race"))
+        .slice().sort((a,b) => Number(a.available) - Number(b.available)
+            || (a.available ? a.free - b.free : 0)
+            || (_storageRoots(a.paths)[0] || "").localeCompare(_storageRoots(b.paths)[0] || ""));
+}
+function _renderStorageVolumes(volumes) {
+    _storageVolumes = volumes;
+    const box = document.getElementById("hoard-volumes");
+    if (!box) return;
+    const ordered = _orderedStorageVolumes(volumes);
+    const mobile = window.matchMedia("(max-width: 768px)").matches;
+    const limit = mobile ? 1 : 3;
+    box.classList.toggle("expanded", _storageExpanded);
+    const shown = _storageExpanded ? ordered : ordered.slice(0, limit);
+    box.innerHTML = shown.map(v => {
+        const name = _incognito ? "…" : (_storageRoots(v.paths)[0] || t("Storage"));
+        const pct = v.total > 0 ? Math.max(0, Math.min(100, v.used / v.total * 100)) : 0;
+        return '<div class="vol' + (!v.available ? ' down' : pct >= 90 ? ' warn' : '') + '" title="' + esc(name) + '">'
+            + '<div class="vol-line"><span class="vol-name">' + esc(name) + '</span><span class="vol-free">'
+            + (v.available ? esc(_storageBytes(v.free)) + ' <small>' + esc(t("free")) + '</small>' : esc(t("Unavailable")))
+            + '</span></div><div class="vol-bar" role="meter" aria-label="' + esc(name) + '" aria-valuemin="0" aria-valuemax="100"'
+            + (v.available ? ' aria-valuenow="' + Math.round(pct) + '"' : ' aria-valuetext="' + esc(t("Unavailable")) + '"')
+            + '><i style="width:' + pct + '%"></i></div></div>';
+    }).join("");
+    const extra = ordered.length - limit;
+    if (extra > 0) box.innerHTML += '<button type="button" class="vol-more" data-on-click="toggleStorageVolumes()" aria-expanded="' + _storageExpanded
+        + '" aria-label="' + esc(_storageExpanded ? t("Show fewer volumes") : t("{n} more volumes", {n:extra})) + '">' + (_storageExpanded ? '−' : '+' + extra) + '</button>';
+    if (!ordered.length) box.textContent = t("No data volume");
+}
+function toggleStorageVolumes() {
+    _storageExpanded = !_storageExpanded;
+    _renderStorageVolumes(_storageVolumes);
+}
+window.matchMedia("(max-width: 768px)").addEventListener("change", () => _renderStorageVolumes(_storageVolumes));
 async function updateStorageVolumes() {
-    if (!document.getElementById("header-storage")) return;
-    try { _renderStorageVolumes((await api("/api/storage/volumes")).volumes || []); }
+    if (!document.getElementById("hoard-volumes") && !document.getElementById("header-storage")) return;
+    try {
+        const volumes = (await api("/api/storage/volumes")).volumes || [];
+        _renderStorageVolumes(volumes);
+        _renderHeaderStorage(volumes);
+    }
     catch (_) {
-        document.getElementById("header-storage-value").textContent = t("Unavailable");
-        document.getElementById("header-storage-volumes").textContent = t("Unavailable");
+        for (const id of ["hoard-volumes", "header-storage-value", "header-storage-volumes"]) {
+            const box = document.getElementById(id);
+            if (box) box.textContent = t("Unavailable");
+        }
     }
 }
 
@@ -9018,7 +9070,7 @@ document.querySelectorAll(".tab").forEach(tab => {
     tab.addEventListener("click", async () => {
         const t = tab.dataset.tab;
         if (t === "race") await updateRaceTorrents();
-        if (t === "hoard") await updateHoardStats();
+        if (t === "hoard") await Promise.allSettled([updateHoardStats(), _lane("storage", 30000, updateStorageVolumes)]);
         if (t === "categories") await updateCategories(true);
         if (t === "benchmark") await updateBenchmark(true);
     });
@@ -12194,12 +12246,29 @@ document.addEventListener("click", e => {
 
 // ─── Changelog (renders the repo CHANGELOG.md, single source) ───────────────
 function _renderMarkdown(md) {
-    const esc = t => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-    const inline = t => esc(t)
+    // Quotes too: a link target goes inside an attribute.
+    const esc = t => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+    // http(s) or relative. Read with the browser's own parser, which sees
+    // "javascript:" through the tabs and capitals a pattern would miss.
+    const safe = href => {
+        try { return /^https?:$/.test(new URL(href, "https://relative.invalid/").protocol); }
+        catch (_) { return false; }
+    };
+    const unescape = t => t.replace(/\\([\\`*_[\]()#+\-.!])/g, "$1");
+    // The target is unescaped BEFORE it is checked: `ms\-foo:` has no scheme
+    // until the backslash is gone. A backslash left over is written as an
+    // entity, so the pass over the whole line cannot change what was checked.
+    const link = (_, text, target) => {
+        const href = unescape(target);
+        return safe(href)
+            ? `<a href="${href.replace(/\\/g, "&#92;")}" target="_blank" rel="noopener">${text}</a>`
+            : text;
+    };
+    const inline = t => unescape(esc(t)
         .replace(/`([^`]+)`/g, "<code>$1</code>")
         .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-        .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
-        .replace(/\\([\\`*_[\]()#+\-.!])/g, "$1");
+        .replace(/\[([^\]]+)\]\(([^)]+)\)/g, link));
 
     // Fold soft-wrapped lines into their block BEFORE formatting anything. A
     // paragraph or a list item written across several lines is one block, and

@@ -88,6 +88,17 @@ pub(crate) fn keypair_from(xa_bytes: &[u8; 20]) -> (BigUint, Vec<u8>) {
     (xa, ya_bytes)
 }
 
+/// Whether a peer's public key lies in `2..=p-2`. With 0, 1, p-1 or anything
+/// from p up, the shared secret is a constant anyone can work out.
+fn check_public_key(their_pubkey: &[u8]) -> Result<(), String> {
+    let y = BigUint::from_bytes_be(their_pubkey);
+    let one = BigUint::from(1u32);
+    if y <= one || y >= get_prime() - one {
+        return Err("degenerate Diffie-Hellman public key".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn compute_secret(their_pubkey: &[u8], our_privkey: &BigUint) -> Vec<u8> {
     let p = get_prime();
     let yb = BigUint::from_bytes_be(their_pubkey);
@@ -189,6 +200,7 @@ pub(crate) async fn handshake_outgoing_keyed<S: AsyncRead + AsyncWrite + Unpin>(
         .read_exact(&mut yb_bytes)
         .await
         .map_err(|e| format!("step2 read Yb: {}", e))?;
+    check_public_key(&yb_bytes)?;
 
     // Step 3: Compute shared secret — offload modpow to blocking pool.
     let s = {
@@ -348,6 +360,14 @@ pub(crate) async fn handshake_outgoing_keyed<S: AsyncRead + AsyncWrite + Unpin>(
     let ext_proto = (reserved[5] & 0x10) != 0;
     let mut remote_peer_id = [0u8; 20];
     remote_peer_id.copy_from_slice(&hs_buf[48..68]);
+    // The same two refusals as the plaintext dial (`handshake::outgoing`):
+    // in the default order this leg runs right after that one has refused.
+    if hs_buf[28..48] != info_hash[..] {
+        return Err("info_hash mismatch".into());
+    }
+    if &remote_peer_id == peer_id {
+        return Err("self-connection (own peer_id)".into());
+    }
 
     // If plaintext selected, disable encryption
     if crypto_select & CRYPTO_RC4 == 0 {
@@ -438,6 +458,7 @@ pub(crate) async fn handshake_incoming_keyed<S: AsyncRead + AsyncWrite + Unpin>(
             .map_err(|e| e.to_string())?;
         ya_bytes.extend_from_slice(&more);
     }
+    check_public_key(&ya_bytes[..96])?;
 
     // Send Yb + PadB (0-512 random bytes), in one write.
     let mut first = yb_bytes.clone();
@@ -608,27 +629,47 @@ pub(crate) async fn handshake_incoming_keyed<S: AsyncRead + AsyncWrite + Unpin>(
         .await
         .map_err(|e| e.to_string())?;
 
-    // Parse IA as BT handshake
-    let mut peer_id_out = [0u8; 20];
-    let info_hash_out = skey;
-    let mut fast_ext = false;
-    let mut ext_proto = false;
-    if ia.len() >= 68 && ia[0] == 19 && &ia[1..20] == b"BitTorrent protocol" {
-        fast_ext = (ia[27] & 0x04) != 0;
-        ext_proto = (ia[25] & 0x10) != 0;
-        peer_id_out.copy_from_slice(&ia[48..68]);
-    }
+    let encrypted = (crypto_select == CRYPTO_RC4).then_some(&mut dec);
+    let theirs = their_handshake(stream, ia, encrypted, &skey).await?;
 
-    Ok((
-        enc,
-        dec,
-        MseHandshakeResult {
-            peer_id: peer_id_out,
-            info_hash: info_hash_out,
-            fast_extension: fast_ext,
-            extended_protocol: ext_proto,
-        },
-    ))
+    Ok((enc, dec, theirs))
+}
+
+/// The peer's BitTorrent handshake: what came as IA, then whatever of it is
+/// still to come. MSE lets an initiator send it all afterwards, but not skip
+/// it: without one for the torrent whose key opened the connection, there is no
+/// peer to talk to.
+async fn their_handshake<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    mut hs: Vec<u8>,
+    dec: Option<&mut Rc4>,
+    skey: &[u8; 20],
+) -> Result<MseHandshakeResult, String> {
+    let have = hs.len();
+    if have < 68 {
+        hs.resize(68, 0);
+        stream
+            .read_exact(&mut hs[have..])
+            .await
+            .map_err(|e| format!("no BitTorrent handshake: {e}"))?;
+        if let Some(dec) = dec {
+            dec.process(&mut hs[have..]);
+        }
+    }
+    if hs[0] != 19 || &hs[1..20] != b"BitTorrent protocol" {
+        return Err("no BitTorrent handshake after the key exchange".into());
+    }
+    if hs[28..48] != skey[..] {
+        return Err("handshake for another torrent than the key exchange".into());
+    }
+    let mut peer_id = [0u8; 20];
+    peer_id.copy_from_slice(&hs[48..68]);
+    Ok(MseHandshakeResult {
+        peer_id,
+        info_hash: *skey,
+        fast_extension: hs[27] & 0x04 != 0,
+        extended_protocol: hs[25] & 0x10 != 0,
+    })
 }
 
 fn build_bt_handshake(info_hash: &[u8; 20], peer_id: &[u8; 20]) -> Vec<u8> {
@@ -660,6 +701,49 @@ mod crypto_tests {
         let s_b = compute_secret(&ya, &xb);
         assert_eq!(s_a, s_b, "both sides must derive the same shared secret");
         assert!(!s_a.is_empty());
+    }
+
+    fn wire(y: &BigUint) -> Vec<u8> {
+        let b = y.to_bytes_be();
+        let mut out = vec![0u8; 96 - b.len()];
+        out.extend_from_slice(&b);
+        out
+    }
+
+    /// 0, 1, p-1 and p and above give a secret known in advance.
+    #[test]
+    fn a_degenerate_public_key_is_refused() {
+        let p = get_prime();
+        let one = BigUint::from(1u32);
+        for y in [
+            BigUint::from(0u32),
+            one.clone(),
+            &p - &one,
+            p.clone(),
+            &p + &one,
+        ] {
+            assert!(check_public_key(&wire(&y)).is_err(), "accepted {y}");
+        }
+        for y in [BigUint::from(2u32), &p - BigUint::from(2u32)] {
+            assert!(check_public_key(&wire(&y)).is_ok(), "refused {y}");
+        }
+    }
+
+    /// Both ends of the handshake drop a peer that sends such a key.
+    #[tokio::test]
+    async fn both_handshake_sides_refuse_a_degenerate_key() {
+        let (mut ours, mut theirs) = tokio::io::duplex(4096);
+        theirs.write_all(&[0u8; 96]).await.unwrap();
+        let (xa, ya) = gen_keypair();
+        let dial = handshake_outgoing_keyed(&mut ours, &[1; 20], &[2; 20], false, xa, ya).await;
+        assert!(dial.err().unwrap().contains("degenerate"));
+
+        let (mut ours, _theirs) = tokio::io::duplex(4096);
+        let (xb, yb) = gen_keypair();
+        let accept =
+            handshake_incoming_keyed(&mut ours, 0, &[0u8; 95], &[2; 20], |_| None, false, xb, yb)
+                .await;
+        assert!(accept.err().unwrap().contains("degenerate"));
     }
 
     /// A public key is 96 bytes on the wire: the handshake reads exactly that
@@ -920,5 +1004,95 @@ mod incoming_bounds_tests {
     async fn an_ia_longer_than_512_is_refused_on_its_length() {
         let e = claim(0, 65535).await.expect_err("refused");
         assert!(e.contains("IA"), "refused for its IA: {e}");
+    }
+}
+
+#[cfg(test)]
+mod self_connection_tests {
+    use super::*;
+
+    /// Dial a receiver over an in-memory pipe, each end with its own peer id.
+    async fn dial(ours: [u8; 20], theirs: [u8; 20]) -> Result<[u8; 20], String> {
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        let skey = [0x42u8; 20];
+        let receiver = tokio::spawn(async move {
+            let mut first = [0u8; 96];
+            b.read_exact(&mut first).await.unwrap();
+            let (xb, yb) = gen_keypair();
+            let _ = handshake_incoming_keyed(
+                &mut b,
+                first[0],
+                &first[1..],
+                &theirs,
+                |h| (*h == sha1_combine(b"req2", &skey)).then_some(skey),
+                false,
+                xb,
+                yb,
+            )
+            .await;
+            b
+        });
+        let (xa, ya) = gen_keypair();
+        let out = handshake_outgoing_keyed(&mut a, &skey, &ours, false, xa, ya).await;
+        receiver.abort();
+        out.map(|(_, _, r)| r.peer_id)
+    }
+
+    #[tokio::test]
+    async fn the_encrypted_dial_refuses_our_own_peer_id() {
+        let e = dial([7; 20], [7; 20]).await.expect_err("refused");
+        assert!(e.contains("self-connection"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn the_encrypted_dial_accepts_another_peer() {
+        assert_eq!(dial([7; 20], [8; 20]).await.unwrap(), [8; 20]);
+    }
+}
+
+#[cfg(test)]
+mod initial_handshake_tests {
+    use super::*;
+
+    const HASH: [u8; 20] = [3; 20];
+
+    #[tokio::test]
+    async fn a_handshake_is_taken_from_ia_or_from_what_follows() {
+        let hs = build_bt_handshake(&HASH, &[9; 20]);
+        for split in [0, 20, 68] {
+            let mut rest = &hs[split..];
+            let got = their_handshake(&mut rest, hs[..split].to_vec(), None, &HASH)
+                .await
+                .expect("accepted");
+            assert_eq!(got.peer_id, [9; 20], "split at {split}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_handshake_sent_after_ia_is_decrypted() {
+        let hs = build_bt_handshake(&HASH, &[9; 20]);
+        let mut enc = make_rc4_keys(b"keyA", b"s", &HASH);
+        let mut dec = make_rc4_keys(b"keyA", b"s", &HASH);
+        let mut wire = hs.clone();
+        enc.process(&mut wire);
+        let got = their_handshake(&mut &wire[..], Vec::new(), Some(&mut dec), &HASH)
+            .await
+            .expect("accepted");
+        assert_eq!(got.peer_id, [9; 20]);
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_foreign_handshake_is_refused() {
+        let nothing: &[u8] = &[];
+        for (ia, rest) in [
+            (Vec::new(), nothing.to_vec()),
+            (vec![0u8; 68], Vec::new()),
+            (Vec::new(), vec![b'x'; 68]),
+            (build_bt_handshake(&[4; 20], &[9; 20]), Vec::new()),
+        ] {
+            assert!(their_handshake(&mut &rest[..], ia, None, &HASH)
+                .await
+                .is_err());
+        }
     }
 }

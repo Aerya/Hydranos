@@ -743,3 +743,124 @@ async fn i2p_extension_port_is_virtual_while_tcp_keeps_its_port() {
         54321
     );
 }
+#[tokio::test]
+async fn i2p_inbound_and_outbound_sessions_at_one_virtual_address_keep_one_live_peer() {
+    use crate::{
+        crypto::stream::CryptoStream,
+        peer::{handshake, transport::PeerTransport},
+    };
+    use std::sync::atomic::Ordering;
+    use tokio_util::codec::Framed;
+    let router = router(vec![]).await;
+    let sam = Session::start(&router.at.to_string()).await.unwrap();
+    let inbound = sam.register(&"A".repeat(516)).unwrap();
+    let outbound = sam
+        .register(&format!(
+            "{}.b32.i2p",
+            base32(&Sha256::digest(vec![0; 387]))
+        ))
+        .unwrap();
+    assert_eq!(inbound, outbound);
+    assert_eq!(inbound.port(), 6881);
+    for first_outbound in [true, false] {
+        for local in [1u8, 9] {
+            let root = std::env::temp_dir().join(format!(
+                "hydranos-i2p-duplicates-{:016x}",
+                rand::random::<u64>()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let disk = Arc::new(crate::disk::DiskManager::new(8));
+            let manager = Arc::new(crate::torrent::TorrentManager::new(
+                root.display().to_string(),
+                root.join("resume").display().to_string(),
+                disk.clone(),
+            ));
+            let bytes = b"d4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:AAAAAAAAAAAAAAAAAAAAee";
+            let (hash, _) = manager
+                .add_torrent_bytes(bytes, root.to_str().unwrap(), true, false)
+                .unwrap();
+            let torrent = manager.get(&hash).unwrap();
+            std::fs::write(root.join("x"), b"x").unwrap();
+            torrent.is_paused.store(false, Ordering::Relaxed);
+            torrent.status.store(
+                crate::torrent::meta::TorrentStatus::Downloading as u8,
+                Ordering::Relaxed,
+            );
+            let local_id = [local; 20];
+            let remote_id = [3; 20];
+            let mut tasks = tokio::task::JoinSet::new();
+            let mut remote_streams = Vec::new();
+            for is_outbound in [first_outbound, !first_outbound] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let ours = TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (remote, _) = listener.accept().await.unwrap();
+                let mut ours = PeerTransport::I2p(ours);
+                let mut remote = PeerTransport::I2p(remote);
+                if is_outbound {
+                    let (our_handshake, their_handshake) = tokio::join!(
+                        handshake::outgoing(&mut ours, &hash, &local_id),
+                        handshake::incoming(&mut remote, &remote_id, |h| *h == hash)
+                    );
+                    our_handshake.unwrap();
+                    their_handshake.unwrap();
+                    let (t, d) = (torrent.clone(), disk.clone());
+                    tasks.spawn(async move {
+                        crate::peer::session::run(
+                            Framed::new(
+                                CryptoStream::plain(ours),
+                                crate::wire::codec::BtCodec::new(),
+                            ),
+                            outbound,
+                            t,
+                            d,
+                            local_id,
+                            remote_id,
+                            false,
+                            false,
+                            true,
+                            None,
+                            54321,
+                            true,
+                        )
+                        .await;
+                    });
+                } else {
+                    let (m, d) = (manager.clone(), disk.clone());
+                    tasks.spawn(async move {
+                        crate::peer::handle_incoming(ours, inbound, m, d, local_id, None, 54321)
+                            .await;
+                    });
+                    handshake::outgoing(&mut remote, &hash, &remote_id)
+                        .await
+                        .unwrap();
+                }
+                remote_streams.push(remote);
+                if tasks.len() == 1 {
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        while torrent.peers_connected.load(Ordering::Relaxed) != 1 {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(2), tasks.join_next())
+                .await
+                .expect("the losing I2P session must end, not remain as a ghost")
+                .unwrap()
+                .unwrap();
+            assert_eq!(torrent.peers.len(), 1);
+            assert_eq!(torrent.peers_connected.load(Ordering::Relaxed), 1);
+            assert_eq!(torrent.peers.snapshot()[0].outbound, local_id > remote_id);
+            drop(remote_streams);
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+            assert_eq!(torrent.peers_connected.load(Ordering::Relaxed), 0);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+    sam.close();
+}

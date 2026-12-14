@@ -24,7 +24,7 @@ for (const id of ['header-storage-value','header-storage-volumes','storage-dialo
 // innerHTML assignment clears the DOM children.
 Object.defineProperty(elements['header-storage-value'],'innerHTML',{set(v){this.children=[];},get(){return '';}});
 let saved={};
-const render = new Function('document','localStorage','t','esc', 'let _incognito=false,_storageVolumes=[];' + ['_storagePreferences','_storageRoots','_storageKey','_storageBytes','_renderStorageVolumes'].map(grab).join('\n') + ';return _renderStorageVolumes;')(
+const render = new Function('document','localStorage','t','esc', 'let _incognito=false,_storageVolumes=[];' + ['_storagePreferences','_storageRoots','_storageKey','_storageBytes','_renderHeaderStorage'].map(grab).join('\n') + ';return _renderHeaderStorage;')(
  {documentElement:{lang:'fr'},getElementById:id=>elements[id],createElement:element},
  {getItem:()=>JSON.stringify(saved)}, (s,v={})=>s.replace(/\{(\w+)\}/g,(_,k)=>v[k]), s=>String(s).replaceAll('<','&lt;').replaceAll('"','&quot;'));
 render([{available:true,paths:['/data','/data/subfolder','/downloads<script>'],used:20,free:10,total:32}]);
@@ -56,3 +56,17 @@ for (const h of [mixed, Object.fromEntries(Object.entries(mixed).reverse())]) {
 }
 const highest = aggregate({...mixed, Comics:{hosts:{'c411.test':{severity:'red',errors:[]}}}});
 assert.equal(highest['c411.test'].severity,'red');
+
+require('node:test')('one storage request updates both Hoard and the header', async () => {
+    const volumes = [{available:true,paths:['/data'],used:20,free:80,total:100}];
+    const requests = [], hoard = [], header = [];
+    const update = new Function('document', 'api', '_renderStorageVolumes', '_renderHeaderStorage',
+        'async ' + grab('updateStorageVolumes') + ';return updateStorageVolumes;')(
+        {getElementById: () => ({})},
+        async path => { requests.push(path); return {volumes}; },
+        data => hoard.push(data), data => header.push(data));
+    await update();
+    assert.deepEqual(requests, ['/api/storage/volumes']);
+    assert.deepEqual(hoard, [volumes]);
+    assert.deepEqual(header, [volumes]);
+});

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Hydranos - Torrent Daemon</title>
     <link rel="icon" type="image/png" href="/static/hydra-logo.png">
-    <link rel="stylesheet" href="/static/style.css?v=1.6.6-fork-sync">
+    <link rel="stylesheet" href="/static/style.css?v=1.6.7-fork-volumes">
     <!-- Before the stylesheet paints anything. app.js loads at the end of the
          body, so choosing the theme there means a dark flash on a light theme
          and a navy one on every other. A file of its own, since the page
@@ -467,10 +467,13 @@
 
         <!-- Hoard -->
         <section id="tab-hoard" class="tab-content">
-            <div class="section-header">
-                <h2>Hoard Torrents</h2>
+            <div class="hoard-top">
+                <div>
+                    <div class="section-header"><h2>Hoard Torrents</h2></div>
+                    <div id="hoard-engine-tabs" role="tablist" aria-label="Engines"></div>
+                </div>
+                <div id="hoard-volumes" class="hoard-vols" role="region" aria-label="Storage volumes"></div>
             </div>
-            <div id="hoard-engine-tabs" role="tablist" aria-label="Engines" style="margin-bottom:8px"></div>
             <!-- The figures of the engine picked above, or of all of them. -->
             <div class="engine-stats engine-hoard">
                 <div class="es"><span class="es-label">Torrents</span><strong id="hoard-st-total">-</strong></div>
@@ -1300,7 +1303,7 @@
                 <h3>Storage</h3>
                 <div class="card-body">
                     <p class="sr-desc">Choose the volumes shown in the header and their display names. Saved in this browser only.</p>
-                    <p class="sr-desc">Volumes are detected from download roots, categories and torrents. To add a disk, mount it in the container and configure its path in download_roots. Folders on the same filesystem share one capacity.</p>
+                    <p class="sr-desc">Volumes are detected from download roots and categories. To add a disk, mount it in the container and configure its path in download_roots. Folders on the same filesystem share one capacity.</p>
                     <div id="storage-settings"></div>
                     <button class="btn-small" data-on-click="saveStoragePreferences()">Save</button>
                     <span id="storage-settings-result" role="status"></span>
@@ -1989,7 +1992,7 @@
 
     <script src="/static/inline-handlers.js?v=1.0.0"></script>
     <script src="/static/i18n.js?v=1.0.1"></script>
-    <script src="/static/app.js?v=1.6.143-engine-folder-actions"></script>
+    <script src="/static/app.js?v=1.6.144-fork-volumes"></script>
 <div id="torrent-drop-overlay" aria-hidden="true"><span>Drop .torrent files to choose their destination</span></div>
 </body>
 </html>

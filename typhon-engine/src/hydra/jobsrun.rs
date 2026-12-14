@@ -57,15 +57,15 @@ pub fn queue_graduation_allowing(
     allow_breaking_hardlinks: bool,
     total_bytes: i64,
 ) -> Option<String> {
-    let (src, dst) = (
-        state.engines.get(from_engine)?,
-        state.engines.get(to_engine)?,
-    );
-    if !crate::engines::same_swarm_network(src, dst) {
-        return None;
-    }
     if !destination_allowed(state, hash, save_path) {
         return None;
+    }
+    // Keep missing/non-local engines visible as failed jobs in the runner,
+    // as before. Only a known cross-network pair is refused before queuing.
+    if let (Some(src), Some(dst)) = (state.engines.get(from_engine), state.engines.get(to_engine)) {
+        if !crate::engines::same_swarm_network(src, dst) {
+            return None;
+        }
     }
     // `name` and `target` are the two keys the Jobs tab reads (jobName() and
     // the Destination column). Without them a row says "graduate" against a
@@ -1896,6 +1896,47 @@ mod graduate_tests {
     }
 
     #[test]
+    fn a_non_local_graduation_engine_leaves_a_visible_failed_job() {
+        for (from, to, expected) in [
+            ("remote-race", "hoard", "source engine is gone"),
+            ("race", "remote-hoard", "target engine is gone"),
+        ] {
+            let (s, hash, src, dst) = setup("grad-non-local");
+            let id = queue_graduation_allowing(
+                &s.state,
+                &hash,
+                "grad",
+                from,
+                to,
+                "",
+                dst.to_str().unwrap(),
+                false,
+                16384,
+            )
+            .expect("a missing engine must not silently discard the job");
+            let queued = s.state.store.lock().unwrap().claim_next_job().unwrap();
+            assert_eq!(queued.id, id);
+            let error = run_job(&s.state, &queued).unwrap_err();
+            assert_eq!(error, expected);
+            let store = s.state.store.lock().unwrap();
+            store.job_finish(&id, &error).unwrap();
+            let failed = store.job(&id).unwrap();
+            assert_eq!(failed.state, "failed");
+            assert_eq!(failed.error, expected);
+            assert!(s
+                .state
+                .engines
+                .get("race")
+                .unwrap()
+                .manager
+                .get(&crate::store::hex20(&hash).unwrap())
+                .is_some());
+            assert_eq!(std::fs::read(src.join("grad")).unwrap(), vec![7u8; 16384]);
+            assert!(!dst.exists());
+        }
+    }
+
+    #[test]
     fn a_move_onto_a_file_that_is_already_there_is_refused() {
         // rename(2) replaces its target silently: moving onto another
         // torrent's file of the same name would destroy it.
@@ -1958,6 +1999,17 @@ mod graduate_tests {
                 source.manager.get(&ih).unwrap().restore_lifetime(5000, 700);
                 let original = source.manager.export_state(&ih).unwrap();
                 // A fresh incompatible graduation must refuse before removal.
+                assert!(queue_graduation(
+                    &s.state,
+                    &hash,
+                    "pair",
+                    "race",
+                    "hoard",
+                    "",
+                    dst.to_str().unwrap(),
+                    32768,
+                )
+                .is_none());
                 let fresh = graduate(&s.state, &job(&hash, &dst)).unwrap_err();
                 assert!(fresh.contains("cannot share"));
                 assert!(source.manager.get(&ih).is_some());

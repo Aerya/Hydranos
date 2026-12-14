@@ -486,6 +486,96 @@ async fn an_unpacked_transmission_upload_is_still_read() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// What an upload unpacked does not stay on the data volume: the next upload
+/// removes it, and so does an import that leaves nothing to retry.
+#[tokio::test]
+async fn an_unpacked_upload_is_removed_once_it_has_served() {
+    use axum::extract::FromRequest;
+    use std::io::Write;
+    let base = std::env::temp_dir().join(format!("imp-tr-swept-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("data")).unwrap();
+    let s = state_from(
+        "imp-tr-swept",
+        &format!(
+            "[daemon]\napi_key = \"{KEY}\"\ndata_dir = \'{}\'\n",
+            base.join("data").display()
+        ),
+    );
+    let zip = {
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let o = zip::write::SimpleFileOptions::default();
+        w.start_file("torrents/A.torrent", o).unwrap();
+        w.write_all(&torrent_bytes("alpha")).unwrap();
+        w.start_file("resume/A.resume", o).unwrap();
+        w.write_all(b"d11:destination10:/tmp/films8:uploadedi77ee")
+            .unwrap();
+        w.finish().unwrap().into_inner()
+    };
+    let upload = || async {
+        let mut body =
+            b"--X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"t.zip\"\r\n\r\n"
+                .to_vec();
+        body.extend_from_slice(&zip);
+        body.extend_from_slice(b"\r\n--X--\r\n");
+        let req = axum::http::Request::builder()
+            .header("content-type", "multipart/form-data; boundary=X")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let multipart = axum::extract::Multipart::from_request(req, &())
+            .await
+            .unwrap();
+        let resp = super::post_transmission_upload(
+            State(s.state.clone()),
+            RawQuery(None),
+            keyed(KEY),
+            multipart,
+        )
+        .await;
+        assert!(resp.status().is_success(), "{:?}", resp.status());
+        std::path::PathBuf::from(body_json(resp).await["dir"].as_str().unwrap())
+    };
+
+    // Folders that are not an upload's, kept by hand in the import folder.
+    let theirs = [
+        base.join("data/import/my-config"),
+        base.join("data/import/transmission-daemon"),
+    ];
+    for t in &theirs {
+        std::fs::create_dir_all(t.join("torrents")).unwrap();
+    }
+    let first = upload().await;
+    let second = upload().await;
+    assert!(!first.exists(), "the first upload is still there");
+    assert!(
+        theirs.iter().all(|t| t.is_dir()),
+        "an upload's sweep removed a folder that is not an upload's"
+    );
+    assert!(second.join("torrents").is_dir());
+
+    let body = serde_json::json!({"dir": second, "start_stopped": true}).to_string();
+    let resp = super::post_transmission_import_start(
+        State(s.state.clone()),
+        RawQuery(None),
+        keyed(KEY),
+        body,
+    )
+    .await;
+    assert!(resp.status().is_success(), "{:?}", resp.status());
+    for _ in 0..500 {
+        if !second.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!second.exists(), "the imported upload is still there");
+    assert!(
+        theirs.iter().all(|t| t.is_dir()),
+        "an import removed a folder that is not an upload's"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// The Transmission import end to end, through its routes: the folder is
 /// read, the category is created as hoard, the torrent lands in the hoard
 /// stopped with its carried upload, and a second run skips it.
@@ -1402,11 +1492,26 @@ async fn engine_network_edit_is_scoped_and_keeps_protections() {
 }
 
 #[tokio::test]
-async fn storage_volumes_include_hoard_and_deduplicate_filesystems() {
+async fn storage_volumes_use_roots_and_categories_without_torrent_paths() {
     let (s, _) = populated("storage-volumes");
+    let category_path = s.dir.join("category");
+    std::fs::create_dir_all(&category_path).unwrap();
+    let mut cfg = (*s.state.cfg()).clone();
+    cfg.daemon.download_roots = vec![s.dir.to_string_lossy().into_owned()];
+    *s.state.config.write().unwrap() = Arc::new(cfg);
+    let response = category_create(
+        State(s.state.clone()),
+        RawQuery(None),
+        keyed(KEY),
+        serde_json::json!({"name": "volume", "save_path": category_path}).to_string(),
+    )
+    .await;
+    assert!(response.status().is_success());
+    // Legacy torrent paths outside the configured roots and categories must
+    // neither trigger filesystem probes nor appear as unavailable volumes.
     for engine in s.state.engines.engines().iter() {
         for torrent in engine.manager.all() {
-            *torrent.save_path.write() = s.dir.clone();
+            *torrent.save_path.write() = s.dir.join("unregistered-torrent");
         }
     }
     let response = get_storage_volumes(State(s.state.clone()), RawQuery(None), keyed(KEY)).await;
@@ -1416,7 +1521,10 @@ async fn storage_volumes_include_hoard_and_deduplicate_filesystems() {
     assert_eq!(volumes.len(), 1);
     assert_eq!(volumes[0]["available"], true);
     assert!(volumes[0]["total"].as_u64().unwrap() > 0);
-    assert_eq!(volumes[0]["paths"], serde_json::json!([s.dir]));
+    assert_eq!(
+        volumes[0]["paths"],
+        serde_json::json!([s.dir, category_path])
+    );
     let response =
         get_storage_volumes(State(s.state.clone()), RawQuery(None), HeaderMap::new()).await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
@@ -1425,11 +1533,176 @@ async fn storage_volumes_include_hoard_and_deduplicate_filesystems() {
 #[test]
 fn unavailable_storage_path_is_not_replaced_by_parent_capacity() {
     let s = st("storage-offline");
-    let paths = [s.dir.join("missing/data")].into_iter().collect();
-    let volumes = storage_volume_figures(paths);
+    let paths: std::collections::BTreeSet<_> = [s.dir.join("missing/data")].into_iter().collect();
+    let readings = paths
+        .iter()
+        .map(|p: &std::path::PathBuf| (p.clone(), measure_storage_path(p)))
+        .collect();
+    let volumes = storage_volume_figures(readings, &paths, &Default::default());
     assert_eq!(volumes.len(), 1);
     assert_eq!(volumes[0]["available"], false);
     assert!(volumes[0].get("free").is_none());
+}
+
+#[tokio::test]
+async fn storage_volumes_skip_uncreated_categories_but_keep_missing_download_roots() {
+    let (s, _) = populated("storage-uncreated-category");
+    let missing_root = s.dir.join("offline-root");
+    let missing_category = s.dir.join("planned-category");
+    let mut cfg = (*s.state.cfg()).clone();
+    cfg.daemon.download_roots = vec![
+        s.dir.to_string_lossy().into_owned(),
+        missing_root.to_string_lossy().into_owned(),
+    ];
+    *s.state.config.write().unwrap() = Arc::new(cfg);
+    let response = category_create(
+        State(s.state.clone()),
+        RawQuery(None),
+        keyed(KEY),
+        serde_json::json!({"name":"planned", "mode":"hoard", "save_path":missing_category})
+            .to_string(),
+    )
+    .await;
+    assert!(response.status().is_success());
+    assert!(!missing_category.exists());
+    let body =
+        body_json(get_storage_volumes(State(s.state.clone()), RawQuery(None), keyed(KEY)).await)
+            .await;
+    let rows = body["volumes"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{body}");
+    assert!(!rows.iter().any(|r| r["paths"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(missing_category))));
+    let offline = rows.iter().find(|r| r["available"] == false).unwrap();
+    assert_eq!(offline["paths"], serde_json::json!([missing_root]));
+}
+
+#[tokio::test]
+async fn storage_volumes_merge_category_roles_on_the_same_filesystem() {
+    let (s, _) = populated("storage-category-roles");
+    let category_path = s.dir.join("shared-category");
+    std::fs::create_dir_all(&category_path).unwrap();
+    for (name, mode) in [("race-data", "race"), ("hoard-data", "hoard")] {
+        let response = category_create(
+            State(s.state.clone()),
+            RawQuery(None),
+            keyed(KEY),
+            serde_json::json!({"name":name, "mode":mode, "save_path":category_path}).to_string(),
+        )
+        .await;
+        assert!(response.status().is_success());
+    }
+    let body =
+        body_json(get_storage_volumes(State(s.state.clone()), RawQuery(None), keyed(KEY)).await)
+            .await;
+    let rows = body["volumes"].as_array().unwrap();
+    let volume = rows
+        .iter()
+        .find(|r| {
+            r["paths"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!(category_path))
+        })
+        .unwrap();
+    assert_eq!(volume["roles"], serde_json::json!(["hoard", "race"]));
+}
+
+#[tokio::test]
+async fn storage_volumes_bound_stuck_paths_and_share_pending_probes() {
+    let s = st("storage-stuck");
+    let stuck = s.dir.join("stuck");
+    let healthy = s.dir.join("healthy");
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let count = calls.clone();
+    let first = storage_probe_with(stuck.clone(), move |path| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        typhon_engine::torrent::volume::probe(path, move || {
+            wait.recv().unwrap();
+            StorageReading::Unavailable
+        })
+        .unwrap_or(StorageReading::Unavailable)
+    });
+    let second = storage_probe_with(stuck.clone(), |_| panic!("duplicate pending probe"));
+    let fast = storage_probe_with(healthy, |_| StorageReading::Available(42, (10, 100, 90)));
+    let started = std::time::Instant::now();
+    let (a, b, good) = tokio::join!(first, second, async {
+        let answer = fast.await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        answer
+    });
+    release.send(()).unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(matches!(a, StorageReading::Unavailable));
+    assert!(matches!(b, StorageReading::Unavailable));
+    assert!(matches!(good, StorageReading::Available(42, _)));
+    assert!(matches!(
+        storage_probe_with(stuck, |_| panic!("cache bypass")).await,
+        StorageReading::Unavailable
+    ));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn storage_volumes_do_not_collide_with_engine_probes_of_the_same_path() {
+    let s = st("storage-engine-probe");
+    let path = s.dir.clone();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let engine = tokio::task::spawn_blocking(move || {
+        typhon_engine::torrent::volume::probe(path, move || {
+            let _ = ready.send(());
+            let _ = wait.recv();
+            42
+        })
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), started)
+        .await
+        .unwrap()
+        .unwrap();
+    let measured = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        cached_storage_probe(s.dir.clone()),
+    )
+    .await;
+    release.send(()).unwrap();
+    assert!(
+        matches!(measured.unwrap(), StorageReading::Available(_, _)),
+        "an engine probe must not make the storage endpoint report an unavailable disk"
+    );
+    assert_eq!(
+        engine.await.unwrap(),
+        Some(42),
+        "the engine probe must also complete normally"
+    );
+}
+
+#[test]
+fn only_transmission_and_digits_names_an_unpacked_upload() {
+    for ok in ["transmission-1", "transmission-1765432100123456789"] {
+        assert!(super::is_upload_folder(ok), "{ok}");
+    }
+    for no in [
+        "my-config",
+        "transmission-daemon",
+        "transmission-",
+        "transmission-12a",
+        "transmission-1.zip",
+        "transmission-1.removing",
+        "Transmission-1",
+    ] {
+        assert!(!super::is_upload_folder(no), "{no}");
+    }
+}
+
+#[test]
+fn the_sweep_also_takes_a_removal_that_was_not_finished() {
+    assert!(super::is_upload_leftover("transmission-17.removing"));
+    assert!(super::is_upload_leftover("transmission-17"));
+    assert!(!super::is_upload_leftover("my-config.removing"));
+    assert!(!super::is_upload_leftover("transmission-daemon.removing"));
 }
 
 fn i2p_boundary_state(tag: &str) -> TestState {
