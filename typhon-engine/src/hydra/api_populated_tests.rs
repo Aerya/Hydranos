@@ -1885,7 +1885,18 @@ async fn i2p_boundary_health_reports_a_lost_sam_session() {
         serde_json::from_value(serde_json::json!({"i2p_sam":at.to_string()})).unwrap();
     cfg.i2p_session = Some(session.clone());
     assert!(engine.engine_config.set(cfg).is_ok());
+    let policy = crate::announce::policy::Policy {
+        proxy: session.proxy_url(),
+        ..Default::default()
+    };
+    let handle = Arc::new(std::sync::RwLock::new(Arc::new(policy)));
+    assert!(engine.announce_policy.set(handle.clone()).is_ok());
+    // Editing SAM on disk must not change the running engine's network.
+    crate::announce::refresh_policies(&crate::config::Config::default(), s.engines.engines());
+    let refreshed = handle.read().unwrap().clone();
+    assert!(refreshed.tracker_route_available());
     session.close();
+    assert!(!refreshed.tracker_route_available());
     let (_, health) = crate::obs::health(&s);
     let row = health["checks"]["engines"]
         .as_array()
@@ -2070,6 +2081,7 @@ async fn i2p_departure_is_not_cancelled_at_the_standard_twenty_second_budget() {
     let policy = crate::announce::policy::Policy {
         peer_id: "-HY0001-abcdefghijkl".into(),
         no_ipv6: true,
+        i2p_only: true,
         proxy: session.proxy_url(),
         ..Default::default()
     };

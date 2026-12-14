@@ -1594,9 +1594,10 @@ fn announce_policy(
     // three cannot leave by different doors.
     first.user_agent = engine_cfg.user_agent.clone();
     first.proxy = engine_cfg.http_proxy();
+    first.i2p_only = !engine_cfg.i2p_sam.is_empty();
     // Per engine, from its own section: one engine can keep
     // to HTTP trackers while another announces everywhere.
-    first.skip_udp = !session.udp_trackers() || !engine_cfg.i2p_sam.is_empty();
+    first.skip_udp = !session.udp_trackers() || first.i2p_only;
     first.device = session.bind_interface.trim().to_string();
     first.no_ipv6 = !session.enable_ipv6;
     first.registration_window =
@@ -1932,6 +1933,28 @@ mod network_wiring_tests {
     }
 
     const IH: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn i2p_announces_and_scrapes_require_a_live_sam_proxy() {
+        let s = session(r#"i2p_sam = "127.0.0.1:7656""#);
+        let mut policy = announce_policy(&Config::default(), &s, &cfg_of(&s));
+        let url = "https://tracker.invalid/announce";
+        let request = |p: &crate::announce::policy::Policy, event| {
+            crate::announce::policy::prepare(p, url, IH, 16171, 0, 0, 5, event, None, None)
+        };
+        for proxy in ["", "i2p://unavailable", "socks5h://127.0.0.1:12345"] {
+            policy.proxy = proxy.into();
+            for event in ["started", "", "completed", "stopped"] {
+                assert!(request(&policy, event).is_none());
+            }
+            assert!(crate::announce::scrape::target_for(&policy, url).is_none());
+        }
+        let standard = session("");
+        let mut direct = announce_policy(&Config::default(), &standard, &cfg_of(&standard));
+        direct.proxy.clear();
+        assert!(request(&direct, "started").is_some());
+        assert!(crate::announce::scrape::target_for(&direct, url).is_some());
+    }
 
     /// ⭐⭐ An announce goes through the engine's proxy, by NAME: socks5h, so
     /// the tracker's DNS is resolved at the proxy and nothing about it leaves

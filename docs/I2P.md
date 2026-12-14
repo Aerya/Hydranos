@@ -2,6 +2,8 @@
 
 Hydranos peut dédier un moteur Race ou Hoard à I2P. Le routeur I2P est externe : Hydranos se connecte à son pont SAM 3.1, sans installer ni configurer le routeur. Le support reste expérimental.
 
+Les annonces et les demandes de statistiques aux trackers nécessitent une session SAM active. Si le proxy manque ou si la session est interrompue, le moteur ignore ces requêtes sans utiliser de connexion directe ni le proxy défini dans l'environnement.
+
 ## Création
 
 Dans "Nœuds" > "Ajouter un moteur", choisir le rôle Race ou Hoard puis le réseau "I2P uniquement (SAM, expérimental)". Renseigner l'adresse IP et le port SAM, par exemple `127.0.0.1:7656`, puis redémarrer Hydranos. Le port du moteur reste un identifiant de configuration unique ; aucun port BitTorrent TCP/UDP n'est ouvert sur l'hôte pour ce moteur.
