@@ -9,7 +9,20 @@ aucune synchronisation. **Run workflow** permet aussi un lancement immédiat.
 La synchronisation utilise une fusion Git normale, sans reset ni push forcé.
 Les changements du fork sont conservés. Si l’amont est déjà inclus, le workflow
 termine sans commit ni construction d’image. Un conflit arrête le workflow et
-laisse la branche distante intacte ; il doit être résolu manuellement.
+laisse `main` intacte. Le workflow crée une branche `sync/conflict-<sha>` au
+commit d'origine et ouvre une PR en brouillon vers le fork. Elle mentionne
+@Aerya, liste les fichiers en conflit et renvoie à l'exécution en échec.
+Les exécutions suivantes réutilisent la PR ouverte sans modifier sa branche
+ni répéter la mention, même si le projet d'origine a avancé.
+
+Pour résoudre le conflit, fusionnez la branche `main` du fork dans la branche
+de la PR, corrigez les fichiers et poussez la résolution. Vérifiez les tests
+avant de sortir la PR du mode brouillon. Une erreur Git sans fichier en
+conflit ou un échec de tests ne déclenche aucune PR.
+
+Le dépôt doit autoriser la création de PR par GitHub Actions dans "Settings"
+→ "Actions" → "General" → "Workflow permissions". Le workflow demande
+`pull-requests: write` et ne valide aucune PR automatiquement.
 
 Avant de publier une fusion, le workflow exécute les tests Rust et JavaScript,
 le contrôle de formatage et les gardes de versions, de fuites et de références
