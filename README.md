@@ -9,6 +9,8 @@ Ce dépôt est un fork de [Hydranos de Kheopsian](https://github.com/Kheopsian/H
 - **Stockage dans le bandeau** — Consultez l'espace libre et le taux d'occupation de vos disques depuis tous les onglets. Dans "Config" → "Stockage", choisissez les volumes visibles et donnez-leur un nom. Ces préférences sont enregistrées dans le navigateur.
 - **Résumé des alertes trackers** — L'onglet "Trackers" distingue les problèmes de connexion des alertes qui demandent une intervention, comme une passkey refusée. Les compteurs indiquent le nombre de trackers distincts concernés et excluent les trackers masqués ou mis en sourdine.
 
+Les estimations DHT BEP 33 traitent les réponses à leur arrivée. Chaque requête attend son propre réveil, sans relancer les autres requêtes en attente.
+
 ## Contributions intégrées au projet d'origine
 
 - **[Moteurs I2P expérimentaux](docs/I2P.md)** — Un moteur Race ou Hoard peut utiliser un routeur I2P externe via SAM. Il suspend les annonces et les demandes de statistiques aux trackers si la session SAM est interrompue.
