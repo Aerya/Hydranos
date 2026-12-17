@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 
-use crate::platform::FileId;
+use crate::platform::{BlockSharing, FileId};
 
 /// What one torrent looks like once the catalogue has been counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -47,6 +47,15 @@ pub struct LinkFacts {
     /// Not one file could be stat'd. A seeding torrent in this state is
     /// announcing data it cannot serve.
     pub data_missing: bool,
+    /// Does any of the torrent's files share blocks with another file (a
+    /// reflink clone: `cp --reflink`, btrfs, XFS)? `None` is "cannot tell":
+    /// a filesystem that does not report it (ZFS, tmpfs, ...), a file not
+    /// measured, a measurement stored before this existed.
+    ///
+    /// ⚠️ A SEPARATE fact: `external_links` and `freeable_bytes` do not read
+    /// it. It says THAT blocks are shared, never with whom: a clone made
+    /// between our own cross-seeds reads as shared too.
+    pub shared_blocks: Option<bool>,
 }
 
 /// One torrent as this module needs it: its hash, and its files with their
@@ -103,7 +112,9 @@ pub fn compute<K: Hash + Eq>(entries: &[Entry<K>]) -> HashMap<String, LinkFacts>
             data_missing: true,
             ..Default::default()
         };
+        let mut sharing = Sharing::default();
         for (_, st) in files {
+            sharing.add(st.map(|s| s.sharing));
             let Some(st) = st else { continue };
             f.data_missing = false;
             f.link_count = f.link_count.max(st.links);
@@ -118,9 +129,52 @@ pub fn compute<K: Hash + Eq>(entries: &[Entry<K>]) -> HashMap<String, LinkFacts>
             let ext = if held > st.links { 1 } else { st.links - held };
             f.external_links = f.external_links.max(ext);
         }
+        f.shared_blocks = sharing.verdict();
         out.insert(hash.clone(), f);
     }
     out
+}
+
+/// The torrent-level answer to "do any of its files share blocks", built one
+/// file at a time. Yes as soon as one file says so; no only when EVERY file
+/// was measured and none shares; otherwise unknown.
+#[derive(Debug, Clone, Copy)]
+pub struct Sharing {
+    any_shared: bool,
+    all_clear: bool,
+    seen: bool,
+}
+
+impl Default for Sharing {
+    fn default() -> Self {
+        Sharing {
+            any_shared: false,
+            all_clear: true,
+            seen: false,
+        }
+    }
+}
+
+impl Sharing {
+    /// `None` is a file that could not be read.
+    pub fn add(&mut self, file: Option<BlockSharing>) {
+        self.seen = true;
+        match file {
+            Some(BlockSharing::Shared) => self.any_shared = true,
+            Some(BlockSharing::NotShared) => {}
+            _ => self.all_clear = false,
+        }
+    }
+
+    pub fn verdict(&self) -> Option<bool> {
+        if self.any_shared {
+            Some(true)
+        } else if self.seen && self.all_clear {
+            Some(false)
+        } else {
+            None
+        }
+    }
 }
 
 /// How many of each inode's names the catalogue holds, keyed by
@@ -158,6 +212,13 @@ pub struct DiskUsage {
     pub missing_files: u64,
     /// Torrents measured: the figures cover these and no others.
     pub torrents: u64,
+    /// Distinct files measured as sharing blocks with another file (clones).
+    /// Informational: `shared_bytes` and `external_links` do not read it.
+    pub cloned_files: u64,
+    /// Distinct files on a filesystem that cannot tell clones apart (ZFS,
+    /// tmpfs, ...): for those, clones are NOT measured. A UI can say
+    /// "clones not measurable on this filesystem" when this is non-zero.
+    pub clone_unmeasurable_files: u64,
 }
 
 /// Count the catalogue's space on disk from the same measurements `compute`
@@ -181,6 +242,11 @@ pub fn usage<K: Hash + Eq>(entries: &[Entry<K>]) -> DiskUsage {
                 continue;
             };
             out.data_bytes += st.size;
+            match st.sharing {
+                BlockSharing::Shared => out.cloned_files += 1,
+                BlockSharing::Unsupported => out.clone_unmeasurable_files += 1,
+                _ => {}
+            }
             // `names > links` is incoherent (see `compute`); like there, it
             // reads as "someone else may hold this".
             if st.links != names {
@@ -202,6 +268,8 @@ pub struct Cached {
     pub link_count: u64,
     /// When the files behind it were measured (unix seconds).
     pub measured_at: i64,
+    /// `LinkFacts::shared_blocks`.
+    pub shared_blocks: Option<bool>,
 }
 
 /// The catalogue's link answers, kept for the list.
@@ -275,9 +343,49 @@ pub fn guard(files: &[PathBuf], root: &Path, cached: &LinkFacts) -> Result<(), S
     guard_verdict(&fresh, cached)
 }
 
-/// Bytes one file takes in a stored measurement: a presence flag, then
-/// volume, index, links and size as little-endian u64.
+/// Do the files share blocks with another file, asked NOW (one FIEMAP pass per
+/// file). `None` when any of them cannot be measured.
+pub fn recheck_shared_blocks(files: &[PathBuf]) -> Option<bool> {
+    let mut buf = crate::platform::FiemapBuf::new();
+    let mut sharing = Sharing::default();
+    for p in files {
+        sharing.add(crate::platform::file_id_measured(p, &mut buf).map(|id| id.sharing));
+    }
+    sharing.verdict()
+}
+
+/// The guard of a deletion decided on `shared_blocks`: measure again, and
+/// refuse unless the files are PROVEN unshared. A clone made since the scan,
+/// or a filesystem that cannot say, both refuse.
+pub fn guard_shared_blocks(files: &[PathBuf]) -> Result<(), String> {
+    match recheck_shared_blocks(files) {
+        Some(false) => Ok(()),
+        Some(true) => Err("refused: the files now share blocks with another file (a clone)".into()),
+        None => Err("refused: cannot tell whether the files share blocks with another file".into()),
+    }
+}
+
+/// Bytes one file takes in a stored measurement: a presence flag (1 read, 0
+/// not), then volume, index, links and size as little-endian u64.
+///
+/// ⭐ The flag stays 0/1, exactly as it always was. A binary from before the
+/// clone measurement reads `c[0] == 1` and nothing else, so any other value
+/// there would read as an unreadable file -- `data_missing`, which a deletion
+/// rule can select on. The clone measurement therefore goes AFTER the records
+/// (see `pack`), in a tail that makes the blob's length one more than a
+/// multiple of this size: such a binary refuses the whole blob ("not
+/// measured", which matches no rule) instead of misreading a file.
 const PACKED_FILE: usize = 33;
+
+/// The last byte of a measured blob's tail. Anything else there is no blob.
+const TAIL_MARK: u8 = 0xA1;
+
+/// Files in a measured blob whose records and padding make `m` blocks of
+/// `PACKED_FILE` bytes: `n + ceil(n / 33) = m`. Unique when it exists (the
+/// left side grows with `n`), and `None` for a length no count produces.
+fn files_for_blocks(m: usize) -> Option<usize> {
+    (m.saturating_sub(m / 34 + 2)..=m).find(|&n| n >= 1 && n + n.div_ceil(PACKED_FILE) == m)
+}
 
 /// One torrent's measurement, in file order, as the store keeps it.
 ///
@@ -287,7 +395,18 @@ const PACKED_FILE: usize = 33;
 /// derived from the torrent's own metadata and its save path, the same way the
 /// measurement was taken, so a stored row is only valid against the save path
 /// it was measured under (the store keeps that beside it).
+///
+/// Layout: the `N` records of `PACKED_FILE` bytes, byte for byte what it
+/// always was. Only when at least one file was asked the clone question, a
+/// tail follows: one byte per file (0 not measured, 1 no shared block, 2
+/// shares blocks, 3 the filesystem cannot say), zero padding up to a multiple
+/// of `PACKED_FILE`, then `TAIL_MARK`. Total length: `33 * (N + ceil(N / 33))
+/// + 1`, never a multiple of 33.
 pub fn pack(stats: &[Option<FileId>]) -> Vec<u8> {
+    let measured = stats
+        .iter()
+        .flatten()
+        .any(|id| id.sharing != BlockSharing::Unmeasured);
     let mut out = Vec::with_capacity(stats.len() * PACKED_FILE);
     for st in stats {
         match st {
@@ -300,27 +419,58 @@ pub fn pack(stats: &[Option<FileId>]) -> Vec<u8> {
             None => out.extend_from_slice(&[0u8; PACKED_FILE]),
         }
     }
+    if measured {
+        let tail_at = out.len();
+        out.extend(stats.iter().map(|st| match st.map(|id| id.sharing) {
+            Some(BlockSharing::NotShared) => 1,
+            Some(BlockSharing::Shared) => 2,
+            Some(BlockSharing::Unsupported) => 3,
+            _ => 0,
+        }));
+        out.resize(tail_at + stats.len().div_ceil(PACKED_FILE) * PACKED_FILE, 0);
+        out.push(TAIL_MARK);
+    }
     out
 }
 
 /// The reverse of `pack`. `None` for a blob that is not a whole number of
-/// files: a truncated measurement is treated as no measurement, never as a
-/// shorter torrent whose missing tail would read as "no names of ours".
+/// files, with or without its tail: a truncated measurement is treated as no
+/// measurement, never as a shorter torrent whose missing tail would read as
+/// "no names of ours". A record whose flag is not 1 reads as a file that could
+/// not be read, as it always did. A blob written before the clone measurement
+/// has no tail: every file reads `Unmeasured`.
 pub fn unpack(blob: &[u8]) -> Option<Vec<Option<FileId>>> {
-    if !blob.len().is_multiple_of(PACKED_FILE) {
-        return None;
-    }
+    let (records, tail) = match blob.len() % PACKED_FILE {
+        0 => (blob, None),
+        1 => {
+            let files = files_for_blocks((blob.len() - 1) / PACKED_FILE)?;
+            let (records, tail) = blob.split_at(files * PACKED_FILE);
+            if tail.last() != Some(&TAIL_MARK) || tail[..files].iter().any(|&b| b > 3) {
+                return None;
+            }
+            (records, Some(tail))
+        }
+        _ => return None,
+    };
     let word = |c: &[u8], i: usize| u64::from_le_bytes(c[1 + i * 8..9 + i * 8].try_into().unwrap());
     Some(
-        blob.as_chunks::<PACKED_FILE>()
+        records
+            .as_chunks::<PACKED_FILE>()
             .0
             .iter()
-            .map(|c| {
+            .enumerate()
+            .map(|(i, c)| {
                 (c[0] == 1).then(|| FileId {
                     volume: word(c, 0),
                     index: word(c, 1),
                     links: word(c, 2),
                     size: word(c, 3),
+                    sharing: match tail.map_or(0, |t| t[i]) {
+                        1 => BlockSharing::NotShared,
+                        2 => BlockSharing::Shared,
+                        3 => BlockSharing::Unsupported,
+                        _ => BlockSharing::Unmeasured,
+                    },
                 })
             })
             .collect(),
@@ -412,6 +562,7 @@ mod tests {
             index,
             links,
             size,
+            sharing: Default::default(),
         })
     }
     fn e(hash: &str, files: &[(&str, Option<FileId>)]) -> Entry {
@@ -513,6 +664,7 @@ mod tests {
                 index: 7,
                 links: 1,
                 size: 100,
+                sharing: Default::default(),
             })
         };
         let got = usage(&[e("a", &[("/a/f", on(1))]), e("b", &[("/b/f", on(2))])]);
@@ -577,6 +729,7 @@ mod tests {
             link_count: links,
             freeable_bytes: 0,
             data_missing: false,
+            shared_blocks: None,
         }
     }
 
@@ -665,6 +818,7 @@ mod tests {
             link_count: 1,
             freeable_bytes: 10,
             data_missing: false,
+            shared_blocks: None,
         };
         let files = vec![a.clone()];
         assert_eq!(recheck(&files, &cached).external_links, 0);
@@ -736,6 +890,293 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         assert!(r.is_ok());
     }
+
+    fn with_sharing(index: u64, links: u64, size: u64, sharing: BlockSharing) -> Option<FileId> {
+        st(index, links, size).map(|f| FileId { sharing, ..f })
+    }
+
+    fn one(sharing: BlockSharing) -> Option<bool> {
+        compute(&[e("t", &[("/t/a", with_sharing(1, 1, 10, sharing))])])["t"].shared_blocks
+    }
+
+    /// The fact itself: yes, no, or cannot tell.
+    #[test]
+    fn reflink_fact_is_yes_no_or_unknown() {
+        assert_eq!(one(BlockSharing::Shared), Some(true));
+        assert_eq!(one(BlockSharing::NotShared), Some(false));
+        assert_eq!(one(BlockSharing::Unsupported), None, "ZFS: unknown");
+        assert_eq!(one(BlockSharing::Unmeasured), None, "old blob: unknown");
+        let none = compute(&[e("t", &[])]);
+        assert_eq!(none["t"].shared_blocks, None, "no file, nothing known");
+    }
+
+    /// One clone says yes whatever the others say; "no" needs EVERY file
+    /// measured and unshared.
+    #[test]
+    fn reflink_fact_over_several_files() {
+        let of = |a, b| {
+            compute(&[e(
+                "t",
+                &[
+                    ("/t/1", with_sharing(1, 1, 10, a)),
+                    ("/t/2", with_sharing(2, 1, 10, b)),
+                ],
+            )])["t"]
+                .shared_blocks
+        };
+        use BlockSharing::*;
+        assert_eq!(of(NotShared, Shared), Some(true));
+        assert_eq!(of(Unsupported, Shared), Some(true));
+        assert_eq!(of(NotShared, NotShared), Some(false));
+        assert_eq!(of(NotShared, Unsupported), None, "one unknown file");
+        let missing = compute(&[e(
+            "t",
+            &[("/t/1", with_sharing(1, 1, 10, NotShared)), ("/t/2", None)],
+        )]);
+        assert_eq!(missing["t"].shared_blocks, None, "one unreadable file");
+    }
+
+    /// The numbers a rule on `external_links` reads do not move for a clone:
+    /// the new fact is its own condition, and nothing else changes.
+    #[test]
+    fn reflink_leaves_the_existing_numbers_exactly_as_they_were() {
+        let table = |s| {
+            vec![
+                e("A", &[("/t/A", with_sharing(1, 2, 1000, s))]),
+                e("C", &[("/t/C", with_sharing(3, 2, 1000, s))]),
+                e("Cx", &[("/x/C", with_sharing(3, 2, 1000, s))]),
+                e("D", &[("/t/D", with_sharing(4, 1, 1000, s))]),
+            ]
+        };
+        let strip = |mut m: HashMap<String, LinkFacts>| {
+            m.values_mut().for_each(|f| f.shared_blocks = None);
+            m
+        };
+        let before = compute(&table(BlockSharing::Unmeasured));
+        for s in [
+            BlockSharing::Unsupported,
+            BlockSharing::NotShared,
+            BlockSharing::Shared,
+        ] {
+            assert_eq!(strip(compute(&table(s))), before, "{s:?}");
+        }
+        assert_eq!(before["D"].external_links, 0);
+        assert_eq!(before["D"].freeable_bytes, 1000);
+        let shared = compute(&table(BlockSharing::Shared));
+        assert_eq!(
+            shared["D"].external_links, 0,
+            "a clone is not an external name"
+        );
+        assert_eq!(shared["D"].freeable_bytes, 1000);
+        assert_eq!(
+            usage(&table(BlockSharing::Shared)),
+            DiskUsage {
+                cloned_files: 3,
+                ..usage(&table(BlockSharing::Unmeasured))
+            },
+            "only the clone counter moves"
+        );
+    }
+
+    #[test]
+    fn reflink_usage_counts_cloned_and_unmeasurable_files() {
+        let got = usage(&[
+            e(
+                "a",
+                &[("/t/a", with_sharing(1, 1, 100, BlockSharing::Shared))],
+            ),
+            e(
+                "b",
+                &[("/t/b", with_sharing(2, 1, 100, BlockSharing::Unsupported))],
+            ),
+            e(
+                "b2",
+                &[("/t/b", with_sharing(2, 1, 100, BlockSharing::Unsupported))],
+            ),
+            e(
+                "c",
+                &[("/t/c", with_sharing(3, 1, 100, BlockSharing::NotShared))],
+            ),
+        ]);
+        assert_eq!(got.cloned_files, 1);
+        assert_eq!(got.clone_unmeasurable_files, 1, "one file, two torrents");
+        assert_eq!(got.shared_bytes, 0, "unchanged: names only");
+    }
+
+    /// A blob written before the clone check: flag 1 on every present file.
+    #[test]
+    fn reflink_old_blob_reads_as_not_measured() {
+        let mut old = Vec::new();
+        for (flag, idx) in [(1u8, 7u64), (0u8, 0u64)] {
+            old.push(flag);
+            for v in [u64::from(flag), idx, 2, 4096] {
+                old.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let got = unpack(&old).expect("an old blob still reads");
+        assert_eq!(got[0].map(|f| f.sharing), Some(BlockSharing::Unmeasured));
+        assert_eq!(got[0].map(|f| f.index), Some(7));
+        assert_eq!(got[1], None);
+        let facts = compute(&[("t".into(), vec![(PathBuf::from("/t/a"), got[0])])]);
+        assert_eq!(facts["t"].external_links, 1, "nlink 2, one name ours");
+        assert_eq!(facts["t"].shared_blocks, None, "not measured");
+    }
+
+    #[test]
+    fn reflink_every_sharing_value_survives_the_store() {
+        let stats: Vec<_> = [
+            BlockSharing::Unmeasured,
+            BlockSharing::NotShared,
+            BlockSharing::Shared,
+            BlockSharing::Unsupported,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| with_sharing(i as u64 + 1, 1, 5, s))
+        .collect();
+        assert_eq!(unpack(&pack(&stats)), Some(stats.clone()));
+        // A file that could not be read has no sharing to carry.
+        let mixed = vec![None, with_sharing(2, 1, 5, BlockSharing::Shared), None];
+        assert_eq!(unpack(&pack(&mixed)), Some(mixed));
+        // A tail that is not ours (unknown code, wrong end marker) is a blob
+        // that cannot be read at all, not a file read as unreadable.
+        let mut bad = pack(&stats);
+        bad[stats.len() * PACKED_FILE] = 9;
+        assert_eq!(unpack(&bad), None, "unknown sharing code");
+        let mut bad = pack(&stats);
+        *bad.last_mut().unwrap() = 0;
+        assert_eq!(unpack(&bad), None, "unknown tail marker");
+    }
+
+    /// `unpack` as it was in 4d7583625 (before the clone measurement): a flag
+    /// byte of exactly 1 is a file, anything else reads as an unreadable
+    /// file, and a blob that is not a whole number of 33-byte records is
+    /// refused whole. Kept to prove what a binary from before does with a
+    /// blob written by this one.
+    #[allow(clippy::type_complexity)]
+    fn unpack_before_clones(blob: &[u8]) -> Option<Vec<Option<(u64, u64, u64, u64)>>> {
+        if !blob.len().is_multiple_of(33) {
+            return None;
+        }
+        let word =
+            |c: &[u8], i: usize| u64::from_le_bytes(c[1 + i * 8..9 + i * 8].try_into().unwrap());
+        Some(
+            blob.as_chunks::<33>()
+                .0
+                .iter()
+                .map(|c| (c[0] == 1).then(|| (word(c, 0), word(c, 1), word(c, 2), word(c, 3))))
+                .collect(),
+        )
+    }
+
+    /// `pack` as it was in 4d7583625.
+    fn pack_before_clones(stats: &[Option<FileId>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for st in stats {
+            match st {
+                Some(id) => {
+                    out.push(1);
+                    for v in [id.volume, id.index, id.links, id.size] {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                None => out.extend_from_slice(&[0u8; 33]),
+            }
+        }
+        out
+    }
+
+    /// ⭐ A binary from before this change reads the blobs this one writes.
+    /// It must never read a file as MISSING (`data_missing` is a field a
+    /// deletion rule can use): it has to refuse the whole blob, which reads as
+    /// "not measured" and matches nothing.
+    #[test]
+    fn reflink_an_older_binary_refuses_a_measured_blob_and_never_loses_a_file() {
+        for n in 0..=200usize {
+            let stats: Vec<_> = (0..n)
+                .map(|i| {
+                    let s = [
+                        BlockSharing::Shared,
+                        BlockSharing::NotShared,
+                        BlockSharing::Unsupported,
+                    ][i % 3];
+                    with_sharing(i as u64 + 1, 1 + (i as u64 % 3), 10, s)
+                })
+                .collect();
+            let blob = pack(&stats);
+            if n == 0 {
+                assert!(blob.is_empty(), "nothing to measure, nothing written");
+                continue;
+            }
+            assert_ne!(blob.len() % PACKED_FILE, 0, "n = {n}");
+            assert_eq!(
+                unpack_before_clones(&blob),
+                None,
+                "n = {n}: an old binary refuses the blob whole"
+            );
+            assert_eq!(unpack(&blob), Some(stats), "n = {n}: and this one reads it");
+        }
+    }
+
+    /// A blob nobody asked clone questions of is, byte for byte, what it
+    /// always was: the same bytes for old binaries, the same bytes read back.
+    #[test]
+    fn reflink_a_blob_without_a_measurement_is_the_old_format_byte_for_byte() {
+        for n in 0..=70usize {
+            let stats: Vec<_> = (0..n)
+                .map(|i| {
+                    if i % 4 == 3 {
+                        None
+                    } else {
+                        st(i as u64 + 1, 1 + (i as u64 % 2), 100 + i as u64)
+                    }
+                })
+                .collect();
+            let blob = pack(&stats);
+            assert_eq!(blob, pack_before_clones(&stats), "n = {n}");
+            assert_eq!(blob.len(), n * PACKED_FILE);
+            assert_eq!(unpack(&blob), Some(stats.clone()), "n = {n}");
+            let old = unpack_before_clones(&blob).unwrap();
+            assert_eq!(old.len(), n);
+        }
+    }
+
+    /// The length alone says how many files a measured blob holds, for every
+    /// count; a length that no count produces is no blob.
+    #[test]
+    fn reflink_the_tail_length_says_the_file_count_without_ambiguity() {
+        let mut seen = std::collections::HashMap::new();
+        for n in 1..=3000usize {
+            let blob = pack(&vec![with_sharing(1, 1, 1, BlockSharing::Shared); n]);
+            assert_eq!(blob.len() % PACKED_FILE, 1, "n = {n}");
+            assert_eq!(seen.insert(blob.len(), n), None, "n = {n}: length reused");
+            assert_eq!(unpack(&blob).map(|v| v.len()), Some(n), "n = {n}");
+        }
+        for len in (0..seen.keys().max().copied().unwrap()).filter(|l| l % 33 == 1) {
+            if !seen.contains_key(&len) {
+                assert_eq!(unpack(&vec![1u8; len]), None, "len {len} is no count");
+            }
+        }
+    }
+
+    /// The deletion guard of a `shared_blocks` rule, on this machine's temp
+    /// filesystem: whatever it is, it must never let a file through unless it
+    /// was PROVEN unshared (on tmpfs/ZFS nothing is, so it refuses).
+    #[test]
+    fn reflink_guard_refuses_what_it_cannot_prove() {
+        let dir = std::env::temp_dir().join(format!("hydranos-rbguard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.bin");
+        std::fs::write(&a, b"0123456789").unwrap();
+        let verdict = recheck_shared_blocks(std::slice::from_ref(&a));
+        let guarded = guard_shared_blocks(&[a]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(guarded.is_ok(), verdict == Some(false));
+        assert!(guard_shared_blocks(&[]).is_err(), "nothing measured");
+        assert!(
+            guard_shared_blocks(&[std::path::PathBuf::from("/nonexistent-reflink-x")]).is_err()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -747,6 +1188,7 @@ mod payload_sharing_tests {
             index,
             links: 2,
             size: 10,
+            sharing: Default::default(),
         })])
     }
     #[test]

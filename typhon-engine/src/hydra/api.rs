@@ -1310,6 +1310,32 @@ pub(crate) async fn handoff_watch_once(state: &AppState) -> usize {
         match crate::nodes::remote_progress(&node.url, &node.api_key, &job.info_hash, &engine).await
         {
             Ok(Some(progress)) if progress >= 1.0 => {
+                // A report of 100 % is the node's word. The local copy goes
+                // only once the node has PROVEN it reads the same bytes.
+                match prove_remote_copy(state, &node, &job.info_hash).await {
+                    HandoffProof::Proven => {}
+                    HandoffProof::Retry(why) => {
+                        tracing::warn!(hash = %job.info_hash, node = %node_name, why = %why, "handoff: the node reports a full copy but has not proven it; the local copy is kept, asked again next pass");
+                        let _ = state
+                            .store
+                            .lock()
+                            .unwrap()
+                            .job_progress(&job.id, job.total_bytes);
+                        fail_if_past_deadline(state, &job, &node_name, deadline);
+                        continue;
+                    }
+                    HandoffProof::Refuted(why) => {
+                        let settled = state.store.lock().unwrap().settle_waiting_job(
+                            &job.id,
+                            "failed",
+                            &format!("{why}; the local copy is kept"),
+                        );
+                        if settled {
+                            tracing::warn!(hash = %job.info_hash, node = %node_name, why = %why, "handoff: the node's proof failed; the local copy is kept");
+                        }
+                        continue;
+                    }
+                }
                 let settled = state
                     .store
                     .lock()
@@ -1339,22 +1365,194 @@ pub(crate) async fn handoff_watch_once(state: &AppState) -> usize {
             }
             Ok(None) | Err(_) => {}
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        if now >= deadline {
-            let settled = state.store.lock().unwrap().settle_waiting_job(
-                &job.id,
-                "failed",
-                "the node did not report a full copy within 6 hours; the local copy is kept",
-            );
-            if settled {
-                tracing::warn!(hash = %job.info_hash, node = %node_name, "handoff not confirmed in time; the local copy is kept");
-            }
-        }
+        fail_if_past_deadline(state, &job, &node_name, deadline);
     }
     dropped
+}
+
+/// A waiting handoff with no verdict this pass: past its deadline, it ends as
+/// failed, the local copy kept.
+fn fail_if_past_deadline(
+    state: &AppState,
+    job: &crate::store::Job,
+    node_name: &str,
+    deadline: i64,
+) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if now >= deadline {
+        let settled = state.store.lock().unwrap().settle_waiting_job(
+            &job.id,
+            "failed",
+            "the node did not report and prove a full copy within 6 hours; the local copy is kept",
+        );
+        if settled {
+            tracing::warn!(hash = %job.info_hash, node = %node_name, "handoff not confirmed in time; the local copy is kept");
+        }
+    }
+}
+
+/// What a node's proof of possession came to.
+#[derive(Debug)]
+enum HandoffProof {
+    /// Every piece asked for matched the local copy.
+    Proven,
+    /// No verdict (unreachable, a node without the route, a piece it does
+    /// not hold yet, a local read that failed): asked again next pass.
+    Retry(String),
+    /// A verdict against: a digest that does not match, or a local copy that
+    /// cannot serve as the reference. The move ends.
+    Refuted(String),
+}
+
+/// Ask the node to prove it holds the torrent: a few pieces at random (the
+/// last one always), a fresh nonce, `SHA-256(nonce || piece)` from the node
+/// compared with the same digest of the LOCAL copy, read from disk.
+async fn prove_remote_copy(
+    state: &AppState,
+    node: &crate::store::Node,
+    info_hash: &str,
+) -> HandoffProof {
+    let Some((_, local)) = find_torrent(state, info_hash) else {
+        return HandoffProof::Refuted(
+            "the local copy is no longer here to check the node's against".into(),
+        );
+    };
+    let (pieces, nonce) = {
+        let mut rng = rand::thread_rng();
+        let pieces = crate::nodes::pick_proof_pieces(
+            local.meta.num_pieces(),
+            local.meta.piece_length as u64,
+            &mut rng,
+        );
+        let nonce: [u8; crate::nodes::PROOF_NONCE_MIN] = rand::Rng::gen(&mut rng);
+        (pieces, nonce)
+    };
+    if pieces.is_empty() {
+        return HandoffProof::Refuted("the local copy has no pieces to check".into());
+    }
+    let answer = match crate::nodes::prove_pieces(
+        &node.url,
+        &node.api_key,
+        info_hash,
+        &pieces,
+        &nonce,
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err(why) => return HandoffProof::Retry(why),
+    };
+    for &i in &pieces {
+        let theirs = match answer.get(&i) {
+            Some(Ok(d)) => d,
+            Some(Err(why)) => {
+                return HandoffProof::Retry(format!("the node does not hold piece {i} ({why})"))
+            }
+            None => return HandoffProof::Retry(format!("the node's proof left out piece {i}")),
+        };
+        let ours = match typhon_engine::disk::read_verified_piece(&local, i).await {
+            Ok(data) => crate::nodes::proof_digest(&nonce, &data),
+            Err(typhon_engine::disk::PieceRead::Unreadable(_)) => {
+                return HandoffProof::Retry(format!("piece {i} of the local copy could not be read"))
+            }
+            Err(_) => {
+                return HandoffProof::Refuted(format!(
+                    "piece {i} of the local copy is missing or damaged, so the node's copy cannot be checked against it"
+                ))
+            }
+        };
+        if !theirs.eq_ignore_ascii_case(&ours) {
+            return HandoffProof::Refuted(format!(
+                "the node's proof for piece {i} does not match the local data"
+            ));
+        }
+    }
+    HandoffProof::Proven
+}
+
+/// Prove this node holds a torrent's data: `POST /api/torrents/:info_hash/proof`
+/// with `{"nonce": "<hex>", "pieces": [i, ...]}`.
+///
+/// Each piece is read from DISK (read cache bypassed), checked against its
+/// hash from the metainfo, and answered as `SHA-256(nonce || piece)`; one
+/// missing or failing its hash is answered with an `error` and no digest. The
+/// nonce is the asker's, fresh each time, so no answer can be reused.
+async fn post_torrent_proof(
+    State(state): State<AppState>,
+    Path(info_hash): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let query = query.unwrap_or_default();
+    guard!(state, headers, query);
+    let bad = |why: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": why })),
+        )
+            .into_response()
+    };
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    let nonce = v
+        .get("nonce")
+        .and_then(|x| x.as_str())
+        .and_then(crate::nodes::unhex);
+    let Some(nonce) = nonce.filter(|n| {
+        (crate::nodes::PROOF_NONCE_MIN..=crate::nodes::PROOF_NONCE_MAX).contains(&n.len())
+    }) else {
+        return bad("nonce must be 16 to 64 bytes of hex");
+    };
+    let Some(list) = v.get("pieces").and_then(|x| x.as_array()) else {
+        return bad("pieces must be a list of piece indices");
+    };
+    if list.is_empty() || list.len() > crate::nodes::PROOF_MAX_PIECES {
+        return bad("pieces must name 1 to 16 pieces");
+    }
+    let mut pieces = Vec::with_capacity(list.len());
+    for p in list {
+        let Some(i) = p.as_u64().and_then(|x| u32::try_from(x).ok()) else {
+            return bad("pieces must be a list of piece indices");
+        };
+        if !pieces.contains(&i) {
+            pieces.push(i);
+        }
+    }
+    let Some((_, t)) = find_torrent(&state, &info_hash) else {
+        return not_found();
+    };
+    let n = t.meta.num_pieces();
+    if pieces.iter().any(|&i| i >= n) {
+        return bad("a piece index is past the end of the torrent");
+    }
+    let bytes: u64 = pieces.iter().map(|&i| t.meta.piece_size(i) as u64).sum();
+    if bytes > crate::nodes::PROOF_MAX_BYTES {
+        return bad("too many bytes asked for in one proof");
+    }
+    let mut rows = Vec::with_capacity(pieces.len());
+    for i in pieces {
+        // One piece at a time: memory holds one piece, never the whole ask.
+        let row = match typhon_engine::disk::read_verified_piece(&t, i).await {
+            Ok(data) => serde_json::json!({
+                "index": i,
+                "sha256": crate::nodes::proof_digest(&nonce, &data),
+            }),
+            Err(why) => serde_json::json!({
+                "index": i,
+                "error": match why {
+                    typhon_engine::disk::PieceRead::Checked(_) => "mismatch",
+                    typhon_engine::disk::PieceRead::Absent => "absent",
+                    typhon_engine::disk::PieceRead::Unreadable(_) => "unreadable",
+                },
+            }),
+        };
+        rows.push(row);
+    }
+    Json(serde_json::json!({ "info_hash": info_hash.to_lowercase(), "pieces": rows }))
+        .into_response()
 }
 
 /// The checks a node name passes, wherever it is set.
@@ -4619,6 +4817,8 @@ fn enforce_error_class(
 const NUMERIC_ROW_FIELDS: &[&str] = &[
     "swarm_seeds",
     "swarm_leechers",
+    "dht_swarm_seeds",
+    "dht_swarm_leechers",
     "progress",
     "total_download",
     "total_upload",
@@ -7456,6 +7656,8 @@ fn status_payload(state: &AppState) -> serde_json::Value {
             "shared_bytes": disk.map(|d| d.0.shared_bytes),
             "missing_files": disk.map(|d| d.0.missing_files),
             "measured_torrents": disk.map(|d| d.0.torrents),
+            "cloned_files": disk.map(|d| d.0.cloned_files),
+            "clone_unmeasurable_files": disk.map(|d| d.0.clone_unmeasurable_files),
             "measured_at": disk.map(|d| d.1),
         },
         // Process-wide peer counters. These live in atomics that only
@@ -14010,6 +14212,12 @@ fn detail_payload(
     let ratio = row.get("ratio").and_then(|v| v.as_f64()).unwrap_or(0.0);
 
     let (pieces_have, pieces_total) = typhon_engine::rpc::dispatch::pieces_held(torrent);
+    // The same averages as the qBittorrent properties: lifetime upload over the
+    // time since added, download over the time until completion. They were a
+    // constant 0 here, a leftover of 3.x.
+    let added = i(&row, "added_time");
+    let now = now_secs();
+    let dl_end = crate::row::download_end(added, i(&row, "completed_time"), now);
 
     serde_json::json!({
         // 0, not the engine's real figure: 3.x fills this from its IPC status,
@@ -14017,9 +14225,9 @@ fn detail_payload(
         // true value would be an improvement AND a difference -- one to make on
         // purpose later, not here.
         "active_time": 0,
-        "added_time": i(&row, "added_time"),
-        "avg_download_rate": 0,
-        "avg_upload_rate": 0,
+        "added_time": added,
+        "avg_download_rate": crate::row::average_rate(total_download, added, dl_end),
+        "avg_upload_rate": crate::row::average_rate(total_upload, added, now),
         "category": row.get("category").cloned().unwrap_or_else(|| "".into()),
         "completed_time": i(&row, "completed_time"),
         "connections_limit": 0,
@@ -14067,6 +14275,16 @@ fn detail_payload(
         "state": row.get("state").cloned().unwrap_or_else(|| "".into()),
         "swarm_leechers": i(&row, "swarm_leechers"),
         "swarm_seeds": i(&row, "swarm_seeds"),
+        // The DHT's estimate of the swarm (BEP 33), for display only: its own
+        // fields, never folded into the tracker figures above. null when the
+        // engine has no fresh estimate (no DHT, a private torrent, none yet).
+        "dht_swarm_seeds": row.get("dht_swarm_seeds").cloned().unwrap_or(serde_json::Value::Null),
+        "dht_swarm_leechers": row.get("dht_swarm_leechers").cloned().unwrap_or(serde_json::Value::Null),
+        // The estimate is a floor ("at least") when a filter is full.
+        "dht_swarm_saturated": row.get("dht_swarm_saturated").cloned().unwrap_or(serde_json::Value::Bool(false)),
+        // A tracker has answered with a count: swarm_seeds / swarm_leechers
+        // above are then a measure, 0 included, and not "nobody asked".
+        "swarm_counted": torrent.scrape_known.load(std::sync::atomic::Ordering::Relaxed),
         "torrent_error": row.get("torrent_error").cloned().unwrap_or(serde_json::Value::Bool(false)),
         // The panel prints it under the error badge; without it every error
         // read "unknown error", the path that would fix it included.
@@ -15232,14 +15450,82 @@ pub(crate) fn remove_one_torrent(
     want: &str,
     delete_files: bool,
 ) -> Result<usize, String> {
-    remove_one_torrent_timed(
-        state,
-        hash,
-        sessions,
-        want,
-        delete_files,
-        DeleteTimings::start(),
-    )
+    remove_one_torrent_outcome(state, hash, sessions, want, delete_files).map(|o| o.dropped)
+}
+
+/// `remove_one_torrent`, answering also which files a delete with files kept
+/// because they lie outside the download roots: the race drain counts no byte
+/// of them as freed, a workflow says so in its activity.
+pub(crate) fn remove_one_torrent_outcome(
+    state: &AppState,
+    hash: &str,
+    sessions: &[String],
+    want: &str,
+    delete_files: bool,
+) -> Result<RemoveOutcome, String> {
+    let mut tm = DeleteTimings::start();
+    let r = remove_one_inner(state, hash, sessions, want, delete_files, &mut tm);
+    tm.report(hash);
+    r
+}
+
+/// Why a delete with files left files on disk that the torrent names: the
+/// line in the log and the detail in a workflow's activity. No path.
+pub(crate) const KEPT_OUTSIDE_ROOTS: &str = "files kept on disk: they lie outside [daemon] \
+download_roots or in the daemon's own folders";
+
+/// What a removal did, besides dropping the torrent.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RemoveOutcome {
+    /// How many copies were dropped.
+    pub(crate) dropped: usize,
+    /// Files a delete with files kept because they are not under the
+    /// download roots, and their declared size.
+    pub(crate) kept_outside: usize,
+    pub(crate) kept_outside_bytes: u64,
+}
+
+/// The files of `t` that a delete with files must leave on disk because they
+/// do not lie under the download roots, with their declared size.
+///
+/// The same rule as every path a caller names (`pathroots::within_roots`):
+/// under `[daemon] download_roots`, or with none, outside the daemon's own
+/// folders. A save path is judged when it is set, but a torrent may have been
+/// given its own before the roots existed, so a delete judges again.
+///
+/// Each file by the folder that holds it, resolved, plus its name, the file
+/// itself not followed: deleting a link removes the link and never its
+/// target, so a link under the roots goes wherever it points, while a linked
+/// folder is judged by where it leads. Only files that exist are judged.
+fn files_outside_roots(
+    state: &AppState,
+    t: &typhon_engine::torrent::meta::TorrentState,
+) -> (std::collections::HashSet<std::path::PathBuf>, u64) {
+    let mut kept = std::collections::HashSet::new();
+    let mut bytes = 0u64;
+    #[cfg(test)]
+    if state.boot_roots.lenient_saves && state.boot_roots.explicit().is_empty() {
+        return (kept, bytes);
+    }
+    let root = t.save_path.read().clone();
+    let mut folders: std::collections::HashMap<std::path::PathBuf, bool> = Default::default();
+    for (i, f) in t.meta.files.iter().enumerate() {
+        let path = t.meta.disk_path(&root, i);
+        if std::fs::symlink_metadata(&path).is_err() {
+            continue;
+        }
+        let allowed = match (path.parent(), path.file_name()) {
+            (Some(dir), Some(_)) => *folders.entry(dir.to_path_buf()).or_insert_with(|| {
+                crate::pathroots::within_roots(state, &dir.to_string_lossy()).is_ok()
+            }),
+            _ => false,
+        };
+        if !allowed {
+            bytes += f.length;
+            kept.insert(path);
+        }
+    }
+    (kept, bytes)
 }
 
 /// `remove_one_torrent`, continuing a `DeleteTimings` the caller started, so
@@ -15254,7 +15540,7 @@ pub(crate) fn remove_one_torrent_timed(
 ) -> Result<usize, String> {
     let r = remove_one_inner(state, hash, sessions, want, delete_files, &mut tm);
     tm.report(hash);
-    r
+    r.map(|o| o.dropped)
 }
 
 fn remove_one_inner(
@@ -15264,12 +15550,12 @@ fn remove_one_inner(
     want: &str,
     delete_files: bool,
     tm: &mut DeleteTimings,
-) -> Result<usize, String> {
+) -> Result<RemoveOutcome, String> {
     use std::time::Instant;
     // The engine first: dropping the store row alone leaves a torrent that
     // still seeds, still announces, and comes back at the next restart from the
     // engine's own state -- present to the network, invisible to the interface.
-    let mut dropped = 0usize;
+    let mut out = RemoveOutcome::default();
     // The first thing the store refused: the engines have let go by then, so
     // the rest of the copies still go, and the answer says what did not.
     let mut refused: Option<String> = None;
@@ -15293,10 +15579,20 @@ fn remove_one_inner(
         // payloads, and "files go with the last copy" kept the race one for a
         // hoard copy that never read it -- 58 of the 62 orphans /race gathered
         // on 2026-10-06.
+        //
+        // And only files under the download roots go at all.
         let spare = if keep {
             Default::default()
         } else {
-            crate::jobsrun::files_read_by_others(state, &torrent)
+            let mut spare = crate::jobsrun::files_read_by_others(state, &torrent);
+            let (outside, bytes) = files_outside_roots(state, &torrent);
+            if !outside.is_empty() {
+                tracing::warn!(hash = %hash, session, kept = outside.len(), "{KEPT_OUTSIDE_ROOTS}");
+                out.kept_outside += outside.len();
+                out.kept_outside_bytes += bytes;
+                spare.extend(outside);
+            }
+            spare
         };
         // Before the engine lets go: the departure needs the torrent's own
         // book and counters, and nothing else would tell the trackers.
@@ -15327,7 +15623,7 @@ fn remove_one_inner(
         tm.absorb_total += stage.elapsed();
         tm.absorb_wait += w;
         tm.absorb_hold += h;
-        dropped += 1;
+        out.dropped += 1;
     }
 
     let deleted = timed_store(state, &mut tm.final_wait, &mut tm.final_hold, |store| {
@@ -15346,7 +15642,7 @@ fn remove_one_inner(
             "removed from the engine, but the store refused: {e}"
         ));
     }
-    Ok(dropped)
+    Ok(out)
 }
 
 /// Seed the same torrent from a SECOND engine of this node.
@@ -15937,7 +16233,13 @@ fn remove_torrent_everywhere(
                 let spare = if keep_data {
                     Default::default()
                 } else {
-                    crate::jobsrun::files_read_by_other_hashes(state, &copy)
+                    let mut spare = crate::jobsrun::files_read_by_other_hashes(state, &copy);
+                    let (outside, _) = files_outside_roots(state, &copy);
+                    if !outside.is_empty() {
+                        tracing::warn!(hash = %hash, session = %engine.id, kept = outside.len(), "{KEPT_OUTSIDE_ROOTS}");
+                        spare.extend(outside);
+                    }
+                    spare
                 };
                 state.engines.spawn_departure(&engine.id, copy.clone());
                 if let Err(e) = engine
@@ -19069,6 +19371,10 @@ fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .route(
             "/api/nodes/:name/handoff",
             axum::routing::post(post_node_handoff),
+        )
+        .route(
+            "/api/torrents/:info_hash/proof",
+            axum::routing::post(post_torrent_proof),
         )
         .route(
             "/api/nodes/:name/fetch",

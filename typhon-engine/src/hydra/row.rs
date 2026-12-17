@@ -39,6 +39,28 @@ pub struct StoreFacts {
     pub content_folder: Option<bool>,
 }
 
+/// Lifetime bytes over the seconds from `from` to `to`, so a restart does not
+/// reset it to the session's. 0 before a full second has passed.
+pub fn average_rate(bytes: i64, from: i64, to: i64) -> i64 {
+    let elapsed = to - from;
+    if elapsed > 0 {
+        bytes.max(0) / elapsed
+    } else {
+        0
+    }
+}
+
+/// When the download stopped counting: at completion for a finished torrent,
+/// so one fetched in ten minutes a year ago does not average near zero; now
+/// for one still downloading (or never seen complete).
+pub fn download_end(added: i64, completed: i64, now: i64) -> i64 {
+    if completed > added {
+        completed
+    } else {
+        now
+    }
+}
+
 /// Go emits a float64 the way encoding/json does: an integral value prints
 /// without a decimal point. serde_json would print 1.0 where Go prints 1, which
 /// changes the bytes of every row.
@@ -317,6 +339,19 @@ pub fn build(engine: &Value, facts: &StoreFacts, agent: &str) -> Value {
     row.insert("state".into(), state.into());
     row.insert("swarm_leechers".into(), i(engine, "list_peers").into());
     row.insert("swarm_seeds".into(), i(engine, "list_seeds").into());
+    // The DHT's own estimate (BEP 33), beside the tracker figures and never in
+    // them. Only when the engine has a fresh one: the key is absent otherwise,
+    // so the rows of an engine without a DHT are what they were.
+    for key in [
+        "dht_swarm_seeds",
+        "dht_swarm_leechers",
+        "dht_swarm_saturated",
+        "swarm_counted",
+    ] {
+        if let Some(v) = engine.get(key) {
+            row.insert(key.into(), v.clone());
+        }
+    }
     row.insert(
         "tags".into(),
         if facts.tags.is_empty() {

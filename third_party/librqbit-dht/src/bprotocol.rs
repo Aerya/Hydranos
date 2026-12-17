@@ -311,12 +311,60 @@ pub struct Response<BufT> {
     pub nodes: Option<CompactNodeInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<BufT>,
+    /// BEP 33: the seeds a node stores for the info hash, as a Bloom filter.
+    /// Only in the answer to a `scrape` query, from a node that knows BEP 33.
+    #[serde(rename = "BFsd", skip_serializing_if = "Option::is_none")]
+    pub bf_sd: Option<BufT>,
+    /// BEP 33: the peers that are not seeds, likewise.
+    #[serde(rename = "BFpe", skip_serializing_if = "Option::is_none")]
+    pub bf_pe: Option<BufT>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GetPeersRequest {
     pub id: Id20,
     pub info_hash: Id20,
+    /// BEP 33: 1 asks for the Bloom filters. Some nodes (libtorrent) then
+    /// answer with them *instead of* `values`, so a search for peers never
+    /// sets it; only a separate scrape query does. Read leniently, as a key
+    /// this node did not know used to be: anything but an integer 0-255 is
+    /// the same as no key.
+    #[serde(
+        default,
+        deserialize_with = "lenient_u8",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scrape: Option<u8>,
+}
+
+/// An integer 0-255 as Some, any other value (a string, a list, a number out of
+/// range) as None, the value consumed either way.
+fn lenient_u8<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = Option<u8>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "any bencode value")
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(u8::try_from(v).ok())
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(u8::try_from(v).ok())
+        }
+        fn visit_bytes<E>(self, _: &[u8]) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    d.deserialize_any(V)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -765,6 +813,119 @@ mod tests {
         debug_hex_bencode("resp from some random IP", FIND_NODE_RESPONSE_2);
         debug_hex_bencode("another resp from some random IP", FIND_NODE_RESPONSE_3);
         debug_hex_bencode("req to another node", WHAT_IS_THAT);
+    }
+
+    fn response_bytes(fields: &[(&str, &[u8])]) -> Vec<u8> {
+        // d1:rd<fields sorted by key>e1:t2:aa1:y1:re
+        let mut out = b"d1:rd".to_vec();
+        for (k, v) in fields {
+            out.extend(format!("{}:{k}{}:", k.len(), v.len()).bytes());
+            out.extend(*v);
+        }
+        out.extend(b"e1:t2:aa1:y1:re");
+        out
+    }
+
+    const ID: [u8; 20] = *b"abcdefghij0123456789";
+
+    #[test]
+    fn a_get_peers_request_with_scrape_round_trips() {
+        let msg = b"d1:ad2:id20:abcdefghij01234567899:info_hash20:mnopqrstuvwxyz1234566:scrapei1ee1:q9:get_peers1:t2:aa1:y1:qe";
+        let parsed = bprotocol::deserialize_message::<ByteBuf>(msg).unwrap();
+        match &parsed.kind {
+            bprotocol::MessageKind::GetPeersRequest(r) => assert_eq!(r.scrape, Some(1)),
+            _ => panic!("wrong kind"),
+        }
+        let mut buf = Vec::new();
+        bprotocol::serialize_message(&mut buf, parsed.transaction_id, None, None, parsed.kind)
+            .unwrap();
+        assert_eq!(&msg[..], &buf[..]);
+    }
+
+    // An incoming get_peers whose `scrape` is not an integer 0-255 is still
+    // decoded, scrape absent: a node that never knew the key ignored it.
+    #[test]
+    fn a_scrape_that_is_not_a_byte_is_read_as_absent() {
+        for value in ["1:x", "i300e", "i-1e", "li1ee", "d1:ai1ee", "0:"] {
+            let msg = format!("d1:ad2:id20:abcdefghij01234567899:info_hash20:mnopqrstuvwxyz1234566:scrape{value}e1:q9:get_peers1:t2:aa1:y1:qe");
+            let parsed = bprotocol::deserialize_message::<ByteBuf>(msg.as_bytes())
+                .unwrap_or_else(|e| panic!("scrape {value}: {e}"));
+            let bprotocol::MessageKind::GetPeersRequest(r) = &parsed.kind else {
+                panic!("wrong kind")
+            };
+            assert_eq!(r.scrape, None, "scrape {value}");
+            assert_eq!(&r.info_hash.0, b"mnopqrstuvwxyz123456");
+        }
+        // And the valid ones are kept.
+        for (value, want) in [("i0e", 0), ("i1e", 1), ("i255e", 255)] {
+            let msg = format!("d1:ad2:id20:abcdefghij01234567899:info_hash20:mnopqrstuvwxyz1234566:scrape{value}e1:q9:get_peers1:t2:aa1:y1:qe");
+            let parsed = bprotocol::deserialize_message::<ByteBuf>(msg.as_bytes()).unwrap();
+            let bprotocol::MessageKind::GetPeersRequest(r) = &parsed.kind else {
+                panic!("wrong kind")
+            };
+            assert_eq!(r.scrape, Some(want));
+        }
+    }
+
+    #[test]
+    fn a_get_peers_request_without_scrape_has_none_and_writes_none() {
+        let msg = hex::decode(GET_PEERS_REQUEST).unwrap();
+        let parsed = bprotocol::deserialize_message::<ByteBuf>(&msg).unwrap();
+        let bprotocol::MessageKind::GetPeersRequest(r) = &parsed.kind else {
+            panic!("wrong kind")
+        };
+        assert_eq!(r.scrape, None);
+        let mut buf = Vec::new();
+        bprotocol::serialize_message(&mut buf, parsed.transaction_id, None, None, parsed.kind)
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&buf).contains("scrape"));
+    }
+
+    #[test]
+    fn a_response_carries_its_bloom_filters_when_it_has_them() {
+        let sd = [0x0fu8; 256];
+        let pe = [0xf0u8; 256];
+        let wire = response_bytes(&[("BFpe", &pe), ("BFsd", &sd), ("id", &ID)]);
+        let parsed = bprotocol::deserialize_message::<ByteBuf>(&wire).unwrap();
+        let bprotocol::MessageKind::Response(r) = &parsed.kind else {
+            panic!("wrong kind")
+        };
+        assert_eq!(r.bf_sd.as_ref().map(|b| b.0), Some(&sd[..]));
+        assert_eq!(r.bf_pe.as_ref().map(|b| b.0), Some(&pe[..]));
+        let mut buf = Vec::new();
+        bprotocol::serialize_message(&mut buf, parsed.transaction_id, None, None, parsed.kind)
+            .unwrap();
+        assert_eq!(wire, buf);
+    }
+
+    #[test]
+    fn a_response_without_filters_is_read_without_error() {
+        let wire = response_bytes(&[("id", &ID)]);
+        let parsed = bprotocol::deserialize_message::<ByteBuf>(&wire).unwrap();
+        let bprotocol::MessageKind::Response(r) = &parsed.kind else {
+            panic!("wrong kind")
+        };
+        assert!(r.bf_sd.is_none() && r.bf_pe.is_none());
+        // And a find_node response of before round-trips as it did.
+        test_deserialize_then_serialize_hex(FIND_NODE_RESPONSE, "find_node_response_again");
+    }
+
+    #[test]
+    fn a_filter_of_the_wrong_size_is_read_but_never_counted() {
+        let ok = [0u8; 256];
+        let short = [0xffu8; 100];
+        let wire = response_bytes(&[("BFpe", &ok), ("BFsd", &short), ("id", &ID)]);
+        let parsed = bprotocol::deserialize_message::<ByteBuf>(&wire).unwrap();
+        let bprotocol::MessageKind::Response(r) = &parsed.kind else {
+            panic!("wrong kind")
+        };
+        let mut union = crate::scrape::ScrapeUnion::default();
+        let counted = union.add(
+            r.bf_sd.as_ref().map(|b| b.0),
+            r.bf_pe.as_ref().map(|b| b.0),
+        );
+        assert!(!counted);
+        assert!(union.estimate().is_none());
     }
 
     /// An announce_peer query carrying, under a key it does not use, `depth`
