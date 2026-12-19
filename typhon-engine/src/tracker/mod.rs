@@ -26,6 +26,16 @@ pub fn carries_key_in_clear(tracker_url: &str) -> bool {
     }) && carries_key(tracker_url)
 }
 
+/// Whether the host a tracker URL WRITES is `localhost` or an internal address
+/// (loopback, private, link-local, CGNAT, unique-local). A name is not resolved:
+/// only what is written is judged.
+pub fn names_internal_address(tracker_url: &str) -> bool {
+    url::Url::parse(tracker_url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(crate::webseed::is_internal_host))
+        .unwrap_or(false)
+}
+
 /// Whether a tracker URL, of any scheme, holds a key: a path segment that looks
 /// like one (anywhere in the path), or a query parameter whose value looks like
 /// one (the name does not matter).
@@ -1251,6 +1261,9 @@ pub async fn dial_peer(
     use crate::wire::codec::BtCodec;
     use tokio_util::codec::Framed;
 
+    // The torrent's own id under the binding's fingerprint: the one its
+    // trackers were told (`TorrentState::peer_id_or`).
+    let peer_id = torrent.peer_id_or(peer_id);
     let traced = is_traced(&torrent.info_hash);
     if traced {
         info!("[dialtrace] {} dial_peer entered", addr);
@@ -2374,6 +2387,59 @@ mod audit_d98 {
             queued += 1;
         }
         assert_eq!(queued, SWARM_DIAL_QUOTA as usize, "flood not bounded");
+    }
+
+    /// ⭐ Twenty sessions of one torrent each announcing fifty peers by PEX:
+    /// the per-session budgets alone would let a thousand dials into the
+    /// engine's queue; the torrent's swarm quota holds them to its size.
+    #[test]
+    fn pex_from_many_sessions_stays_inside_the_swarm_quota() {
+        let limiter = Arc::new(dial_limiter::DialLimiter::default());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8192);
+        ENGINE_DIAL_TX
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(Arc::as_ptr(&limiter) as usize, tx);
+        let _keys = dial_keys_guard(&[Arc::as_ptr(&limiter) as usize]);
+        let t = Arc::new(TorrentState::new(
+            crate::torrent::meta::TorrentMeta {
+                info_hash: [0x99; 20],
+                name: "t".into(),
+                num_pieces: 1,
+                piece_length: 16384,
+                total_size: 16384,
+                files: Vec::new(),
+                trackers: Vec::new(),
+                url_list: Vec::new(),
+                private: false,
+                multi_file: false,
+                info_dict_len: 0,
+                v2: false,
+                renames: Default::default(),
+            },
+            std::path::PathBuf::from("/tmp"),
+            false,
+        ));
+        let _ = t.limiter.set(limiter.clone());
+        let now = std::time::Instant::now();
+        for session in 0..20u8 {
+            let sender: std::net::IpAddr = [198, 51, 100, 200 + session % 50].into();
+            let named: Vec<std::net::SocketAddr> = (0..50u16)
+                .map(|n| ([198, 51, 100, session].into(), 2000 + n))
+                .map(|(ip, port): (std::net::Ipv4Addr, u16)| std::net::SocketAddr::from((ip, port)))
+                .collect();
+            let mut budget = crate::peer::extension::PexDialBudget::default();
+            crate::peer::extension::queue_pex_dials(named, sender, &t, &mut budget, now);
+        }
+        let mut queued = 0;
+        while rx.try_recv().is_ok() {
+            queued += 1;
+        }
+        assert_eq!(
+            queued, SWARM_DIAL_QUOTA as usize,
+            "1000 PEX dials from 20 sessions were not held to the torrent's quota"
+        );
     }
 }
 

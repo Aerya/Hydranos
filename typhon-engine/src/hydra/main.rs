@@ -492,7 +492,14 @@ async fn rescue(
     // configured: 4.3 bound 0.0.0.0:8199 here whatever api_host said, so an
     // instance kept on loopback became reachable from the network exactly
     // when it was broken.
-    let _ = slot.set(api::rescue_router(state));
+    let policy = Config::load(config_path)
+        .map(|c| api::HostPolicy::of(&c))
+        .unwrap_or_default();
+    let _ = slot.set(api::with_host_policy(
+        api::rescue_router(state),
+        policy,
+        || true,
+    ));
     startup::set_phase(startup::Phase::Rescue);
     serve
         .await
@@ -745,6 +752,9 @@ async fn async_main(workers: usize) -> anyhow::Result<()> {
         config.daemon.api_port
     };
     let addr = format!("{host}:{port}");
+    if let Some(why) = api::exposure_warning(&config) {
+        tracing::warn!("{why}");
+    }
 
     // The port opens NOW, before the catalogue loads, behind a gate that
     // serves the startup screen, /health and /api/startup until the real
@@ -753,8 +763,12 @@ async fn async_main(workers: usize) -> anyhow::Result<()> {
     // could never be seen. A port already taken also fails here, in the
     // first second, instead of after the whole load.
     startup::started_at();
+    // Before the port opens: a certificate that cannot be used is a refusal to
+    // start, not a daemon that quietly serves http.
+    let tls = httpserve::load_tls(&config.daemon.tls_cert, &config.daemon.tls_key)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    tracing::info!(%addr, "hydra API listening (starting)");
+    tracing::info!(%addr, https = tls.is_some(), "hydra API listening (starting)");
     let router_slot: Arc<std::sync::OnceLock<axum::Router>> = Arc::new(std::sync::OnceLock::new());
     let gate = startup::gate(
         router_slot.clone(),
@@ -781,6 +795,12 @@ async fn async_main(workers: usize) -> anyhow::Result<()> {
     //
     // Installed with the listener, so a stop during the load is heard too:
     // the load finishes, nothing more starts, and the flush runs.
+    // The startup screen is served under the same Host rule as the router
+    // that replaces it (which applies it with the live config).
+    let gate = api::with_host_policy(gate, api::HostPolicy::of(&config), {
+        let slot = router_slot.clone();
+        move || slot.get().is_none()
+    });
     let draining = std::sync::Arc::new(tokio::sync::Notify::new());
     let drain_started = draining.clone();
     // with_connect_info so a handler can see who dialled it. One thing needs it:
@@ -788,10 +808,11 @@ async fn async_main(workers: usize) -> anyhow::Result<()> {
     // the sender cannot know which of ITS addresses the receiver can reach --
     // tunnels, NAT, several interfaces. The receiver can: it is the address the
     // request arrived from.
-    let mut serve = tokio::spawn(httpserve::serve(
+    let mut serve = tokio::spawn(httpserve::serve_tls(
         listener,
         gate,
         httpserve::Limits::default(),
+        tls,
         async move {
             shutdown_signal().await;
             shutdown::begin_stop();
@@ -853,6 +874,16 @@ async fn async_main(workers: usize) -> anyhow::Result<()> {
             .await
         }
     };
+    // Fleet nodes declared over cleartext http:// outside loopback and the
+    // managed WireGuard networks are refused (nodes::refusal_for): said once at
+    // start, the node stays declared and says why when it is used.
+    nodes::set_conf_dir(wgtunnel::conf_dir(&cfg_data_dir));
+    // Already checked by Config::load: a bad entry never gets here.
+    nodes::set_trusted_networks(config.daemon.node_trusted_networks().unwrap_or_default());
+    if let Ok(list) = store.nodes() {
+        let declared: Vec<(String, String)> = list.into_iter().map(|n| (n.name, n.url)).collect();
+        nodes::warn_cleartext(&declared, &nodes::clear_networks());
+    }
     startup::set_phase(startup::Phase::StartingWorkers);
     tracing::info!(torrents = engine_host.total_torrents(), "engines up");
     // What the kill switch covers and what it does not, once the tunnels are

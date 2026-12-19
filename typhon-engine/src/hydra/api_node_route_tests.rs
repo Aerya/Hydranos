@@ -80,6 +80,63 @@ async fn a_node_declared_on_loopback_is_refused() {
     }
 }
 
+/// The loopback is refused however the address is written: an IPv6 form of
+/// an IPv4 address names the same place as the IPv4 one, at declaration and
+/// at registration alike.
+#[tokio::test]
+async fn a_loopback_written_as_ipv6_is_refused_at_declaration_and_registration() {
+    let s = st("node-loopback-v6");
+    let (token, _) = s
+        .state
+        .store
+        .lock()
+        .unwrap()
+        .create_enrol_token(600)
+        .unwrap();
+    // A fingerprint goes with https only: each address is otherwise valid.
+    let node_body = |url: &str, token: Option<&str>| {
+        let mut b = serde_json::json!({"name": "x", "url": url, "api_key": "k"});
+        if url.starts_with("https://") {
+            b["fingerprint"] = "aa".repeat(32).into();
+        }
+        if let Some(t) = token {
+            b["token"] = t.into();
+        }
+        b
+    };
+    for url in [
+        "http://[::ffff:127.0.0.1]:8499",
+        "https://[::ffff:7f00:1]:8499",
+        "https://[0:0:0:0:0:ffff:127.0.0.9]:8499",
+    ] {
+        let resp = super::post_node(
+            State(s.state.clone()),
+            RawQuery(None),
+            keyed(KEY),
+            node_body(url, None).to_string(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{url}");
+        let v = body_json(resp).await;
+        assert!(
+            v["error"].as_str().unwrap_or_default().contains("loopback"),
+            "{url} declared: {v}"
+        );
+        let resp = super::post_node_register(
+            State(s.state.clone()),
+            keyed(KEY),
+            node_body(url, Some(&token)).to_string(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{url}");
+        let v = body_json(resp).await;
+        assert!(
+            v["error"].as_str().unwrap_or_default().contains("loopback"),
+            "{url} registered: {v}"
+        );
+    }
+}
+
 /// A node needs a name and a URL; neither is optional.
 #[tokio::test]
 async fn a_node_without_a_name_or_a_url_is_refused() {
@@ -130,6 +187,7 @@ fn declare(s: &TestState, name: &str, url: &str, api_key: &str) {
             api_key: api_key.into(),
             enabled: true,
             added_at: 1_700_000_000,
+            fingerprint: String::new(),
         })
         .expect("stored");
 }
@@ -178,23 +236,32 @@ async fn a_node_that_does_not_answer_is_not_stored() {
     );
 }
 
-/// Probing a declared node that answers: the route reaches it over real
-/// HTTP and reports it online.
+/// The probe route refuses a loopback address as `post_node` does: it is not
+/// a way to read the host's own services. (A node that answers is covered by
+/// `nodes::relay_tests`, which probes real servers.)
 #[tokio::test]
-async fn testing_a_node_that_answers_reports_it_online() {
-    let s = st("node-test-ok");
+async fn testing_a_node_on_loopback_is_refused_and_nothing_is_probed() {
+    let s = st("node-test-loopback");
     let node = fake_node().await;
-    let resp = super::post_node_test(
-        State(s.state.clone()),
-        RawQuery(None),
-        keyed(KEY),
-        serde_json::json!({"url": node.url, "api_key": "k"}).to_string(),
-    )
-    .await;
-    assert!(resp.status().is_success(), "got {:?}", resp.status());
-    let body = body_json(resp).await;
-    assert_eq!(body["online"], serde_json::json!(true), "got {body}");
-    assert_eq!(body["version"], serde_json::json!("4.27.0"));
+    for url in [
+        node.url.clone(),
+        "http://localhost:8499".to_string(),
+        "http://[::1]:8499".to_string(),
+    ] {
+        let resp = super::post_node_test(
+            State(s.state.clone()),
+            RawQuery(None),
+            keyed(KEY),
+            serde_json::json!({"url": url, "api_key": "k"}).to_string(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{url}");
+        let body = body_json(resp).await;
+        assert!(
+            body["error"].as_str().unwrap_or("").contains("loopback"),
+            "{body}"
+        );
+    }
 }
 
 /// ⭐ A node that is down must render as down rather than take the page
@@ -320,6 +387,29 @@ async fn the_enrol_command_keeps_the_token_off_the_command_line() {
     );
 }
 
+/// The enrolment command names the release to install, this controller's own:
+/// the version /health answers travels unauthenticated, the command is checked
+/// by the same hand that checks the script's hash.
+#[tokio::test]
+async fn the_enrol_command_pins_the_controller_release() {
+    let mut h = keyed(KEY);
+    h.insert(axum::http::header::HOST, "10.0.0.2:8199".parse().unwrap());
+    let s = st("node-enrol-pin");
+    let cmd = body_json(super::post_node_enrol(State(s.state.clone()), RawQuery(None), h).await)
+        .await["command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pin = format!("HYDRANOS_VERSION_PIN=v{} ", super::HYDRANOS_VERSION);
+    let (before, _) = cmd
+        .split_once("sh hydranos-enrol.sh")
+        .expect("the command runs the script");
+    assert!(
+        before.contains(&pin),
+        "the release is pinned in the install shell's environment: {cmd}"
+    );
+}
+
 /// `[daemon] public_url` is the base of the enrolment command when set;
 /// empty (the default), the caller's `Host` header is, as before.
 #[tokio::test]
@@ -395,7 +485,28 @@ async fn registering_with_a_token_that_was_never_minted_is_refused() {
     assert!(!resp.status().is_success(), "got {:?}", resp.status());
 }
 
+/// The network the register tests declare their nodes on, listed in
+/// `node_trusted_networks` the way a LAN's owner would.
+fn trust_test_lan() {
+    trust_networks(&["10.0.0.0/24"]);
+}
+
+/// Add to the trusted networks. Tests run in parallel and share the setting,
+/// so it only grows: no test loses the LAN it relies on.
+fn trust_networks(extra: &[&str]) {
+    use typhon_engine::peer::proxy_protocol::Cidr;
+    static LISTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut listed = LISTED.lock().unwrap();
+    for c in extra {
+        if !listed.iter().any(|l| l == c) {
+            listed.push((*c).to_string());
+        }
+    }
+    crate::nodes::set_trusted_networks(listed.iter().map(|c| Cidr::parse(c).unwrap()).collect());
+}
+
 async fn register_status(s: &super::AppState, token: &str, name: &str) -> StatusCode {
+    trust_test_lan();
     super::post_node_register(
         State(s.clone()),
         keyed(KEY),
@@ -413,6 +524,7 @@ fn put_test_node(s: &super::AppState, name: &str) {
         api_key: String::new(),
         enabled: true,
         added_at: 0,
+        fingerprint: String::new(),
     };
     s.store.lock().unwrap().put_node(&node).unwrap();
 }
@@ -529,4 +641,329 @@ async fn the_install_script_is_served() {
         !bytes.is_empty(),
         "an empty install script installs nothing"
     );
+}
+
+/// A node that registers itself at a plain http:// address no one vouches for
+/// is refused with the reason, and the token it came with is not spent; the
+/// same address accepted once its network is in `node_trusted_networks`.
+#[tokio::test]
+async fn register_over_cleartext_http_is_refused_before_the_token_is_spent() {
+    trust_test_lan();
+    let s = st("node-register-clear");
+    let (token, _) = s
+        .state
+        .store
+        .lock()
+        .unwrap()
+        .create_enrol_token(600)
+        .unwrap();
+    let register = |url: &'static str| {
+        let state = s.state.clone();
+        let token = token.clone();
+        async move {
+            let resp = super::post_node_register(
+                State(state),
+                keyed(KEY),
+                serde_json::json!({"token": token, "name": "lan", "url": url, "api_key": "k"})
+                    .to_string(),
+            )
+            .await;
+            let status = resp.status();
+            (status, body_json(resp).await)
+        }
+    };
+    let (status, v) = register("http://203.0.113.77:8199").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    let why = v["error"].as_str().unwrap_or_default();
+    assert!(
+        why.contains("https") && why.contains("node_trusted_networks"),
+        "{v}"
+    );
+    assert!(s.state.store.lock().unwrap().node("lan").unwrap().is_none());
+    assert!(
+        s.state
+            .store
+            .lock()
+            .unwrap()
+            .enrol_token_is_live(&token)
+            .unwrap(),
+        "the refusal must not spend the token"
+    );
+    // The network listed by the operator: the same registration goes through.
+    trust_networks(&["203.0.113.0/24"]);
+    let (status, v) = register("http://203.0.113.77:8199").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(s.state.store.lock().unwrap().node("lan").unwrap().is_some());
+}
+
+fn pinned_node(name: &str, url: &str, fingerprint: &str) -> crate::store::Node {
+    crate::store::Node {
+        name: name.into(),
+        url: url.into(),
+        api_key: "k".into(),
+        enabled: true,
+        added_at: 0,
+        fingerprint: fingerprint.into(),
+    }
+}
+
+async fn register_json(
+    s: &super::AppState,
+    token: &str,
+    name: &str,
+    url: &str,
+    fingerprint: Option<&str>,
+) -> (StatusCode, serde_json::Value) {
+    let mut body = serde_json::json!({"token": token, "name": name, "url": url, "api_key": "k"});
+    if let Some(f) = fingerprint {
+        body["fingerprint"] = f.into();
+    }
+    let resp = super::post_node_register(State(s.clone()), keyed(KEY), body.to_string()).await;
+    let status = resp.status();
+    (status, body_json(resp).await)
+}
+
+/// ⭐ A node on a LAN enrols over https with the fingerprint of its
+/// certificate: it is accepted at a plain private address, stored with the
+/// fingerprint (colons and case normalised), and the answer says which
+/// fingerprint the controller recorded.
+#[tokio::test]
+async fn a_lan_node_enrols_over_https_with_its_fingerprint() {
+    let s = st("node-register-https");
+    let (token, _) = s
+        .state
+        .store
+        .lock()
+        .unwrap()
+        .create_enrol_token(600)
+        .unwrap();
+    let fp = "0123456789abcdef".repeat(4);
+    let spelled: Vec<String> = fp
+        .as_bytes()
+        .chunks(2)
+        .map(|c| String::from_utf8_lossy(c).to_uppercase())
+        .collect();
+    let (status, v) = register_json(
+        &s.state,
+        &token,
+        "lan",
+        "https://198.51.100.20:8199",
+        Some(&spelled.join(":")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["fingerprint"], fp.as_str(), "{v}");
+    let node = s.state.store.lock().unwrap().node("lan").unwrap().unwrap();
+    assert_eq!(node.fingerprint, fp);
+    assert_eq!(
+        crate::nodes::pin_for("https://198.51.100.20:8199").as_deref(),
+        Some(fp.as_str())
+    );
+    assert!(crate::nodes::refusal_for("https://198.51.100.20:8199").is_none());
+}
+
+/// An https node that registers without a fingerprint, or with one that is
+/// none, is refused and its token is not spent; so is a fingerprint on an
+/// http address. Nothing falls back to a certificate anyone could have issued.
+#[tokio::test]
+async fn register_refuses_an_https_node_without_a_valid_fingerprint() {
+    trust_test_lan();
+    let s = st("node-register-nofp");
+    let (token, _) = s
+        .state
+        .store
+        .lock()
+        .unwrap()
+        .create_enrol_token(600)
+        .unwrap();
+    let good = "ab".repeat(32);
+    for (url, fp) in [
+        ("https://198.51.100.21:8199", None),
+        ("https://198.51.100.21:8199", Some("")),
+        ("https://198.51.100.21:8199", Some("not-a-fingerprint")),
+        ("https://198.51.100.21:8199", Some(&good[..62])),
+        ("http://10.0.0.9:8199", Some(good.as_str())),
+    ] {
+        let (status, v) = register_json(&s.state, &token, "lan", url, fp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{url} {fp:?}: {v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("fingerprint"),
+            "{v}"
+        );
+        assert!(s.state.store.lock().unwrap().node("lan").unwrap().is_none());
+        assert!(
+            s.state
+                .store
+                .lock()
+                .unwrap()
+                .enrol_token_is_live(&token)
+                .unwrap(),
+            "{url} {fp:?}: the token was spent"
+        );
+    }
+}
+
+/// A node enrolled over https with a fingerprint never goes back to http://:
+/// not by registering again under its name, nor by declaring it, nor by
+/// editing it; its row is left as it was.
+#[tokio::test]
+async fn a_pinned_node_is_never_moved_back_to_http() {
+    trust_test_lan();
+    let s = st("node-pinned-no-downgrade");
+    let fp = "cd".repeat(32);
+    s.state
+        .store
+        .lock()
+        .unwrap()
+        .put_node(&pinned_node("pin", "https://198.51.100.30:8199", &fp))
+        .unwrap();
+    let still_pinned = || {
+        let n = s.state.store.lock().unwrap().node("pin").unwrap().unwrap();
+        assert_eq!(
+            (n.url.as_str(), n.fingerprint.as_str()),
+            ("https://198.51.100.30:8199", fp.as_str())
+        );
+    };
+    let http = "http://10.0.0.9:8199";
+
+    let (token, _) = s
+        .state
+        .store
+        .lock()
+        .unwrap()
+        .create_enrol_token(600)
+        .unwrap();
+    let (status, _) = register_json(&s.state, &token, "pin", http, None).await;
+    assert!(!status.is_success(), "{status}");
+    still_pinned();
+
+    let resp = super::post_node(
+        State(s.state.clone()),
+        RawQuery(None),
+        keyed(KEY),
+        serde_json::json!({"name": "pin", "url": http, "api_key": "k"}).to_string(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(body_json(resp).await["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("pinned"));
+    still_pinned();
+
+    let resp = super::patch_node(
+        State(s.state.clone()),
+        axum::extract::Path("pin".to_string()),
+        RawQuery(None),
+        keyed(KEY),
+        serde_json::json!({"url": http}).to_string(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(body_json(resp).await["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("pinned"));
+    still_pinned();
+}
+
+/// The nodes list shows the fingerprint recorded for each node, to compare
+/// with the one the node printed, and reads the node through the pin.
+#[tokio::test]
+async fn the_nodes_list_shows_the_fingerprint_and_reads_the_node_through_it() {
+    let node = crate::nodes::tls_tests::tls_node("127.0.0.1:0").await;
+    let s = st("node-list-fingerprint");
+    s.state
+        .store
+        .lock()
+        .unwrap()
+        .put_node(&pinned_node("good", &node.url(), &node.fingerprint))
+        .unwrap();
+    let other = crate::nodes::tls_tests::tls_node("127.0.0.1:0").await;
+    s.state
+        .store
+        .lock()
+        .unwrap()
+        .put_node(&pinned_node("wrong", &other.url(), &node.fingerprint))
+        .unwrap();
+    let resp = super::get_nodes(State(s.state.clone()), RawQuery(None), keyed(KEY)).await;
+    let list = body_json(resp).await;
+    let of = |name: &str| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"] == name)
+            .unwrap_or_else(|| panic!("{name} not listed: {list}"))
+            .clone()
+    };
+    let good = of("good");
+    assert_eq!(good["fingerprint"], node.fingerprint.as_str());
+    assert_eq!(good["health"]["online"], true, "{good}");
+    let wrong = of("wrong");
+    assert_eq!(wrong["health"]["online"], false, "{wrong}");
+}
+
+/// ⭐ Moving a node to a new certificate: the operator, with the API key,
+/// sends the new fingerprint. It is checked against the node first (a wrong
+/// one changes nothing), then replaces the old one, by editing the node or by
+/// declaring it again. The node is stored directly (its address was judged
+/// when it was declared); a new fingerprint alone does not move it.
+#[tokio::test]
+async fn a_new_fingerprint_replaces_the_pinned_one_once_the_node_proves_it() {
+    let node = crate::nodes::tls_tests::tls_node("127.0.0.1:0").await;
+    let url = format!("https://127.0.0.1:{}", node.addr.port());
+    let s = st("node-repin");
+    let old = "ee".repeat(32);
+    s.state
+        .store
+        .lock()
+        .unwrap()
+        .put_node(&pinned_node("n", &url, &old))
+        .unwrap();
+    let stored = || {
+        s.state
+            .store
+            .lock()
+            .unwrap()
+            .node("n")
+            .unwrap()
+            .unwrap()
+            .fingerprint
+    };
+    let patch = |fp: String| {
+        let state = s.state.clone();
+        async move {
+            super::patch_node(
+                State(state),
+                axum::extract::Path("n".to_string()),
+                RawQuery(None),
+                keyed(KEY),
+                serde_json::json!({"fingerprint": fp}).to_string(),
+            )
+            .await
+        }
+    };
+    // A fingerprint the node does not have: refused, nothing changes.
+    let resp = patch("11".repeat(32)).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(stored(), old);
+    // Not a fingerprint at all.
+    assert_eq!(patch("zz".into()).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(stored(), old);
+    // The node's own: replaced.
+    let resp = patch(node.fingerprint.clone()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(stored(), node.fingerprint);
+
+    // Declared again (POST, which judges its address as a new declaration):
+    // the same decision, read where both routes take it.
+    assert_eq!(
+        super::node_pin_decision(&url, None, &node.fingerprint),
+        Ok(node.fingerprint.clone()),
+        "declared again without one: the pinned certificate is kept"
+    );
+    assert!(super::node_pin_decision(&url, Some("zz"), &node.fingerprint).is_err());
 }

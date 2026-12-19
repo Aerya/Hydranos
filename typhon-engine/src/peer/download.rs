@@ -398,7 +398,9 @@ impl DownloadState {
         self.pending_block_queue.retain(|r| !pieces.contains(&r.0));
         self.inflight.retain(|r| !pieces.contains(&r.0));
         if let Some(picker) = self.torrent.picker.get() {
-            let mut pk = picker.lock().unwrap();
+            // Reached from `Drop`: a poisoned picker must not panic again
+            // while the session task unwinds.
+            let mut pk = picker.lock().unwrap_or_else(|e| e.into_inner());
             for &p in pieces {
                 pk.release(p, self.owner);
             }
@@ -724,14 +726,22 @@ impl DownloadState {
                 // Every block of it came from this peer: the bad bytes are its.
                 // The last block is ours, so a sole sender can only be us.
                 Commit::BadHash if senders == [self.owner] => {
-                    let on_parole = picker.lock().unwrap().is_on_parole(index);
+                    // The charge follows the address, not the connection: a
+                    // peer that reconnects after each bad piece is the same
+                    // peer, and its count carries over.
+                    let (on_parole, strikes) = {
+                        let mut p = picker.lock().unwrap();
+                        let parole = p.is_on_parole(index);
+                        (parole, self.addr.map(|ip| p.strike(ip)))
+                    };
                     let limit = if on_parole {
                         PAROLE_BAD_PIECES_BEFORE_CUT
                     } else {
                         BAD_PIECES_BEFORE_CUT
                     };
                     self.bad_pieces += 1;
-                    if self.bad_pieces >= limit {
+                    let charged = strikes.map_or(self.bad_pieces, |n| n.max(self.bad_pieces));
+                    if charged >= limit {
                         tracing::warn!(
                             "[download] {}: cutting off a peer after {} pieces that failed their hash",
                             &crate::torrent::hex_encode(&self.torrent.info_hash)[..8],
@@ -760,7 +770,7 @@ impl DownloadState {
         self.pending_block_queue.clear();
         self.inflight.clear();
         if let Some(picker) = self.torrent.picker.get() {
-            let mut p = picker.lock().unwrap();
+            let mut p = picker.lock().unwrap_or_else(|e| e.into_inner());
             // The session is over: its address and any verdict go with it.
             p.forget_owner(self.owner);
             if !self.peer_bitfield.is_empty() {
@@ -2365,6 +2375,26 @@ mod poison_tests {
             .unwrap()
     }
 
+    /// A task that panicked holding the picker poisons it. The destructor of
+    /// a session must still go through: a second panic while unwinding would
+    /// abort the process.
+    #[test]
+    fn dropping_a_peer_survives_a_poisoned_picker() {
+        let t = torrent(1);
+        let mut a = peer(&t);
+        assert_eq!(a.get_requests().len(), 2);
+        let t2 = t.clone();
+        let died = std::thread::spawn(move || {
+            let _held = t2.picker.get().unwrap().lock().unwrap();
+            panic!("a task died holding the picker");
+        })
+        .join();
+        assert!(died.is_err());
+        assert!(t.picker.get().unwrap().is_poisoned());
+        let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(a)));
+        assert!(dropped.is_ok(), "dropping the peer panicked on the poison");
+    }
+
     /// ⭐ A peer cannot fill a piece it was never asked for: its blocks are
     /// dropped and the piece stays with the peer fetching it.
     #[test]
@@ -2409,6 +2439,32 @@ mod poison_tests {
             (0, 0),
             "what it held went back for others to fetch"
         );
+    }
+
+    /// ⭐ A peer that sends one bad piece, hangs up and comes back is the same
+    /// peer: its second bad piece, on the new connection, cuts it off and bans
+    /// its address.
+    #[test]
+    fn a_peer_that_reconnects_after_each_bad_piece_is_cut_off() {
+        let t = torrent(64);
+        let rt = rt();
+        let ip: std::net::IpAddr = "198.51.100.7".parse().unwrap();
+        for round in 0..2 {
+            let mut a = peer(&t);
+            a.set_addr(ip);
+            let ra = a.get_requests();
+            let bad: Vec<_> = ra.iter().filter(|r| r.0 == ra[0].0).copied().collect();
+            assert_eq!(bad.len(), 2, "one piece of two blocks");
+            for r in &bad {
+                rt.block_on(a.on_piece(r.0, r.1, &vec![0u8; r.2 as usize]));
+            }
+            if round == 0 {
+                assert!(!a.cut_off(), "one bad piece is not enough");
+                a.on_disconnect();
+            } else {
+                assert!(a.cut_off(), "the second, on a new connection, is");
+            }
+        }
     }
 
     /// An endgame piece filled by two peers that fails charges neither; it

@@ -105,6 +105,49 @@ fn a_login_name_with_a_line_break_is_one_log_line() {
     });
 }
 
+/// The session cookie carries `Secure` when the login came in over https, and
+/// only then: a plain-HTTP client on the LAN must keep getting a cookie it can
+/// send back.
+#[tokio::test]
+async fn the_session_cookie_is_secure_only_for_an_https_login() {
+    let login = |extra: &[(&str, &str)]| {
+        let mut b = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v2/auth/login")
+            .header("content-type", "application/x-www-form-urlencoded");
+        for (k, v) in extra {
+            b = b.header(*k, *v);
+        }
+        b.body(axum::body::Body::from(format!("username=a&password={KEY}")))
+            .unwrap()
+    };
+    let cookie = |r: &Response| {
+        r.headers()
+            .get(axum::http::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    };
+    let plain = state_from("cookie-plain", &format!("[daemon]\napi_key = \"{KEY}\"\n"));
+    let c = cookie(&call(&plain, "10.0.0.7", login(&[])).await);
+    assert!(!c.contains("Secure"), "plain HTTP stays as it was: {c}");
+    assert!(c.contains("Path=/; HttpOnly; SameSite=Lax"), "{c}");
+    let c = cookie(&call(&plain, "10.0.0.7", login(&[("x-forwarded-proto", "http")])).await);
+    assert!(!c.contains("Secure"), "{c}");
+    let c = cookie(&call(&plain, "10.0.0.7", login(&[("x-forwarded-proto", "https")])).await);
+    assert!(c.ends_with("; Secure"), "a proxy that says https: {c}");
+
+    let public = state_from(
+        "cookie-public",
+        &format!("[daemon]\napi_key = \"{KEY}\"\npublic_url = \"https://hydra.example.net/\"\n"),
+    );
+    let c = cookie(&call(&public, "10.0.0.7", login(&[("host", "hydra.example.net")])).await);
+    assert!(c.ends_with("; Secure"), "the public https address: {c}");
+    let c = cookie(&call(&public, "10.0.0.7", login(&[("host", "192.0.2.10:7700")])).await);
+    assert!(!c.contains("Secure"), "the LAN address stays plain: {c}");
+}
+
 /// What answers without a key or a session. This list is written out here, not
 /// read from the code, so that opening one more route is a change to a test
 /// somebody has to read.
@@ -1245,4 +1288,482 @@ async fn another_origins_page_cannot_post_a_login() {
         status(post("/api/login", &[json, evil])).await,
         StatusCode::FORBIDDEN
     );
+}
+
+fn json_post(
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: serde_json::Value,
+) -> axum::http::Request<axum::body::Body> {
+    let mut b = axum::http::Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json");
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    b.body(axum::body::Body::from(body.to_string())).unwrap()
+}
+
+/// A session cookie, with no key, does not change the credentials: the
+/// password takes the current one, and the settings route does not write the
+/// key or the login. The key does both as before, and the cookie still edits
+/// every other setting.
+#[tokio::test]
+async fn a_cookie_session_cannot_change_the_credentials_unasked() {
+    let old = bcrypt::hash("old-password", 4).unwrap();
+    let s = state_from(
+        "cred-cookie",
+        &format!(
+            "[daemon]\napi_key = \"{KEY}\"\n\n[auth]\nusername = \"admin\"\npassword_hash = \"{old}\"\n"
+        ),
+    );
+    let cookie = cookie_of(&s.state);
+    let by_cookie = [("cookie", cookie.as_str())];
+    let go = |req| call(&s.state, "10.0.0.7", req);
+
+    // Password: no old password, no change.
+    let r = go(json_post(
+        "/api/auth/password",
+        &by_cookie,
+        serde_json::json!({"password": "attacker-password"}),
+    ))
+    .await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert!(bcrypt::verify("old-password", &s.state.cfg().auth.password_hash).unwrap());
+
+    // Settings: neither the key nor the login.
+    for (section, key, value) in [
+        ("daemon", "api_key", "attackers-own-key-0123456789abcdef"),
+        ("auth", "username", "attacker"),
+        ("auth", "password_hash", "x"),
+    ] {
+        let r = go(json_post(
+            "/api/settings",
+            &by_cookie,
+            serde_json::json!({"changes": [{"section": section, "key": key, "value": value}]}),
+        ))
+        .await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{section}.{key}");
+    }
+    // Rotation: a pending key is not handed to a cookie.
+    let r = go(json_post(
+        "/api/auth/api-key/rotate",
+        &by_cookie,
+        serde_json::json!({}),
+    ))
+    .await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN, "rotate by cookie");
+    assert_eq!(s.state.cfg().daemon.api_key, KEY);
+    assert_eq!(s.state.cfg().auth.username, "admin");
+    // The mask stands for "unchanged" and is not a change.
+    let r = go(json_post(
+        "/api/settings",
+        &by_cookie,
+        serde_json::json!({"changes": [{"section": "daemon", "key": "api_key", "value": "********"}]}),
+    ))
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // With the current password, the cookie changes it.
+    let r = go(json_post(
+        "/api/auth/password",
+        &by_cookie,
+        serde_json::json!({"password": "new-password", "old_password": "old-password"}),
+    ))
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(bcrypt::verify("new-password", &s.state.cfg().auth.password_hash).unwrap());
+
+    // The key keeps both, without a password.
+    let by_key = [("x-api-key", KEY)];
+    let r = go(json_post(
+        "/api/auth/password",
+        &by_key,
+        serde_json::json!({"password": "key-password"}),
+    ))
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = go(json_post(
+        "/api/settings",
+        &by_key,
+        serde_json::json!({"changes": [{"section": "auth", "key": "username", "value": "root"}]}),
+    ))
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(s.state.cfg().auth.username, "root");
+    let r = go(json_post(
+        "/api/auth/api-key/rotate",
+        &by_key,
+        serde_json::json!({}),
+    ))
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "the key still rotates");
+}
+
+fn write_from(
+    host: &str,
+    origin: &str,
+    headers: &[(&str, &str)],
+    cookie: &str,
+) -> axum::http::Request<axum::body::Body> {
+    let mut b = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/hoard/pause-all")
+        .header("host", host)
+        .header("origin", origin)
+        .header("cookie", cookie);
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    b.body(axum::body::Body::empty()).unwrap()
+}
+
+/// The scheme of the page counts when the deployment's is known: what the
+/// proxy forwards, or `public_url` when the request came to that very
+/// authority. An http page does not pass for an https deployment. Unknown,
+/// it is not looked at, and a default port, a trailing dot or capitals still
+/// name the same host.
+#[tokio::test]
+async fn a_cookie_write_from_another_scheme_is_refused_when_the_scheme_is_known() {
+    let s = state_from("origin-scheme", &format!("[daemon]\napi_key = \"{KEY}\"\n"));
+    let cookie = cookie_of(&s.state);
+    let go = |req| call(&s.state, "10.0.0.7", req);
+    let fwd = [
+        ("x-forwarded-host", "hydra.example.net"),
+        ("x-forwarded-proto", "https"),
+    ];
+    let r = go(write_from(
+        "hydranos:8080",
+        "http://hydra.example.net",
+        &fwd,
+        &cookie,
+    ))
+    .await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN, "http page, https proxy");
+    let r = go(write_from(
+        "hydranos:8080",
+        "https://hydra.example.net",
+        &fwd,
+        &cookie,
+    ))
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "the proxy's own scheme");
+    let r = go(write_from(
+        "hydranos:8080",
+        "https://hydra.example.net",
+        &[
+            ("x-forwarded-host", "hydra.example.net"),
+            ("x-forwarded-proto", "http"),
+        ],
+        &cookie,
+    ))
+    .await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN, "https page, http proxy");
+    // No scheme known: as before.
+    let r = go(write_from(
+        "hydranos:8080",
+        "http://hydra.example.net",
+        &[("x-forwarded-host", "hydra.example.net")],
+        &cookie,
+    ))
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "scheme unknown");
+    // Same host, written another way.
+    let r = go(write_from("h:443", "HTTPS://H.", &[], &cookie)).await;
+    assert_eq!(r.status(), StatusCode::OK, "case, trailing dot, port");
+
+    let s = state_from(
+        "origin-scheme-public",
+        &format!(
+            "[daemon]\napi_key = \"{KEY}\"\npublic_url = \"https://hydra.example.net:9443/\"\n"
+        ),
+    );
+    let cookie = cookie_of(&s.state);
+    let go = |req| call(&s.state, "10.0.0.7", req);
+    let r = go(write_from(
+        "hydra.example.net:9443",
+        "http://hydra.example.net:9443",
+        &[],
+        &cookie,
+    ))
+    .await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN, "public_url is https");
+    let r = go(write_from(
+        "hydra.example.net:9443",
+        "https://hydra.example.net:9443",
+        &[],
+        &cookie,
+    ))
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    // Reached by another name, the public scheme is not known to apply.
+    let r = go(write_from(
+        "hydranos:8080",
+        "http://hydra.example.net:9443",
+        &[],
+        &cookie,
+    ))
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "host is not public_url's");
+}
+
+async fn host_status(s: &AppState, host: &str, path: &str) -> StatusCode {
+    let req = axum::http::Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("host", host)
+        .header("x-api-key", KEY)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    call(s, "10.0.0.7", req).await.status()
+}
+
+/// A request is served only under a Host the daemon knows: by default an IP
+/// literal, `localhost`, a name without a dot, `.local` `.lan` `.home.arpa`
+/// `.internal`, the host of `public_url` and `[daemon] allowed_hosts`. The
+/// open routes and the qBittorrent shim are judged like the rest, and the
+/// refusal says what to add.
+#[tokio::test]
+async fn a_host_nobody_listed_is_refused_by_default() {
+    let s = state_from(
+        "hosts-default",
+        &format!(
+            "[daemon]\napi_key = \"{KEY}\"\nallowed_hosts = [\"Seed.Example.net\", \"seed2.example.net:9000\"]\npublic_url = \"https://hydra.example.net:9443/\"\n"
+        ),
+    );
+    for host in [
+        "192.0.2.10:8199",
+        "192.0.2.10",
+        "[2001:db8::1]:8199",
+        "[2001:db8::1]",
+        "localhost:8199",
+        "LOCALHOST",
+        "hydra-go:8199",
+        "hydra-go.:8199",
+        "Seedbox",
+        "box.local",
+        "box.lan:8199",
+        "BOX.Home.Arpa",
+        "box.internal.:8199",
+        "hydra.example.net:9443",
+        "seed.example.net",
+        "SEED.example.net.:8199",
+        "seed2.example.net:9000",
+    ] {
+        for path in ["/health", "/metrics", "/api/status", "/api/setup"] {
+            assert_eq!(
+                host_status(&s.state, host, path).await,
+                StatusCode::OK,
+                "{host} {path}"
+            );
+        }
+    }
+    for host in [
+        "rebind.example.com",
+        "rebind.example.com:8199",
+        "REBIND.example.com.",
+        "evil.com.",
+        "seed2.example.net:1",
+        "hydra.lan.evil.example",
+        "lan.example",
+        "xhome.arpa",
+    ] {
+        for path in ["/health", "/metrics", "/api/status", "/api/setup"] {
+            assert_eq!(
+                host_status(&s.state, host, path).await,
+                StatusCode::FORBIDDEN,
+                "{host} {path}"
+            );
+        }
+        for path in ["/api/login", "/api/v2/auth/login"] {
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("host", host)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from("{}"))
+                .unwrap();
+            assert_eq!(
+                call(&s.state, "10.0.0.7", req).await.status(),
+                StatusCode::FORBIDDEN,
+                "{host} {path}"
+            );
+        }
+    }
+    // No list at all: the same rule, which is the default.
+    let d = state_from("hosts-nolist", &format!("[daemon]\napi_key = \"{KEY}\"\n"));
+    for host in ["hydra-go:8199", "192.0.2.10:8199", "box.lan", "localhost"] {
+        assert_eq!(
+            host_status(&d.state, host, "/health").await,
+            StatusCode::OK,
+            "{host}"
+        );
+    }
+    for host in ["rebind.example.com", "evil.com.", "rebind.example.com:8199"] {
+        for path in ["/health", "/metrics", "/api/login", "/api/v2/auth/login"] {
+            assert_eq!(
+                host_status(&d.state, host, path).await,
+                StatusCode::FORBIDDEN,
+                "no list: {host} {path}"
+            );
+        }
+    }
+    // The refusal names the host to add.
+    let req = axum::http::Request::builder()
+        .uri("/health")
+        .header("host", "Rebind.Example.com:8199")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let r = call(&s.state, "10.0.0.7", req).await;
+    let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+    let text = String::from_utf8_lossy(&body);
+    assert!(
+        text.contains("allowed_hosts") && text.contains("rebind.example.com"),
+        "{text}"
+    );
+    // No Host at all: as before.
+    let req = axum::http::Request::builder()
+        .uri("/health")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert_eq!(
+        call(&s.state, "10.0.0.7", req).await.status(),
+        StatusCode::OK
+    );
+}
+
+/// The startup screen and the rescue screen answer under the same rule.
+#[tokio::test]
+async fn the_startup_and_rescue_surfaces_judge_the_host_too() {
+    let cfg: Config =
+        toml::from_str("[daemon]\nallowed_hosts = [\"hydra.example.net\"]\n").unwrap();
+    let policy = HostPolicy::of(&cfg);
+    let app = with_host_policy(
+        Router::new().route("/health", get(|| async { "ok" })),
+        policy,
+        || true,
+    );
+    for (host, want) in [
+        ("hydra-go:8199", StatusCode::OK),
+        ("hydra.example.net", StatusCode::OK),
+        ("rebind.example.com", StatusCode::FORBIDDEN),
+    ] {
+        let req = axum::http::Request::builder()
+            .uri("/health")
+            .header("host", host)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            want,
+            "{host}"
+        );
+    }
+}
+
+/// One warning at start when the API is on plain HTTP beyond this machine and
+/// leaves `/metrics` or the detail of `/health` public; none when it is
+/// loopback only, behind an https address, or both are behind the key.
+#[test]
+fn the_exposure_warning_names_what_is_public() {
+    let cfg = |toml: &str| toml::from_str::<Config>(toml).unwrap();
+    assert!(
+        exposure_warning(&cfg("")).is_none(),
+        "default: both behind the key"
+    );
+    let w = exposure_warning(&cfg(
+        "[daemon]\nmetrics_require_key = false\nhealth_detail_requires_key = false\n",
+    ))
+    .expect("both opened by hand");
+    assert!(w.contains("/metrics") && w.contains("/health"), "{w}");
+    let w = exposure_warning(&cfg("[daemon]\nmetrics_require_key = false\n")).unwrap();
+    assert!(w.contains("/metrics") && !w.contains("/health"), "{w}");
+    assert!(exposure_warning(&cfg(
+        "[daemon]\nmetrics_require_key = true\nhealth_detail_requires_key = true\n"
+    ))
+    .is_none());
+    let open = "metrics_require_key = false\nhealth_detail_requires_key = false\n";
+    assert!(
+        exposure_warning(&cfg(&format!("[daemon]\napi_host = \"127.0.0.1\"\n{open}"))).is_none()
+    );
+    assert!(
+        exposure_warning(&cfg(&format!("[daemon]\napi_host = \"localhost\"\n{open}"))).is_none()
+    );
+    assert!(exposure_warning(&cfg(&format!("[daemon]\napi_host = \"::1\"\n{open}"))).is_none());
+    assert!(exposure_warning(&cfg(&format!(
+        "[daemon]\npublic_url = \"https://h.example.net\"\n{open}"
+    )))
+    .is_none());
+    assert!(exposure_warning(&cfg(&format!(
+        "[daemon]\napi_host = \"192.0.2.10\"\n{open}"
+    )))
+    .is_some());
+}
+
+/// By default `/health` without the key is the status word and the version
+/// (what a Docker healthcheck and the installer read), `/metrics` is refused,
+/// and the key brings both back in full; `Daemon::default()` and an empty
+/// config say the same.
+#[tokio::test]
+async fn health_detail_and_metrics_want_the_key_by_default() {
+    assert!(Config::default().daemon.metrics_needs_key());
+    assert!(Config::default().daemon.health_detail_needs_key());
+    let empty: Config = toml::from_str("").unwrap();
+    assert!(empty.daemon.metrics_needs_key() && empty.daemon.health_detail_needs_key());
+    let open: Config = toml::from_str(
+        "[daemon]\nmetrics_require_key = false\nhealth_detail_requires_key = false\n",
+    )
+    .unwrap();
+    assert!(!open.daemon.metrics_needs_key() && !open.daemon.health_detail_needs_key());
+
+    let s = state_from("d69-default", &format!("[daemon]\napi_key = \"{KEY}\"\n"));
+    let get = |path: &'static str, key: bool| {
+        let mut b = axum::http::Request::builder().uri(path);
+        if key {
+            b = b.header("x-api-key", KEY);
+        }
+        b.body(axum::body::Body::empty()).unwrap()
+    };
+    let r = call(&s.state, "10.0.0.7", get("/health", false)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(keys, ["status", "version"], "{v}");
+
+    let r = call(&s.state, "10.0.0.7", get("/health", true)).await;
+    let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    for k in ["uptime", "checks", "problems"] {
+        assert!(v.get(k).is_some(), "{k} comes with the key: {v}");
+    }
+
+    let r = call(&s.state, "10.0.0.7", get("/metrics", false)).await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    let r = call(&s.state, "10.0.0.7", get("/metrics", true)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+}
+
+/// `tls_cert` and `tls_key` are read from `[daemon]`; with both set the API
+/// is https (no plain-HTTP warning, a Secure session cookie), and with neither
+/// it is http as before.
+#[test]
+fn the_tls_settings_are_read_from_the_daemon_section() {
+    let none: Config = toml::from_str("").unwrap();
+    assert!(!none.daemon.tls_enabled());
+    let one: Config = toml::from_str("[daemon]\ntls_cert = \"/c/cert.pem\"\n").unwrap();
+    assert!(!one.daemon.tls_enabled());
+    let both: Config =
+        toml::from_str("[daemon]\ntls_cert = \"/c/cert.pem\"\ntls_key = \"/c/key.pem\"\n").unwrap();
+    assert!(both.daemon.tls_enabled());
+    let open = "metrics_require_key = false\nhealth_detail_requires_key = false\n";
+    let plain: Config = toml::from_str(&format!("[daemon]\n{open}")).unwrap();
+    assert!(exposure_warning(&plain).is_some());
+    let tls: Config = toml::from_str(&format!(
+        "[daemon]\n{open}tls_cert = \"/c/cert.pem\"\ntls_key = \"/c/key.pem\"\n"
+    ))
+    .unwrap();
+    assert!(exposure_warning(&tls).is_none());
 }

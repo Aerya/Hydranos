@@ -286,6 +286,31 @@ impl Drop for EngineHost {
     }
 }
 
+/// One torrent to say `stopped` for: its state, the policy and port to say it
+/// with, and the breaker of its engine.
+type Departure = (
+    std::sync::Arc<typhon_engine::torrent::meta::TorrentState>,
+    std::sync::Arc<crate::announce::policy::Policy>,
+    u16,
+    std::sync::Arc<crate::announce::breaker::Breaker>,
+);
+
+/// How many `stopped` announces a removal may have in flight at once, all
+/// engines together (I2P, whose departures last minutes, has a pool of its
+/// own). A bulk delete of started torrents used to send one per copy at the
+/// same instant.
+const DEPARTURES_AT_ONCE: usize = 16;
+
+fn departure_permits(i2p: bool) -> &'static tokio::sync::Semaphore {
+    static PERMITS: std::sync::OnceLock<[tokio::sync::Semaphore; 2]> = std::sync::OnceLock::new();
+    &PERMITS.get_or_init(|| {
+        [
+            tokio::sync::Semaphore::new(DEPARTURES_AT_ONCE),
+            tokio::sync::Semaphore::new(DEPARTURES_AT_ONCE),
+        ]
+    })[usize::from(i2p)]
+}
+
 impl EngineHost {
     /// Build the engines described by the config and load their durable state.
     ///
@@ -560,6 +585,13 @@ impl EngineHost {
     /// flag -- it is a different call.
     pub async fn start(config: &Config, config_dir: &std::path::Path) -> Self {
         let host = Self::offline(config, config_dir);
+        // No piece is written until `pathclaim::install_claim_probe` has run
+        // (after the store opens): before it, an existing file named by
+        // another torrent cannot be told from the torrent's own. Only the
+        // daemon waits; `offline` builds (tests) install no probe.
+        for e in host.engines() {
+            e.disk.hold_writes_until_probe();
+        }
         crate::startup::set_phase(crate::startup::Phase::Connecting);
         host.connect(config, config_dir).await;
         host
@@ -852,11 +884,7 @@ impl EngineHost {
     /// not sent in time is left to the trackers' own timeouts, which is what
     /// libtorrent does with its 5-second `stop_tracker_timeout`.
     pub async fn depart_all(&self, budget: std::time::Duration) -> usize {
-        let mut work: Vec<(
-            std::sync::Arc<typhon_engine::torrent::meta::TorrentState>,
-            std::sync::Arc<crate::announce::policy::Policy>,
-            u16,
-        )> = Vec::new();
+        let mut work: Vec<Departure> = Vec::new();
         let mut engines: Vec<&Engine> = self.engines().iter().collect();
         engines.sort_by_key(|e| (e.swarm_network_i2p, e.role != "race"));
         for engine in engines {
@@ -876,6 +904,7 @@ impl EngineHost {
                         t,
                         policy.clone(),
                         engine.manager.announced_port(engine.session.listen_port),
+                        engine.announce_cache.breaker().clone(),
                     ));
                 }
             }
@@ -895,8 +924,10 @@ impl EngineHost {
             set.spawn(async move {
                 loop {
                     let next = queue.lock().unwrap_or_else(|p| p.into_inner()).next();
-                    let Some((t, policy, port)) = next else { break };
-                    crate::announce::runner::depart(t, policy, port).await;
+                    let Some((t, policy, port, breaker)) = next else {
+                        break;
+                    };
+                    crate::announce::runner::depart(t, policy, port, &breaker).await;
                     done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             });
@@ -923,6 +954,8 @@ impl EngineHost {
         };
         let policy = handle.read().unwrap_or_else(|p| p.into_inner()).clone();
         let port = engine.manager.announced_port(engine.session.listen_port);
+        let breaker = engine.announce_cache.breaker().clone();
+        let i2p = engine.swarm_network_i2p;
         let budget = if engine.swarm_network_i2p {
             // depart visits trackers sequentially; each SAM HTTP request can take 210 s.
             let trackers = t
@@ -938,9 +971,18 @@ impl EngineHost {
         };
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
-                let _ =
-                    tokio::time::timeout(budget, crate::announce::runner::depart(t, policy, port))
-                        .await;
+                // A bulk removal queues one task per copy: only a few send at
+                // a time, the rest wait here (a parked task costs next to
+                // nothing). The budget starts once the permit is held, so a
+                // queued departure is not cut short by the ones ahead of it.
+                // I2P departures last minutes: their own pool, so they never
+                // hold up the clearnet ones.
+                let _permit = departure_permits(i2p).acquire().await;
+                let _ = tokio::time::timeout(
+                    budget,
+                    crate::announce::runner::depart(t, policy, port, &breaker),
+                )
+                .await;
             });
         }
     }
@@ -1694,6 +1736,11 @@ fn engine_config(
         "proxy_v2_trusted_sources": session.proxy_v2_trusted_sources,
         "listen_when_proxied": session.listen_when_proxied.unwrap_or(true),
     });
+    // Absent stays absent: it is the engine's built-in rule, and `[]` is a
+    // different answer (no source trusted).
+    if let Some(list) = &session.trusted_proxies {
+        v["trusted_proxies"] = serde_json::json!(list);
+    }
     // An unwritten port keeps the engine's own default (1080) rather than 0,
     // which no SOCKS5 server listens on.
     if session.socks5_outbound_port != 0 {
@@ -1772,6 +1819,21 @@ mod network_wiring_tests {
 "
             ))
             .webseed_allow_internal
+        );
+    }
+
+    /// `trusted_proxies` reaches the engine as written: absent stays absent
+    /// (the built-in rule), `[]` stays empty (no source trusted).
+    #[test]
+    fn trusted_proxies_reaches_the_engine_and_absent_stays_absent() {
+        assert_eq!(cfg_of(&session("")).trusted_proxies, None);
+        assert_eq!(
+            cfg_of(&session("trusted_proxies = []\n")).trusted_proxies,
+            Some(vec![])
+        );
+        assert_eq!(
+            cfg_of(&session("trusted_proxies = [\"192.0.2.0/24\"]\n")).trusted_proxies,
+            Some(vec!["192.0.2.0/24".to_string()])
         );
     }
 
@@ -1930,6 +1992,61 @@ mod network_wiring_tests {
             }
         });
         (port, seen)
+    }
+
+    /// ⭐ An engine with two bindings, each with its own configured id: a
+    /// torrent announces as `peer_id_or` of the first binding's id, and that
+    /// is the id it presents on either binding (the listeners and dials hand
+    /// their binding's id to `peer_id_or`, which keeps only its fingerprint).
+    /// A binding naming another client is given the engine's id instead, so
+    /// the fingerprint is the client's on every binding.
+    #[test]
+    fn a_torrent_announces_the_id_it_presents_on_every_binding() {
+        let s = session("");
+        let mut cfg = cfg_of(&s);
+        let fp = cfg.peer_fingerprint.clone();
+        let with: typhon_engine::config::EngineConfig = toml::from_str(&format!(
+            "[[bindings]]\nlisten_addr = \"127.0.0.1\"\nlisten_port = 6881\n\
+             peer_id = \"{fp}bindingAAAAA\"\n\
+             [[bindings]]\nlisten_addr = \"127.0.0.1\"\nlisten_port = 6882\n\
+             peer_id = \"-qB5220-abcdefghijkl\"\n"
+        ))
+        .expect("bindings");
+        cfg.bindings = with.bindings;
+        let bindings = cfg.resolved_bindings();
+        assert_eq!(bindings.len(), 2);
+        assert_ne!(bindings[0].peer_id, bindings[1].peer_id, "the fixture");
+        let policy = announce_policy(&Config::default(), &s, &cfg);
+
+        let dir = std::env::temp_dir().join(format!("hydra-pid-bind-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(dir.join("resume"));
+        let mgr = Arc::new(TorrentManager::new(
+            dir.to_string_lossy().into_owned(),
+            dir.join("resume").to_string_lossy().into_owned(),
+            Arc::new(DiskManager::new(16)),
+        ));
+        let mut info = b"d6:lengthi16384e4:name3:pid12:piece lengthi16384e6:pieces20:".to_vec();
+        info.extend_from_slice(&[0x5Au8; 20]);
+        info.push(b'e');
+        let mut blob = b"d4:info".to_vec();
+        blob.extend_from_slice(&info);
+        blob.push(b'e');
+        let (ih, _) = mgr
+            .add_torrent_bytes(&blob, dir.to_str().unwrap(), true, true)
+            .unwrap();
+        let torrent = mgr.get(&ih).unwrap();
+
+        let announced = crate::announce::runner::torrent_peer_id(&torrent, &policy);
+        assert_eq!(&announced.as_bytes()[..8], fp.as_bytes());
+        for b in &bindings {
+            assert_eq!(
+                announced.as_bytes(),
+                &torrent.peer_id_or(b.peer_id),
+                "binding {} presents another id than the one announced",
+                b.id
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     const IH: &str = "0123456789abcdef0123456789abcdef01234567";

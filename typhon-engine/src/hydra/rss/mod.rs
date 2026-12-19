@@ -172,6 +172,53 @@ pub fn mask_url(url: &str) -> String {
     )
 }
 
+/// A tracker's URL as the model or a log may read it: scheme, host and port,
+/// credentials, query and fragment dropped (`?***`), and from the path only
+/// the segments a tracker writes itself (`announce`, `scrape` and their
+/// `.php` forms); every other segment is a key or may hold one, whatever its
+/// length or characters, and becomes `***`. Unlike `mask_url`, which keeps
+/// readable paths for feeds, nothing here is judged by how much it looks
+/// like a key. A magnet keeps its info hash only. A host that carries the key
+/// (a subdomain) is not recognised.
+pub fn mask_tracker_url(url: &str) -> String {
+    let u = url.trim();
+    if u.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("magnet:"))
+    {
+        return mask_url(u);
+    }
+    let Some((scheme, rest)) = u.split_once("://") else {
+        return "<url>".into();
+    };
+    let (before, had_query) = match rest.find(['?', '#']) {
+        Some(i) => (&rest[..i], true),
+        None => (rest, false),
+    };
+    let (authority, path) = match before.find('/') {
+        Some(i) => (&before[..i], &before[i..]),
+        None => (before, ""),
+    };
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let path: Vec<&str> = path
+        .split('/')
+        .map(|seg| {
+            let keep = ["", "announce", "scrape", "announce.php", "scrape.php"]
+                .iter()
+                .any(|k| seg.eq_ignore_ascii_case(k));
+            if keep {
+                seg
+            } else {
+                "***"
+            }
+        })
+        .collect();
+    format!(
+        "{scheme}://{host}{}{}",
+        path.join("/"),
+        if had_query { "?***" } else { "" }
+    )
+}
+
 pub(crate) fn is_magnet(u: &str) -> bool {
     u.len() > 8
         && u.get(..8)
@@ -282,10 +329,59 @@ pub fn feed_engine(state: &AppState, feed_url: &str, rules: &[Rule]) -> String {
     crate::api::placement(state, rule.map(|r| r.category.as_str()).unwrap_or(""), "").0
 }
 
+/// `announce_cleartext_passkey` for a feed's URL or an article's link: an
+/// `http://` URL that carries a key (`carries_key`) travels it unencrypted,
+/// like a tracker's announce URL. `refuse` is an error (the fetch is not
+/// made), `warn` (the default) one log line per host and the fetch goes on
+/// unchanged, `allow` nothing.
+pub(crate) fn cleartext_key_gate(state: &AppState, url: &str) -> Result<(), String> {
+    use crate::announce::policy::{first_cleartext_note, CleartextPasskey};
+    let mode = CleartextPasskey::parse(&state.cfg().announce_cleartext_passkey);
+    if mode == CleartextPasskey::Allow || !typhon_engine::tracker::carries_key_in_clear(url) {
+        return Ok(());
+    }
+    if mode == CleartextPasskey::Refuse {
+        return Err(format!(
+            "{}: refused, the URL carries a key unencrypted over http:// (announce_cleartext_passkey = \"refuse\")",
+            mask_url(url)
+        ));
+    }
+    let host = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
+    if first_cleartext_note(&host) {
+        // The host only: the URL carries the key.
+        tracing::warn!(host = %host, "rss: a feed or article URL carries a key unencrypted over http://; set announce_cleartext_passkey to \"refuse\" to skip it");
+    }
+    Ok(())
+}
+
 /// GET `url` by `route`, at most `max` bytes, with the client's User-Agent.
 /// Errors name the URL masked, never whole.
 pub async fn fetch(route: &Route, url: &str, max: usize) -> Result<Vec<u8>, String> {
     fetch_via(route, url, max, &[], typhon_engine::webseed::is_internal_ip).await
+}
+
+/// `fetch` of an article's link, judged by the FEED's URL: the link is the
+/// feed's to write, so it says nothing of where the fetch may go. A feed on an
+/// internal host (a Prowlarr by its Docker name) keeps its internal links; a
+/// public feed cannot send the client to an internal address.
+pub async fn fetch_from(
+    route: &Route,
+    url: &str,
+    feed_url: &str,
+    max: usize,
+) -> Result<Vec<u8>, String> {
+    fetch_from_via(
+        route,
+        url,
+        Some(feed_url),
+        max,
+        &[],
+        typhon_engine::webseed::is_internal_ip,
+    )
+    .await
 }
 
 /// `fetch` with `hosts` names resolved to fixed addresses instead of by DNS,
@@ -294,6 +390,18 @@ pub async fn fetch(route: &Route, url: &str, max: usize) -> Result<Vec<u8>, Stri
 pub(crate) async fn fetch_via(
     route: &Route,
     url: &str,
+    max: usize,
+    hosts: &[(&str, std::net::IpAddr)],
+    is_internal: fn(std::net::IpAddr) -> bool,
+) -> Result<Vec<u8>, String> {
+    fetch_from_via(route, url, None, max, hosts, is_internal).await
+}
+
+/// `fetch_via`, the start judged by `origin` when there is one, else by `url`.
+pub(crate) async fn fetch_from_via(
+    route: &Route,
+    url: &str,
+    origin: Option<&str>,
     max: usize,
     hosts: &[(&str, std::net::IpAddr)],
     is_internal: fn(std::net::IpAddr) -> bool,
@@ -307,7 +415,28 @@ pub(crate) async fn fetch_via(
     // host is listed in `[daemon] bypass`: a feed on the LAN cannot be reached
     // through a tunnel, so it is fetched by the host's default route.
     let route = &typhon_engine::egress::route_for(route, url);
-    let guard = std::sync::Arc::new(typhon_engine::webseed::StartGuard::for_url(url));
+    let guard = std::sync::Arc::new(match origin {
+        Some(o) => typhon_engine::egress::start_guard_from(route, o, hosts, is_internal).await,
+        None => typhon_engine::webseed::StartGuard::for_url(url),
+    });
+    // A start that is public does not reach an address written out: the
+    // resolver only sees names.
+    if origin.is_some() && !guard.began_internal() {
+        let written = reqwest::Url::parse(url).ok().and_then(|u| match u.host() {
+            Some(url::Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
+            Some(url::Host::Ipv6(ip)) => Some(std::net::IpAddr::V6(ip)),
+            _ => None,
+        });
+        let host = reqwest::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_default();
+        if typhon_engine::webseed::is_internal_host(&host) || written.is_some_and(is_internal) {
+            return Err(format!(
+                "{shown}: refused, an internal address from a public feed"
+            ));
+        }
+    }
     let client = typhon_engine::egress::client_resolving(route, hosts, guard, is_internal)?;
     let mut resp = client
         .get(url)
@@ -783,9 +912,14 @@ async fn fetch_feed(state: &AppState, id: i64) -> Result<Option<Loading>, Refusa
         Err(why) => Err(format!(
             "not fetched: the way out of engine {engine} is closed ({why})"
         )),
-        Ok((route, _)) => match fetch(&route, &feed.url, MAX_FEED_BYTES).await {
-            Ok(bytes) => parse::parse(&bytes).map_err(|e| format!("{}: {e}", mask_url(&feed.url))),
+        Ok((route, _)) => match cleartext_key_gate(state, &feed.url) {
             Err(e) => Err(e),
+            Ok(()) => match fetch(&route, &feed.url, MAX_FEED_BYTES).await {
+                Ok(bytes) => {
+                    parse::parse(&bytes).map_err(|e| format!("{}: {e}", mask_url(&feed.url)))
+                }
+                Err(e) => Err(e),
+            },
         },
     };
     let mut fresh = 0;
@@ -1146,6 +1280,7 @@ pub async fn add_article(
             format!("not a link this client can add: {}", mask_url(&url))
         }));
     }
+    cleartext_key_gate(state, &url).map_err(AddError::Refused)?;
     // The engine that will add it is chosen BEFORE the download, and the file
     // leaves by that engine's way out: a passkey tied to an IP must not be
     // fetched by one engine and announced by another. The size of the new
@@ -1166,7 +1301,16 @@ pub async fn add_article(
             "not fetched: the way out of engine {engine} is closed ({why})"
         ))
     })?;
-    let bytes = fetch(&route, &url, MAX_TORRENT_BYTES)
+    // The link is the feed's to write: the fetch is judged by the feed's URL.
+    let feed_url = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|s| s.rss_feeds().ok())
+        .and_then(|fs| fs.into_iter().find(|f| f.id == a.feed_id))
+        .map(|f| f.url)
+        .ok_or_else(|| AddError::Refused("the article's feed is gone".into()))?;
+    let bytes = fetch_from(&route, &url, &feed_url, MAX_TORRENT_BYTES)
         .await
         .map_err(AddError::Transient)?;
     if let Err(e) = typhon_engine::torrent::metainfo::parse_torrent_bytes(&bytes) {

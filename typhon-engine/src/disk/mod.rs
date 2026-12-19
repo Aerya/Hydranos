@@ -74,12 +74,59 @@ fn check_open_identity(
     Ok(())
 }
 
+/// Whether `real`, the canonical form of `path`, names another place: the path
+/// goes through a link. On Windows the canonical form is the verbatim one
+/// (`\\?\C:\...`, `\\?\UNC\...`) and its case is the disk's, so both are
+/// compared without the prefix, without case and with one separator.
+#[cfg(any(windows, test))]
+fn windows_names_differ(path: &str, real: &str) -> bool {
+    fn plain(s: &str) -> String {
+        let s = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            s.to_string()
+        };
+        s.replace('/', r"\").trim_end_matches('\\').to_lowercase()
+    }
+    plain(path) != plain(real)
+}
+
+fn goes_through_link(path: &std::path::Path, real: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    return windows_names_differ(&path.to_string_lossy(), &real.to_string_lossy());
+    #[cfg(not(windows))]
+    return real != path;
+}
+
+/// (volume serial, file index) of an open file: what tells two handles on the
+/// same file from two files.
+#[cfg(windows)]
+fn windows_file_id(f: &File) -> std::io::Result<FileId> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    // SAFETY: a zeroed plain-data struct, a valid open handle, and a valid out
+    // pointer to that struct.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((
+        u64::from(info.dwVolumeSerialNumber),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
+}
+
 /// After a data file is opened, ALWAYS, as its descriptor enters the cache
-/// (never per block): resolve the path; if it goes through a link, the target
-/// has to pass the installed policy; and in every case the descriptor has to
-/// be the file the path (or its target) names now, which closes a link put
-/// there between any earlier look and the open. Unix only: Windows opens
-/// follow links as before and no reparse point is looked at.
+/// (never per block): resolve the path; if it goes through a link (a symbolic
+/// link, or on Windows a junction too), the target has to pass the installed
+/// policy; and in every case the descriptor has to be the file the path (or
+/// its target) names now, which closes a link put there between any earlier
+/// look and the open.
 #[cfg(unix)]
 fn vet_opened(path: &std::path::Path, f: &File) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
@@ -89,7 +136,7 @@ fn vet_opened(path: &std::path::Path, f: &File) -> std::io::Result<()> {
             "{path:?} cannot be resolved after it was opened ({e}), refused"
         ))
     })?;
-    let named = if canon != path {
+    let named = if goes_through_link(path, &canon) {
         judge_target(path, &canon)?;
         std::fs::metadata(&canon)?
     } else {
@@ -103,7 +150,32 @@ fn vet_opened(path: &std::path::Path, f: &File) -> std::io::Result<()> {
     )
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn vet_opened(path: &std::path::Path, f: &File) -> std::io::Result<()> {
+    let canon = std::fs::canonicalize(path).map_err(|e| {
+        std::io::Error::other(format!(
+            "{path:?} cannot be resolved after it was opened ({e}), refused"
+        ))
+    })?;
+    if goes_through_link(path, &canon) {
+        judge_target(path, &canon)?;
+    }
+    // What the path names now, opened by its resolved name (a folder, or a
+    // name that no longer opens, is refused).
+    let named = File::open(&canon).map_err(|e| {
+        std::io::Error::other(format!(
+            "{path:?} names something that does not open as a file ({e}), refused"
+        ))
+    })?;
+    check_open_identity(
+        path,
+        windows_file_id(f)?,
+        windows_file_id(&named)?,
+        std::fs::metadata(&canon)?.is_file(),
+    )
+}
+
+#[cfg(not(any(unix, windows)))]
 fn vet_opened(_path: &std::path::Path, _f: &File) -> std::io::Result<()> {
     Ok(())
 }
@@ -112,20 +184,20 @@ fn vet_opened(_path: &std::path::Path, _f: &File) -> std::io::Result<()> {
 /// there, if it is reached through a link, has to pass the policy, so nothing is
 /// made (even briefly) where the policy forbids it.
 fn vet_creation(path: &std::path::Path) -> std::io::Result<()> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     for above in path.ancestors().skip(1) {
         // Not there yet (or a link to nothing, which no creation goes
         // through): what is above it decides.
         let Ok(real) = std::fs::canonicalize(above) else {
             continue;
         };
-        if real != above {
+        if goes_through_link(above, &real) {
             let rest = path.strip_prefix(above).unwrap_or(path);
             judge_target(path, &real.join(rest))?;
         }
         break;
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let _ = path;
     Ok(())
 }
@@ -255,7 +327,67 @@ fn open_vetted(path: &std::path::Path) -> std::io::Result<File> {
         }
         return Err(e);
     }
+    // A file made here without preallocation is sparse where the file system
+    // has that notion (NTFS): a piece far into it then leaves a hole instead
+    // of zero-filling the whole gap. With preallocation the file is grown to
+    // its size and its clusters are wanted, so it is left as it is.
+    if created && !PREALLOCATE.load(Ordering::Relaxed) {
+        mark_sparse(path, &f);
+    }
     Ok(f)
+}
+
+/// Mark a file just created as sparse (`FSCTL_SET_SPARSE`). A refusal (a
+/// file system without sparse files, a share) is only said, once: the file is
+/// written as before, with nothing lost. Nothing to do off Windows, where a
+/// write past the end already leaves a hole.
+#[cfg(windows)]
+fn mark_sparse(path: &std::path::Path, f: &File) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    let mut returned = 0u32;
+    // SAFETY: a valid open handle, no input or output buffer, a valid out
+    // pointer for the byte count, no overlapped I/O.
+    let ok = unsafe {
+        DeviceIoControl(
+            f.as_raw_handle() as _,
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 && !SPARSE_UNSUPPORTED_WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %std::io::Error::last_os_error(),
+            "this volume would not mark a new file sparse; files are written as they come"
+        );
+    }
+}
+
+#[cfg(windows)]
+static SPARSE_UNSUPPORTED_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(windows))]
+fn mark_sparse(path: &std::path::Path, _f: &File) {
+    #[cfg(test)]
+    sparse_marked_for_test().lock().push(path.to_path_buf());
+    #[cfg(not(test))]
+    let _ = path;
+}
+
+/// The files `mark_sparse` was asked about, for tests (Windows does the real
+/// call, which a Unix test cannot see).
+#[cfg(all(test, not(windows)))]
+fn sparse_marked_for_test() -> &'static Mutex<Vec<PathBuf>> {
+    static M: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 /// Remove `path` if it is, still, the empty regular file `f` that this
@@ -658,6 +790,62 @@ fn reserve(_file: &File, _len: u64) -> std::io::Result<()> {
 /// no-op, and the Settings tab says so.
 pub const PREALLOCATE_SUPPORTED: bool = cfg!(any(target_os = "linux", windows));
 
+/// Free bytes where `path` would land: the nearest folder above it that is
+/// there is asked, so a save path not made yet still gets an answer. None when
+/// the system cannot say (then nothing is refused on that account).
+#[cfg(unix)]
+fn free_bytes_near(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let near = path.ancestors().find(|a| a.exists())?;
+    let c = std::ffi::CString::new(near.as_os_str().as_bytes()).ok()?;
+    // SAFETY: zeroed plain integers, filled by the call below.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a NUL-terminated path and a buffer of the size announced.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+
+#[cfg(windows)]
+fn free_bytes_near(path: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let near = path.ancestors().find(|a| a.exists())?;
+    let mut wide: Vec<u16> = near.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+    // SAFETY: a NUL-terminated wide path and three valid out pointers.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+    (ok != 0).then_some(avail)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn free_bytes_near(_path: &std::path::Path) -> Option<u64> {
+    None
+}
+
+/// What reserving `len` bytes of the file at `full` still takes from the
+/// volume: the declared size less what the file already holds (on Unix its
+/// allocated blocks, since `fallocate` fills a hole too; elsewhere its length).
+/// A file already as long as `len` takes nothing.
+fn still_to_reserve(full: &std::path::Path, len: u64) -> u64 {
+    let Ok(m) = std::fs::metadata(full) else {
+        return len;
+    };
+    if m.len() >= len {
+        return 0;
+    }
+    #[cfg(unix)]
+    let held = {
+        use std::os::unix::fs::MetadataExt;
+        m.len().min(m.blocks().saturating_mul(512))
+    };
+    #[cfg(not(unix))]
+    let held = m.len();
+    len.saturating_sub(held)
+}
+
 /// Reserve every file of `plan`. `skip` names the ones that must not be
 /// touched before they are compared (another torrent or hardlink names them).
 /// ENOSPC fails with a message that says so; a file system with no fallocate
@@ -667,10 +855,25 @@ fn preallocate(
     plan: &[(PathBuf, u64)],
     skip: impl Fn(&std::path::Path) -> bool,
 ) -> Result<(), String> {
-    for (rel, len) in plan {
-        if skip(rel) {
-            continue;
+    // What is left to reserve against what is free, BEFORE anything is
+    // reserved: a set that cannot fit gives the same "not enough space" error
+    // the first ENOSPC would, without pinning the files that would have fit.
+    // `skip` is asked once per file, here.
+    let todo: Vec<&(PathBuf, u64)> = plan.iter().filter(|(rel, _)| !skip(rel)).collect();
+    let needed = todo.iter().fold(0u64, |n, (rel, len)| {
+        n.saturating_add(still_to_reserve(&save_path.join(rel), *len))
+    });
+    if needed > 0 {
+        if let Some(free) = free_bytes_near(save_path) {
+            if needed > free {
+                return Err(format!(
+                    "not enough space to reserve {:?} ({} bytes): {} bytes free",
+                    save_path, needed, free
+                ));
+            }
         }
+    }
+    for (rel, len) in todo {
         let full = save_path.join(rel);
         create_parent(&full)?;
         let file = get_or_open_rw(&full).map_err(|e| format!("open write {:?}: {}", full, e))?;
@@ -814,9 +1017,28 @@ pub struct DiskManager {
     /// below its save path). Set by the host that knows the other torrents;
     /// without it only a hardlink protects a file.
     claim_probe: OnceLock<ClaimProbe>,
+    /// `false` while writes wait for the claim probe (`hold_writes_until_probe`);
+    /// open (`true`) by default, so a manager nobody holds never waits.
+    probe_gate: tokio::sync::watch::Sender<bool>,
+    /// When (unix seconds) a held write last said so: one line per
+    /// `PROBE_WAIT_LOG` for the whole manager, however many writes wait.
+    probe_wait_said: AtomicU64,
     /// Read-aheads under way for this engine (`prefetch_next`), at most
     /// `readcache::PREFETCH_MAX`.
     prefetches: Arc<AtomicUsize>,
+}
+
+/// How often a held write says it is still waiting for the claim probe.
+const PROBE_WAIT_LOG: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether a line last written at `last` (unix seconds) may be written again
+/// at `now`: once per `every`, and only by one of the callers racing for it.
+fn once_per(last: &AtomicU64, now: u64, every: u64) -> bool {
+    let prev = last.load(Ordering::Relaxed);
+    now >= prev.saturating_add(every)
+        && last
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
 }
 
 /// The files other torrents name, for the torrent with this info hash.
@@ -863,6 +1085,8 @@ impl DiskManager {
             cache,
             written: Arc::new(Mutex::new(HashMap::new())),
             claim_probe: OnceLock::new(),
+            probe_gate: tokio::sync::watch::channel(true).0,
+            probe_wait_said: AtomicU64::new(0),
             prefetches: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -876,6 +1100,42 @@ impl DiskManager {
     /// ignored.
     pub fn set_claim_probe(&self, probe: ClaimProbe) {
         let _ = self.claim_probe.set(probe);
+        self.probe_gate.send_replace(true);
+    }
+
+    /// From now on a piece is not written (nor refused: `write_piece` waits)
+    /// until `set_claim_probe` has been called. The host that will install a
+    /// probe calls this when it builds the engine, so no piece lands in an
+    /// existing file in the window before the probe can say who else names it.
+    pub fn hold_writes_until_probe(&self) {
+        if self.claim_probe.get().is_none() {
+            self.probe_gate.send_replace(false);
+        }
+    }
+
+    /// Returns once writes are allowed. Says so, every `PROBE_WAIT_LOG`, if
+    /// the probe is slow to come: a daemon that never installs it is waiting
+    /// on purpose, not hung.
+    async fn writes_allowed(&self) {
+        let mut gate = self.probe_gate.subscribe();
+        let mut waited = std::time::Duration::ZERO;
+        while !*gate.borrow_and_update() {
+            match tokio::time::timeout(PROBE_WAIT_LOG, gate.changed()).await {
+                Ok(_) => {}
+                Err(_) => {
+                    waited += PROBE_WAIT_LOG;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    if once_per(&self.probe_wait_said, now, PROBE_WAIT_LOG.as_secs()) {
+                        tracing::warn!(
+                            "[disk] still holding writes ({}s): the claim probe is not installed yet",
+                            waited.as_secs()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Make every file written since the last sync durable, and say how many
@@ -1092,6 +1352,10 @@ impl DiskManager {
         piece: u32,
         data: Vec<u8>,
     ) -> Result<bool, String> {
+        // Before anything below can touch the disk: while the host has not said
+        // how to find the files other torrents name, an existing file cannot
+        // be told from the torrent's own.
+        self.writes_allowed().await;
         // A seed-only torrent never writes its data: no file, no directory, no
         // preallocation, before anything below can touch the disk.
         if torrent.is_seed_only() {
@@ -1406,8 +1670,10 @@ impl DiskManager {
 
 /// Whether a piece written into `rel` must be compared with the disk, found out
 /// once per file and kept in `verdicts`. A file that is not there is the
-/// torrent's own to create: no. One that is there is protected when another
-/// name points at it (a link count above one) or another torrent names it.
+/// torrent's own to create: no. A stat that fails for a reason other than
+/// "nothing there" says nothing of the kind: compare, and keep no verdict. One
+/// that is there is protected when another name points at it (a link count
+/// above one) or another torrent names it.
 /// A normal download costs one `stat` per file, the first time it is written.
 ///
 /// A link that appears WHILE the torrent downloads (an import hardlinking the
@@ -1432,7 +1698,22 @@ fn must_compare(
     // (verdict, whether it may be kept). Nothing here holds the lock: the probe
     // can take a while and every other piece of the torrent asks the same cache.
     let (verdict, keep) = match std::fs::metadata(save_path.join(rel)) {
-        Err(_) => (false, true),
+        // Nothing can be there: the file does not exist, or a folder on its
+        // way is a file (the create-folder step says so, with the right words).
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            (false, true)
+        }
+        // Any other answer (no right to look, a link loop, a failing disk)
+        // does not say the file is not there. Compare, as for a file that is:
+        // `holds_bytes` reads it, or says it cannot, and the piece is then
+        // refused. And keep nothing, so the next piece asks again once the
+        // error is gone.
+        Err(_) => (true, false),
         Ok(m) if linked_elsewhere(&m) => (true, true),
         Ok(_) => match probe {
             // No way to ask yet (the host installs it after the engines
@@ -2295,6 +2576,112 @@ mod disk_tests {
         assert_eq!(&back[..], &a[..4096]);
     }
 
+    /// ⭐ A set that cannot fit in the free space fails with the "not enough
+    /// space" error BEFORE anything is reserved: the file that would have fit
+    /// is left alone, not pinned while the next one fails.
+    #[test]
+    fn n6_preallocate_refuses_before_reserving_when_it_cannot_fit() {
+        let root = std::env::temp_dir().join(format!("typhon-n6-nofit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // A first file that fits anywhere, then one no volume has room for.
+        let plan = vec![
+            (PathBuf::from("t/small.bin"), 1u64 << 20),
+            (PathBuf::from("t/huge.bin"), 1u64 << 50),
+        ];
+        let e = preallocate(&root, &plan, |_| false).expect_err("a petabyte cannot fit");
+        assert!(e.contains("not enough space"), "{e}");
+        let small = root.join("t/small.bin");
+        let reserved = std::fs::metadata(&small).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            reserved, 0,
+            "the small file was reserved before the refusal"
+        );
+        // What does fit is reserved as before.
+        let fits = vec![(PathBuf::from("t/small.bin"), 1u64 << 20)];
+        preallocate(&root, &fits, |_| false).unwrap();
+        assert_eq!(std::fs::metadata(&small).unwrap().len(), 1 << 20);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ⭐ A data file made without preallocation is marked sparse (the call
+    /// itself is Windows-only; here the request for it is what is seen); one
+    /// that was already there is not touched, and with preallocation the file
+    /// is not made sparse.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn n6_a_new_file_is_marked_sparse_only_without_preallocate() {
+        let _l = prealloc_lock().await;
+        set_preallocate(false);
+        let root = std::env::temp_dir().join(format!("typhon-n6-sparse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let marked = |p: &PathBuf| sparse_marked_for_test().lock().contains(p);
+
+        let fresh = root.join("fresh.bin");
+        open_rw_fresh(&fresh).unwrap();
+        assert!(marked(&fresh), "a new file was not marked sparse");
+
+        // Opened again, it is not new: no second mark.
+        sparse_marked_for_test().lock().retain(|p| p != &fresh);
+        open_rw_fresh(&fresh).unwrap();
+        assert!(!marked(&fresh), "an existing file was marked again");
+
+        // Preallocation wants the clusters: not sparse.
+        let _on = PreallocOn::new();
+        let reserved = root.join("reserved.bin");
+        open_rw_fresh(&reserved).unwrap();
+        assert!(!marked(&reserved), "a preallocated file was marked sparse");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ⭐ Windows, for real: a data file made without preallocation carries
+    /// the sparse attribute and a piece far into it leaves a hole instead of
+    /// zero-filling the gap; one that was already there, or made with
+    /// preallocation, is not marked.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn win_a_new_file_is_really_sparse_without_preallocate() {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::{FileExt, MetadataExt};
+        use windows_sys::Win32::Storage::FileSystem::GetCompressedFileSizeW;
+        const SPARSE: u32 = 0x200; // FILE_ATTRIBUTE_SPARSE_FILE
+        let _l = prealloc_lock().await;
+        set_preallocate(false);
+        let root = std::env::temp_dir().join(format!("typhon-win-sparse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let sparse = |p: &PathBuf| std::fs::metadata(p).unwrap().file_attributes() & SPARSE != 0;
+
+        let fresh = root.join("fresh.bin");
+        let f = open_rw_fresh(&fresh).unwrap();
+        assert!(sparse(&fresh), "a new file was not marked sparse");
+        // A piece 256 MiB in: the clusters before it are not allocated.
+        f.seek_write(b"x", 256 << 20).unwrap();
+        let wide: Vec<u16> = fresh.as_os_str().encode_wide().chain([0]).collect();
+        let mut high = 0u32;
+        // SAFETY: a NUL-terminated wide path and a valid out pointer.
+        let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+        let on_disk = (u64::from(high) << 32) | u64::from(low);
+        assert!(
+            on_disk < (16 << 20),
+            "the gap before the piece was allocated: {on_disk} bytes on disk"
+        );
+
+        // Already there: not touched.
+        let old = root.join("old.bin");
+        std::fs::write(&old, b"abc").unwrap();
+        open_rw_fresh(&old).unwrap();
+        assert!(!sparse(&old), "an existing file was marked");
+
+        // Preallocation wants the clusters: not sparse.
+        let _on = PreallocOn::new();
+        let reserved = root.join("reserved.bin");
+        open_rw_fresh(&reserved).unwrap();
+        assert!(!sparse(&reserved), "a preallocated file was marked sparse");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Off (the default): the file is as long as what was written.
     #[tokio::test]
     async fn without_preallocate_a_file_is_as_long_as_what_was_written() {
@@ -2574,6 +2961,38 @@ mod disk_tests {
         assert!(f.disk.write_piece(&f.torrent, 0, content).await.unwrap());
         f._mgr.save_all_resume();
         assert_eq!(f.disk.sync_written().synced, 0, "the sweep synced it first");
+    }
+
+    /// An immediate edit (rate cap, order, seed-only, trackers, save path)
+    /// writes the record from the live bitfield, so the bytes of the pieces
+    /// it claims reach the disk first, as in a sweep or a completion.
+    #[tokio::test]
+    async fn an_immediate_edit_syncs_the_written_pieces_before_it_saves_the_record() {
+        let content = vec![7u8; 4096];
+        let f = fixture("editsync", &content);
+        let ih = f.torrent.info_hash;
+        assert!(f
+            .disk
+            .write_piece(&f.torrent, 0, content.clone())
+            .await
+            .unwrap());
+        assert!(
+            f.disk.written_torrents().contains(&ih),
+            "the piece is written and not yet synced"
+        );
+
+        f._mgr.set_seed_only(&ih, true).expect("the edit is kept");
+        assert!(
+            !f.disk.written_torrents().contains(&ih),
+            "the record claiming the piece was saved before its bytes were synced"
+        );
+
+        f._mgr.set_seed_only(&ih, false).unwrap();
+        assert!(f.disk.write_piece(&f.torrent, 0, content).await.unwrap());
+        f._mgr
+            .set_torrent_rate_limits(&ih, Some(1 << 20), None)
+            .expect("the cap is kept");
+        assert!(!f.disk.written_torrents().contains(&ih));
     }
 
     /// A completion syncs its own torrent's files, not every file every
@@ -4191,6 +4610,73 @@ garbage
 mod claim_probe_tests {
     use super::*;
 
+    /// However many writes wait, the manager says so once per period.
+    #[test]
+    fn h8_the_wait_is_said_once_per_period_for_all_writes() {
+        let said = AtomicU64::new(0);
+        let at_once: usize = (0..200).filter(|_| once_per(&said, 1_000, 30)).count();
+        assert_eq!(at_once, 1, "{at_once} lines for one period");
+        assert!(!once_per(&said, 1_029, 30));
+        assert!(once_per(&said, 1_030, 30));
+    }
+
+    /// A write asked for before the probe is installed waits: an existing file
+    /// with one link and other bytes is left alone meanwhile, and once the
+    /// probe is installed it is the probe that judges the piece.
+    #[tokio::test]
+    async fn h8_a_write_waits_for_the_claim_probe() {
+        use crate::torrent::TorrentManager;
+        let content: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let root = std::env::temp_dir().join(format!("typhon-probe-gate-{}", std::process::id()));
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(root.join("resume")).unwrap();
+        let disk = Arc::new(DiskManager::new(16));
+        disk.hold_writes_until_probe();
+        let mgr = Arc::new(TorrentManager::new(
+            data.to_string_lossy().into_owned(),
+            root.join("resume").to_string_lossy().into_owned(),
+            disk.clone(),
+        ));
+        let mut info =
+            b"d6:lengthi4096e4:name11:payload.bin12:piece lengthi4096e6:pieces20:".to_vec();
+        info.extend_from_slice(&sha1_of(&content));
+        info.push(b'e');
+        let mut bytes = b"d4:info".to_vec();
+        bytes.extend_from_slice(&info);
+        bytes.push(b'e');
+        let blob = bytes.clone();
+        mgr.set_blob_source(Arc::new(move |_: &str| Some(blob.clone())));
+        let save = data.to_string_lossy().into_owned();
+        let (ih, _) = mgr.add_torrent_bytes(&bytes, &save, true, false).unwrap();
+        let t = mgr.get(&ih).unwrap();
+        let mut other = content.clone();
+        other[10] ^= 1;
+        std::fs::write(data.join("payload.bin"), &other).unwrap();
+
+        let (d, t2, c) = (disk.clone(), t.clone(), content.clone());
+        let write = tokio::spawn(async move { d.write_piece(&t2, 0, c).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            std::fs::read(data.join("payload.bin")).unwrap(),
+            other,
+            "the file was written before the probe was installed"
+        );
+        assert!(!write.is_finished(), "the write returned before the probe");
+
+        disk.set_claim_probe(Arc::new(|_| {
+            [PathBuf::from("payload.bin")].into_iter().collect()
+        }));
+        let why = tokio::time::timeout(std::time::Duration::from_secs(10), write)
+            .await
+            .expect("the write did not resume")
+            .unwrap()
+            .unwrap_err();
+        assert!(why.starts_with("refused to overwrite"), "{why}");
+        assert_eq!(std::fs::read(data.join("payload.bin")).unwrap(), other);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn sha1_of(data: &[u8]) -> [u8; 20] {
         use sha1::{Digest, Sha1};
         Sha1::digest(data).into()
@@ -4252,6 +4738,34 @@ mod claim_probe_tests {
             old,
             "written although identical"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A stat that fails for any reason but "not there" says nothing about the
+    /// file: the answer is to compare, and it is not kept as a verdict that
+    /// the file is the torrent's own to write.
+    #[cfg(unix)]
+    #[test]
+    fn g6_a_stat_error_is_neither_safe_to_write_nor_remembered() {
+        let root = std::env::temp_dir().join(format!("typhon-stat-error-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        // A link that leads to itself: stat answers ELOOP, not ENOENT.
+        std::os::unix::fs::symlink(root.join("loop"), root.join("loop")).unwrap();
+        let verdicts = parking_lot::Mutex::new(crate::torrent::meta::WriteVerdicts::default());
+        let looped = std::path::Path::new("loop");
+        assert!(
+            must_compare(&verdicts, &None, &[0u8; 20], &root, looped),
+            "an unreadable path is compared, not written unguarded"
+        );
+        assert!(
+            verdicts.lock().files.is_empty(),
+            "an error was kept as a verdict"
+        );
+        // A file that is simply not there stays the torrent's own to create,
+        // and that verdict is kept as before.
+        let absent = std::path::Path::new("new.bin");
+        assert!(!must_compare(&verdicts, &None, &[0u8; 20], &root, absent));
+        assert_eq!(verdicts.lock().files.get(absent), Some(&false));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
@@ -4540,6 +5054,143 @@ mod link_tests {
         // Deleted since: meant to go, nothing to say.
         let gone = sync("none");
         assert_eq!((gone.synced, gone.failed.len()), (0, 0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// Whether a path goes through a link, compared by name where Windows writes
+/// its canonical form with a prefix and the disk's case. Pure: it runs
+/// everywhere, and the Windows CI selects it with the other `win_` tests.
+#[cfg(test)]
+mod win_names_tests {
+    use super::windows_names_differ as differ;
+
+    #[test]
+    fn win_the_verbatim_form_of_the_same_place_is_not_a_link() {
+        assert!(!differ(r"C:\dl\a.bin", r"\\?\C:\dl\a.bin"));
+        assert!(!differ(r"C:/dl/a.bin", r"\\?\c:\DL\a.bin"));
+        assert!(!differ(r"C:\dl\", r"\\?\C:\dl"));
+        assert!(!differ(r"\\host\share\a.bin", r"\\?\UNC\host\share\a.bin"));
+    }
+
+    #[test]
+    fn win_another_place_is_a_link() {
+        assert!(differ(r"C:\dl\dir\a.bin", r"\\?\C:\daemon_own\a.bin"));
+        assert!(differ(r"C:\dl\a.bin", r"\\?\D:\dl\a.bin"));
+        assert!(differ(r"\\host\share\a.bin", r"\\?\C:\a.bin"));
+    }
+}
+
+/// Windows: a junction or a link in a data path is judged as a symbolic link is
+/// on Unix (`link_tests`). They run only on the Windows CI job.
+#[cfg(all(test, windows))]
+mod win_link_tests {
+    use super::*;
+    use std::os::windows::fs::FileExt;
+
+    fn install_policy() {
+        set_link_policy(Some(Arc::new(|target: &std::path::Path| {
+            if target.components().any(|c| c.as_os_str() == "daemon_own") {
+                Err("it is in a folder of the daemon".to_string())
+            } else {
+                Ok(())
+            }
+        })));
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("typhon_winlink_{}_{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::canonicalize(&d).unwrap()
+    }
+
+    /// A directory junction `link` to `target` (no privilege needed).
+    fn junction(link: &std::path::Path, target: &std::path::Path) {
+        let plain =
+            |p: &std::path::Path| p.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &plain(link), &plain(target)])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "mklink /J: {out:?}");
+    }
+
+    #[test]
+    fn win_a_junction_to_a_file_of_the_daemon_is_refused() {
+        install_policy();
+        let root = scratch("daemon");
+        let (daemon, dl) = (root.join("daemon_own"), root.join("downloads"));
+        std::fs::create_dir_all(&daemon).unwrap();
+        std::fs::create_dir_all(&dl).unwrap();
+        std::fs::write(daemon.join("config.toml"), b"secret").unwrap();
+        junction(&dl.join("dir"), &daemon);
+
+        let w = get_or_open_rw(&dl.join("dir").join("config.toml"))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(w.to_string().contains("refused"), "{w}");
+        let r = get_or_open(&dl.join("dir").join("config.toml"))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(r.to_string().contains("refused"), "{r}");
+        open_rw_fresh(&dl.join("dir").join("config.toml"))
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            std::fs::read(daemon.join("config.toml")).unwrap(),
+            b"secret"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Cross-seeding through a junction to an allowed place still works, and a
+    /// plain file is not taken for a link.
+    #[test]
+    fn win_a_junction_to_an_allowed_place_and_a_plain_file_still_open() {
+        install_policy();
+        let root = scratch("seed");
+        let (dl, lib) = (root.join("downloads"), root.join("library"));
+        std::fs::create_dir_all(&dl).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("e1.mkv"), b"abcdefghij").unwrap();
+        junction(&dl.join("show"), &lib);
+
+        let w = get_or_open_rw(&dl.join("show").join("e1.mkv")).unwrap();
+        w.seek_write(b"XY", 1).unwrap();
+        assert_eq!(std::fs::read(lib.join("e1.mkv")).unwrap(), b"aXYdefghij");
+        let p = get_or_open_rw(&dl.join("plain.dat")).unwrap();
+        p.seek_write(b"ok", 0).unwrap();
+        assert_eq!(std::fs::read(dl.join("plain.dat")).unwrap(), b"ok");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Nothing is created behind a junction or a file link the policy forbids.
+    #[test]
+    fn win_nothing_is_created_through_a_link_to_the_daemon() {
+        install_policy();
+        let root = scratch("create");
+        let (daemon, dl) = (root.join("daemon_own"), root.join("downloads"));
+        std::fs::create_dir_all(&daemon).unwrap();
+        std::fs::create_dir_all(&dl).unwrap();
+        junction(&dl.join("dir"), &daemon);
+        get_or_open_rw(&dl.join("dir").join("made.dat"))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            !daemon.join("made.dat").exists(),
+            "created through the junction"
+        );
+
+        // A file link needs a privilege some accounts lack: judged when it can
+        // be made.
+        if std::os::windows::fs::symlink_file(daemon.join("later.dat"), dl.join("s.dat")).is_ok() {
+            get_or_open_rw(&dl.join("s.dat")).map(|_| ()).unwrap_err();
+            assert!(
+                !daemon.join("later.dat").exists(),
+                "created through the link"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

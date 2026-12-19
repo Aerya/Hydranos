@@ -867,6 +867,27 @@ pub fn list_confs(dir: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// The networks the stored WireGuard configs put this host on: every
+/// `Address` of every `.conf` in `dir` that reads. A config that does not
+/// parse is skipped here (the listing reports it).
+pub fn managed_networks(dir: &Path) -> Vec<typhon_engine::peer::proxy_protocol::Cidr> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| valid_conf_name(n).is_ok())
+        .collect();
+    names.sort();
+    names
+        .iter()
+        .filter_map(|n| load_conf(dir, n).ok())
+        .flat_map(|c| c.addresses)
+        .filter_map(|a| typhon_engine::peer::proxy_protocol::Cidr::parse(&a).ok())
+        .collect()
+}
+
 /// The NAT-PMP gateway for a tunnel: Proton's fixed one, or for another
 /// NAT-PMP provider the first IPv4 DNS server of its file -- on these
 /// gateways the resolver and the mapper are the same box.
@@ -1131,6 +1152,7 @@ pub fn reconcile(runner: &mut dyn Runner, dir: &Path, wants: &[Want], registry: 
             )
             .map(|o| foreign_addresses(&o))
             .unwrap_or_default();
+        let mut clash_note = String::new();
         let result = conf
             .and_then(|conf| {
                 let mut plan = up_plan(w, &conf)?;
@@ -1142,6 +1164,12 @@ pub fn reconcile(runner: &mut dyn Runner, dir: &Path, wants: &[Want], registry: 
                 if clash.is_empty() {
                     plan.extend(source_steps(w, &conf));
                 } else {
+                    clash_note = format!(
+                        "another interface already holds this tunnel's address ({}), so the kernel's own \
+                         replies (TCP resets, ICMP) on it may leave by the default route; run Hydranos in \
+                         its own network namespace (not --network host) to close this",
+                        clash.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(", ")
+                    );
                     tracing::warn!(
                         engine = %w.engine, device = %w.device, addresses = ?clash,
                         "wireguard: another interface already holds this tunnel's address, so the kernel's own \
@@ -1173,9 +1201,14 @@ pub fn reconcile(runner: &mut dyn Runner, dir: &Path, wants: &[Want], registry: 
                          host's resolver (a name leak; addresses stay in the tunnel)"
                     );
                 }
-                if let Some(d) = outcome.degraded {
-                    tracing::warn!(engine = %w.engine, device = %w.device, "wireguard: {d}");
-                    t.degraded = d;
+                let degraded = [Some(clash_note).filter(|n| !n.is_empty()), outcome.degraded]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                if !degraded.is_empty() {
+                    tracing::warn!(engine = %w.engine, device = %w.device, "wireguard: {degraded}");
+                    t.degraded = degraded;
                 }
                 tracing::info!(
                     engine = %w.engine, device = %w.device, table = w.table,
@@ -1290,6 +1323,28 @@ Endpoint = 192.0.2.10:51820
         );
     }
 
+    /// The managed networks are the `Address` lines of the stored configs.
+    #[test]
+    fn the_managed_networks_are_the_addresses_of_the_stored_configs() {
+        let dir = std::env::temp_dir().join(format!("wgtunnel-nets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            managed_networks(&dir).is_empty(),
+            "no directory, no network"
+        );
+        store_conf(&dir, "a.conf", CONF.as_bytes()).unwrap();
+        let nets = managed_networks(&dir);
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        assert_eq!(nets.len(), 2, "one v4 and one v6 address");
+        assert!(nets.iter().any(|n| n.contains(ip("10.2.0.2"))));
+        assert!(nets.iter().any(|n| n.contains(ip("fd00::2"))));
+        assert!(
+            !nets.iter().any(|n| n.contains(ip("10.2.0.3"))),
+            "a /32 is one address"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Only interfaces this module did not create count as a clash.
     #[test]
     fn a_foreign_interface_holding_the_address_is_found() {
@@ -1354,6 +1409,40 @@ Endpoint = 192.0.2.10:51820
                 None => Ok(String::new()),
             }
         }
+    }
+
+    /// A runner whose `ip addr show` reports the tunnel's address as held by
+    /// another interface; everything else succeeds.
+    struct Clash;
+    impl Runner for Clash {
+        fn run(&mut self, argv: &[String], _stdin: Option<&str>) -> Result<String, String> {
+            if argv.join(" ") == "ip -o addr show" {
+                return Ok(
+                    "3: wg0    inet 10.2.0.2/32 scope global wg0\\       valid_lft forever\n"
+                        .into(),
+                );
+            }
+            Ok(String::new())
+        }
+    }
+
+    /// An address another interface already holds leaves the kernel's own
+    /// replies unrouted through the tunnel: the engine must not be reported
+    /// as covered, the API shows `degraded`.
+    #[test]
+    fn an_address_clash_is_reported_as_degraded() {
+        force_support(Some(Ok(())));
+        let dir = std::env::temp_dir().join(format!("wgtunnel-clash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let reg = Registry::default();
+        let w = want("clashtest");
+        store_conf(&dir, "p.conf", CONF.as_bytes()).expect("stored");
+        reconcile(&mut Clash, &dir, std::slice::from_ref(&w), &reg);
+        let t = reg.get("clashtest").unwrap();
+        assert!(t.created, "{t:?}");
+        assert!(t.degraded.contains("10.2.0.2"), "{t:?}");
+        force_support(None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A tunnel that comes up hands its file's DNS servers to the resolver

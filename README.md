@@ -18,7 +18,7 @@ Les estimations DHT BEP 33 traitent les réponses à leur arrivée. Chaque requ�
 
 ## Synchronisation du fork
 
-Le [workflow de synchronisation](https://github.com/Aerya/Hydranos/actions/workflows/sync-upstream.yml) tente de fusionner la branche `main` du projet d'origine tous les trois jours. Pour lancer la synchronisation immédiatement, cliquez sur "Run workflow" et sélectionnez `main`. En cas de conflit, le workflow ouvre une PR en brouillon sur le fork, mentionne son propriétaire et liste les fichiers concernés. En cas de conflit ou d'échec des tests, `main` reste inchangée. [Détails de la synchronisation](docs/FORK-SYNC.md).
+Le [workflow de synchronisation](https://github.com/Aerya/Hydranos/actions/workflows/sync-upstream.yml) tente de fusionner la branche `main` du projet d'origine tous les trois jours. Pour lancer la synchronisation immédiatement, cliquez sur "Run workflow" et sélectionnez `main`. En cas de conflit, le workflow ouvre une PR en brouillon sur le fork, mentionne son propriétaire et liste les fichiers concernés. Les tests de la fusion disposent uniquement de droits de lecture. En cas de conflit ou d’échec des tests, `main` reste inchangée. [Détails de la synchronisation](docs/FORK-SYNC.md).
 
 L'image Docker du fork est `ghcr.io/aerya/hydranos:latest`.
 

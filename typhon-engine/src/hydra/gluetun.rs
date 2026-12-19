@@ -76,12 +76,13 @@ pub enum Verify {
 }
 
 impl Verify {
-    /// Empty or "off" is no check; an unknown word is read as no check too,
-    /// and said by `gate`.
+    /// Empty (the key is absent) or "warn" measures the exit and says, never
+    /// blocks; "off" is no check; an unknown word is `None`, which `gate`
+    /// reads as "warn" and says.
     pub fn parse(s: &str) -> Option<Verify> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "" | "off" => Some(Verify::Off),
-            "warn" => Some(Verify::Warn),
+            "off" => Some(Verify::Off),
+            "" | "warn" => Some(Verify::Warn),
             "block" => Some(Verify::Block),
             _ => None,
         }
@@ -175,7 +176,7 @@ const BLOCK_RETRY_DELAY: Duration = Duration::from_millis(10);
 /// What is said for a `gluetun_verify` value that is none of the three.
 pub fn unknown_value_warning(value: &str) -> String {
     format!(
-        "[daemon] gluetun_verify = {value:?} is not a known value (off, warn or block): reading it as off, the exit is NOT checked"
+        "[daemon] gluetun_verify = {value:?} is not a known value (off, warn or block): reading it as warn: the exit is checked and said, never blocked"
     )
 }
 
@@ -192,7 +193,7 @@ pub async fn gate(cfg: &crate::config::Config) -> Option<String> {
                 "{}",
                 unknown_value_warning(cfg.daemon.gluetun_verify.trim())
             );
-            return None;
+            Verify::Warn
         }
     };
     if mode == Verify::Off {
@@ -361,14 +362,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gluetun_verify_off_by_default_asks_nothing_and_warn_never_blocks() {
+    async fn gluetun_verify_is_warn_by_default_and_never_blocks_while_off_asks_nothing() {
         let (echo, control) = pair("203.0.113.5", "198.51.100.9").await;
-        // Unset: no check, so no request even to an unreachable server.
+        // Unset reads as warn: the exit is measured and said, never blocked,
+        // even when the control server cannot be reached.
+        assert_eq!(Verify::parse(""), Some(Verify::Warn));
+        assert_eq!(Verify::parse("off"), Some(Verify::Off));
         let unset: crate::config::Config = toml::from_str(
             "[race]\ngluetun_port_forward = true\ngluetun_url = \"http://127.0.0.1:9\"\n",
         )
         .unwrap();
         assert_eq!(gate(&unset).await, None);
+        assert!(verify_exit(&unset).await.is_err());
         assert_eq!(gate(&gluetun_cfg("off", "", &echo, &control)).await, None);
         // A mismatch is only said under warn.
         assert_eq!(gate(&gluetun_cfg("warn", "", &echo, &control)).await, None);
@@ -450,8 +455,33 @@ mod tests {
         );
     }
 
-    /// A misspelt value is read as off, and the warning names it and the
+    /// A misspelt value is read as warn (never blocks), and the warning names it and the
     /// accepted values.
+    /// An unknown value is read as warn: the exit is looked at (a request
+    /// reaches gluetun's control server) and nothing is held.
+    #[tokio::test]
+    async fn an_unknown_gluetun_verify_value_checks_the_exit_and_never_blocks() {
+        let echo =
+            serve(axum::Router::new().route("/", axum::routing::get(|| async { "203.0.113.5" })))
+                .await;
+        let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let seen = calls.clone();
+        let control = serve(axum::Router::new().route(
+            "/v1/publicip/ip",
+            axum::routing::get(move || {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { r#"{"public_ip":"198.51.100.9"}"#.to_string() }
+            }),
+        ))
+        .await;
+        assert_eq!(Verify::parse("enforce"), None);
+        assert_eq!(
+            gate(&gluetun_cfg("enforce", "", &echo, &control)).await,
+            None
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn an_unknown_gluetun_verify_value_is_named_in_the_warning() {
         assert_eq!(Verify::parse("blok"), None);
@@ -459,7 +489,7 @@ mod tests {
         assert!(
             said.contains("\"blok\"")
                 && said.contains("off, warn or block")
-                && said.contains("NOT checked"),
+                && said.contains("reading it as warn"),
             "{said}"
         );
     }

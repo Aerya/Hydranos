@@ -88,6 +88,12 @@ impl Fingerprint {
 
 pub struct StateDb {
     conn: Mutex<Connection>,
+    /// The database file, for the connection of `checkpoint_if_due`.
+    path: std::path::PathBuf,
+    /// A second connection, opened on first use, that only checkpoints the
+    /// WAL between two slices of a batch (`checkpoint_if_due`), and when it
+    /// last did.
+    ckpt: Mutex<(Option<Connection>, Option<std::time::Instant>)>,
 }
 
 const SCHEMA: &str = "
@@ -112,12 +118,75 @@ CREATE TABLE IF NOT EXISTS torrent_state (
     data_lost        TEXT NOT NULL DEFAULT '',
     seed_only        INTEGER NOT NULL DEFAULT 0,
     data_vol         INTEGER NOT NULL DEFAULT 0,
-    recheck_pending  INTEGER NOT NULL DEFAULT 0
+    recheck_pending  INTEGER NOT NULL DEFAULT 0,
+    peer_id_tail     TEXT NOT NULL DEFAULT ''
 );
 ";
 
 /// Rows per commit in `put_batch`.
 const PUT_BATCH_SLICE: usize = 2000;
+
+/// How long one slice of `put_batch_with` (the sweeps) may hold the
+/// connection lock before it commits and lets go: an add, a removal or an
+/// edit waiting on the lock waits about this long, not a whole slice of 2000
+/// rows (~200 ms on a production copy, 650 ms at worst).
+const SLICE_BUDGET: std::time::Duration = std::time::Duration::from_millis(15);
+
+/// How often a batch checkpoints the WAL itself, between two slices and
+/// outside the lock (`checkpoint_if_due`). Otherwise SQLite does it inside
+/// whichever commit crosses its threshold, and that commit held the lock 70
+/// to 160 ms more on a production copy, where the budget is 15. Every 50 ms,
+/// each copy took 11 to 20 ms there (48 at most) and the WAL stayed under
+/// 2 MB; every 200 ms, 40 to 66 ms (170 at most).
+const CHECKPOINT_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The pause between two slices of `put_batch_with`. The lock is not fair: a
+/// sweep that takes it again at once kept a waiting add out for the whole
+/// sweep (19 s for 167 000 rows on a production copy). A millisecond lets
+/// the waiter in.
+const SLICE_GAP: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// The database file and what SQLite keeps beside it.
+fn private_files_of(db: &Path) -> Vec<std::path::PathBuf> {
+    ["", "-wal", "-shm"]
+        .iter()
+        .map(|suffix| {
+            let mut p = db.as_os_str().to_owned();
+            p.push(suffix);
+            std::path::PathBuf::from(p)
+        })
+        .collect()
+}
+
+/// Create `path` empty at 0600 if absent (Unix; no effect elsewhere).
+fn private_create(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path);
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Bring an existing file to 0600 (Unix; a missing file is not an error).
+fn private_tighten(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(m) = std::fs::metadata(path) {
+            if m.is_file() && m.permissions().mode() & 0o777 != 0o600 {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
 
 impl StateDb {
     /// Open (creating if absent) the state database at `path`.
@@ -132,10 +201,20 @@ impl StateDb {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).ok();
         }
+        // The rows hold announce URLs, passkey included: the file is made
+        // 0600, never at the umask's mode, and one an earlier run left wider
+        // is brought back.
+        private_create(path);
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        // The batches checkpoint the WAL themselves, outside the lock
+        // (`checkpoint_if_due`). SQLite's own checkpoint, inside the commit
+        // that crosses this many pages, stays as the net for a WAL that only
+        // single writes fill: at the default 1000 it ran inside sweep commits
+        // and held the lock 70 to 160 ms more.
+        conn.pragma_update(None, "wal_autocheckpoint", 10_000)?;
         conn.execute_batch(SCHEMA)?;
         // The schema above only builds a NEW database. Every existing one --
         // including a 300k-row production file -- keeps the old layout, so the
@@ -206,6 +285,13 @@ impl StateDb {
             "ALTER TABLE torrent_state ADD COLUMN recheck_pending INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        // The torrent's own peer id tail, '' until it has one. Same
+        // migration; an older build ignores it, and the torrent then presents
+        // the engine's id again.
+        let _ = conn.execute(
+            "ALTER TABLE torrent_state ADD COLUMN peer_id_tail TEXT NOT NULL DEFAULT ''",
+            [],
+        );
         let _ = conn.execute_batch(
             "CREATE TRIGGER IF NOT EXISTS bitfield_sum_reset
              AFTER UPDATE OF bitfield ON torrent_state
@@ -214,8 +300,14 @@ impl StateDb {
                  UPDATE torrent_state SET bitfield_sum = '' WHERE info_hash = NEW.info_hash;
              END;",
         );
+        // SQLite made the `-wal`/`-shm` just now (or an older run left them).
+        for f in private_files_of(path) {
+            private_tighten(&f);
+        }
         Ok(Self {
             conn: Mutex::new(conn),
+            path: path.to_path_buf(),
+            ckpt: Mutex::new((None, None)),
         })
     }
 
@@ -293,7 +385,10 @@ impl StateDb {
     /// of them. In slices, what is committed stays committed, and a removal
     /// waiting for the connection gets it between two slices.
     pub fn put_batch(&self, records: &[ResumeData]) -> Result<usize, rusqlite::Error> {
-        for slice in records.chunks(PUT_BATCH_SLICE) {
+        for (n, slice) in records.chunks(PUT_BATCH_SLICE).enumerate() {
+            if n > 0 {
+                self.checkpoint_if_due();
+            }
             let mut conn = match self.conn.lock() {
                 Ok(c) => c,
                 Err(e) => e.into_inner(),
@@ -304,6 +399,7 @@ impl StateDb {
             }
             tx.commit()?;
         }
+        self.checkpoint_if_due();
         Ok(records.len())
     }
 
@@ -314,6 +410,12 @@ impl StateDb {
     /// return `None` to skip a key (gone, or nothing left to write).
     /// `on_commit` runs per committed record, lock still held.
     ///
+    /// A slice ends at `PUT_BATCH_SLICE` keys or once it has held the lock
+    /// `SLICE_BUDGET`, whichever comes first, and the next one starts
+    /// `SLICE_GAP` later: a sweep of a few hundred thousand rows (the hourly
+    /// seed time, a first sweep after an upgrade) never keeps the lock
+    /// from an add or an edit for longer than about one budget.
+    ///
     /// Returns the rows written, or the index of the first key of the slice
     /// that failed (it and every later key are unwritten) with the error.
     pub fn put_batch_with<K, M>(
@@ -323,19 +425,30 @@ impl StateDb {
         mut on_commit: impl FnMut(&K, &ResumeData, &M),
     ) -> Result<usize, (usize, rusqlite::Error)> {
         let mut written = 0;
-        for (n, slice) in keys.chunks(PUT_BATCH_SLICE).enumerate() {
-            let at = n * PUT_BATCH_SLICE;
+        let mut at = 0;
+        while at < keys.len() {
+            if at > 0 {
+                std::thread::sleep(SLICE_GAP);
+                self.checkpoint_if_due();
+            }
             let mut conn = match self.conn.lock() {
                 Ok(c) => c,
                 Err(e) => e.into_inner(),
             };
-            let built: Vec<(&K, ResumeData, M)> = slice
-                .iter()
-                .filter_map(|k| build(k).map(|(rd, m)| (k, rd, m)))
-                .collect();
+            let held = std::time::Instant::now();
+            let mut built: Vec<(&K, ResumeData, M)> = Vec::new();
+            let mut next = at;
             let res = conn.transaction().and_then(|tx| {
-                for (_, rd, _) in &built {
-                    put_in(&tx, rd)?;
+                while next < keys.len()
+                    && next - at < PUT_BATCH_SLICE
+                    && (next == at || held.elapsed() < SLICE_BUDGET)
+                {
+                    let k = &keys[next];
+                    next += 1;
+                    if let Some((rd, m)) = build(k) {
+                        put_in(&tx, &rd)?;
+                        built.push((k, rd, m));
+                    }
                 }
                 tx.commit()
             });
@@ -344,8 +457,44 @@ impl StateDb {
                 on_commit(k, rd, m);
             }
             written += built.len();
+            at = next;
         }
+        self.checkpoint_if_due();
         Ok(written)
+    }
+
+    /// Copy the WAL back into the database, at most every
+    /// `CHECKPOINT_EVERY`, from a connection of its own and without the
+    /// writers' lock: an add or an edit is not held by it, only the batch
+    /// that calls it, between two of its slices. `PASSIVE` only, never
+    /// `TRUNCATE` or `RESTART`, which wait for readers. Run while the batch
+    /// writes nothing, it copies the whole WAL, which then restarts from its
+    /// beginning at the next write: no commit reaches the threshold where
+    /// SQLite would checkpoint inside it. (On a thread of its own, the batch
+    /// kept writing during the copy, the WAL never restarted and grew to the
+    /// threshold.) Best effort: a failure leaves that to SQLite's own
+    /// checkpoint. The file is opened without `CREATE`: a database deleted
+    /// meanwhile is not brought back empty.
+    fn checkpoint_if_due(&self) {
+        let mut g = match self.ckpt.lock() {
+            Ok(c) => c,
+            Err(e) => e.into_inner(),
+        };
+        if g.1.is_some_and(|t| t.elapsed() < CHECKPOINT_EVERY) {
+            return;
+        }
+        if g.0.is_none() {
+            g.0 = Connection::open_with_flags(
+                &self.path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .ok();
+        }
+        if let Some(c) = g.0.as_ref() {
+            let _ = c.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+        }
+        g.1 = Some(std::time::Instant::now());
     }
 
     pub fn remove(&self, info_hash_hex: &str) -> Result<(), rusqlite::Error> {
@@ -399,7 +548,7 @@ impl StateDb {
                     total_uploaded, total_downloaded, added_time, completed_time,
                     bitfield, trackers, seed_secs, up_limit, down_limit, download_order,
                     bitfield_sum, file_renames, data_lost, seed_only, data_vol,
-                    recheck_pending
+                    recheck_pending, peer_id_tail
              FROM torrent_state",
         ) {
             Ok(s) => s,
@@ -448,6 +597,7 @@ impl StateDb {
                 // Stored as the i64 of the same bits: SQLite has no u64.
                 data_vol: row.get::<_, i64>(18).unwrap_or(0) as u64,
                 recheck_pending: row.get::<_, i64>(19).unwrap_or(0) != 0,
+                peer_id_tail: row.get(20).unwrap_or_default(),
             })
         }
         let rows = match rows {
@@ -528,8 +678,8 @@ fn put_in(conn: &Connection, rd: &ResumeData) -> Result<(), rusqlite::Error> {
              total_uploaded, total_downloaded, added_time, completed_time,
              bitfield, trackers, seed_secs, up_limit, down_limit, download_order,
              bitfield_sum, file_renames, data_lost, seed_only, data_vol,
-             recheck_pending)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+             recheck_pending, peer_id_tail)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
          ON CONFLICT(info_hash) DO UPDATE SET
             save_path=excluded.save_path,
             seed_mode=excluded.seed_mode,
@@ -549,7 +699,8 @@ fn put_in(conn: &Connection, rd: &ResumeData) -> Result<(), rusqlite::Error> {
             data_lost=excluded.data_lost,
             seed_only=excluded.seed_only,
             data_vol=excluded.data_vol,
-            recheck_pending=excluded.recheck_pending",
+            recheck_pending=excluded.recheck_pending,
+            peer_id_tail=excluded.peer_id_tail",
         params![
             rd.info_hash,
             rd.save_path,
@@ -571,6 +722,7 @@ fn put_in(conn: &Connection, rd: &ResumeData) -> Result<(), rusqlite::Error> {
             rd.seed_only as i64,
             rd.data_vol as i64,
             rd.recheck_pending as i64,
+            rd.peer_id_tail,
         ],
     )?;
     Ok(())
@@ -658,6 +810,7 @@ mod tests {
             seed_only: false,
             data_vol: 0,
             recheck_pending: false,
+            peer_id_tail: String::new(),
         }
     }
 
@@ -670,6 +823,51 @@ mod tests {
         ));
         std::fs::remove_file(&p).ok();
         p
+    }
+
+    /// The state database holds announce URLs with their passkey: its files
+    /// are 0600 when created, and ones left wider are tightened at open.
+    #[cfg(unix)]
+    #[test]
+    fn state_db_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let side = |p: &std::path::Path, s: &str| {
+            let mut o = p.as_os_str().to_owned();
+            o.push(s);
+            std::path::PathBuf::from(o)
+        };
+        let path = tmpdb("private");
+        for s in ["-wal", "-shm"] {
+            std::fs::remove_file(side(&path, s)).ok();
+        }
+        // A file made before: SQLite is handed a 0644 database.
+        std::fs::File::create(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let db = StateDb::open(&path).unwrap();
+        db.put(&rec("aa", 1)).unwrap();
+        for s in ["", "-wal", "-shm"] {
+            assert_eq!(mode(&side(&path, s)), 0o600, "state.db{s} after open");
+        }
+        // Left wide by an earlier run while the log is live: a second open fixes it.
+        for s in ["", "-wal", "-shm"] {
+            std::fs::set_permissions(side(&path, s), std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+        let db2 = StateDb::open(&path).unwrap();
+        for s in ["", "-wal", "-shm"] {
+            assert_eq!(mode(&side(&path, s)), 0o600, "state.db{s} re-tightened");
+        }
+        drop((db, db2));
+        // A new one is never made wider than 0600.
+        let fresh = tmpdb("private-fresh");
+        let _db = StateDb::open(&fresh).unwrap();
+        assert_eq!(mode(&fresh), 0o600, "created private");
+        for p in [&path, &fresh] {
+            for s in ["", "-wal", "-shm"] {
+                std::fs::remove_file(side(p, s)).ok();
+            }
+        }
     }
 
     /// ⭐ The seed-only flag is stored, read back, and can be cleared; a
@@ -959,6 +1157,48 @@ mod tests {
         let (records, unreadable) = db.load_all_reporting();
         assert!(unreadable.is_empty());
         assert_eq!(records[0].bitfield, "f0f0");
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// ⭐ A sweep lets an add in: while `put_batch_with` writes thousands of
+    /// rows, a one-row `put` waits about one slice budget, not the whole
+    /// sweep. Rows are slow to build here (1 ms each) so that a slice of 2000
+    /// would hold the lock two seconds.
+    #[test]
+    fn a_sweep_lets_a_single_write_in_between_its_slices() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let path = tmpdb("sweep-gap");
+        let db = Arc::new(StateDb::open(&path).unwrap());
+        let keys: Vec<String> = (0..3000).map(|i| format!("{i:040x}")).collect();
+        let started = Arc::new(AtomicBool::new(false));
+        let sweep = std::thread::spawn({
+            let (db, started) = (db.clone(), started.clone());
+            move || {
+                db.put_batch_with(
+                    &keys,
+                    |k| {
+                        started.store(true, Ordering::Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        Some((rec(k, 1), ()))
+                    },
+                    |_, _, _| {},
+                )
+                .unwrap()
+            }
+        });
+        while !started.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let t = std::time::Instant::now();
+        db.put(&rec(&"f".repeat(40), 2)).unwrap();
+        let waited = t.elapsed();
+        assert_eq!(sweep.join().unwrap(), 3000);
+        assert!(
+            waited < std::time::Duration::from_millis(500),
+            "the add waited {waited:?} behind the sweep"
+        );
+        assert_eq!(db.count(), 3001);
         std::fs::remove_file(&path).ok();
     }
 }

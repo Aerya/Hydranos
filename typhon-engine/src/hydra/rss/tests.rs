@@ -1180,6 +1180,7 @@ async fn a_spread_category_downloads_by_the_exit_of_the_chosen_target() {
         guid: "g".into(),
         title: "t".into(),
         torrent_url: fake.url("/a.torrent"),
+        feed_id: feed_row(&s, &fake.url("/feed")),
         ..Default::default()
     };
 
@@ -1257,6 +1258,7 @@ async fn a_spread_category_does_not_add_an_article_an_engine_already_holds() {
         guid: "g".into(),
         title: "t".into(),
         torrent_url: fake.url("/a.torrent"),
+        feed_id: feed_row(&s, &fake.url("/feed")),
         ..Default::default()
     };
     let res = add_article(&s, &Exits::new(&s), &article, "c", &dir, "", true, None).await;
@@ -1270,6 +1272,102 @@ async fn a_spread_category_does_not_add_an_article_an_engine_already_holds() {
         (count(&s, "vpn1"), count(&s, "vpn2"), count(&s, "race")),
         (1, 0, 0),
         "no second copy"
+    );
+}
+
+/// A feed of the store at `url`: the row an article's `feed_id` names, whose
+/// URL judges where the article's link may lead.
+fn feed_row(s: &TestState, url: &str) -> i64 {
+    s.store
+        .lock()
+        .unwrap()
+        .rss_feed_insert(&crate::store::RssFeedRow {
+            uid: url.into(),
+            path: url.into(),
+            url: url.into(),
+            refresh_secs: 3600,
+            ..Default::default()
+        })
+        .unwrap()
+}
+
+/// A feed on a public address cannot make the client fetch from an address of
+/// the machine or its LAN by the link of one of its articles; a feed that is
+/// itself internal keeps its internal links.
+#[tokio::test]
+async fn an_article_of_a_public_feed_is_not_fetched_from_an_internal_address() {
+    let s = st("rss-article-guard", "");
+    let dir = s.dir.join("fast").display().to_string();
+    let fake = Fake::start().await;
+    fake.serve("/a.torrent", 200, torrent_bytes("guard-one"));
+    let mut article = crate::store::RssArticleRow {
+        guid: "g".into(),
+        title: "t".into(),
+        torrent_url: fake.url("/a.torrent"),
+        // 203.0.113.0/24 is documentation space: public, never contacted here.
+        feed_id: feed_row(&s, "http://203.0.113.7/feed"),
+        ..Default::default()
+    };
+    let res = add_article(&s, &Exits::new(&s), &article, "", &dir, "", true, None).await;
+    assert!(
+        res.is_err(),
+        "the link of a public feed reached the machine"
+    );
+    assert_eq!(fake.hits("/a.torrent"), 0, "the internal server was asked");
+
+    article.feed_id = feed_row(&s, &fake.url("/feed"));
+    let res = add_article(&s, &Exits::new(&s), &article, "", &dir, "", true, None).await;
+    assert!(
+        res.is_ok(),
+        "{:?}",
+        res.err().map(|e| e.message().to_string())
+    );
+    assert_eq!(
+        fake.hits("/a.torrent"),
+        1,
+        "an internal feed keeps its link"
+    );
+}
+
+/// The same by names: a feed whose name resolves to a public address does not
+/// send the fetch to a name that resolves to an internal one, nor to an
+/// address written out; an internal feed does.
+#[tokio::test]
+async fn a_public_feed_name_vouches_for_no_internal_article_link() {
+    let hosts = [
+        ("feed.example", PUBLIC),
+        ("svc.example", INNER),
+        ("rebind.example", INNER),
+    ];
+    for link in ["127.0.0.2", "rebind.example"] {
+        let (inner, hit) = serve_raw("127.0.0.2", ok_reply(b"x")).await;
+        let url = format!("http://{link}:{inner}/a.torrent");
+        let r = fetch_from_via(
+            &Route::default(),
+            &url,
+            Some("http://feed.example/feed"),
+            1024,
+            &hosts,
+            only_inner,
+        )
+        .await;
+        assert!(r.is_err(), "{link}: {r:?}");
+        assert!(!hit.load(std::sync::atomic::Ordering::SeqCst), "{link}");
+    }
+    let (inner, _) = serve_raw("127.0.0.2", ok_reply(b"x")).await;
+    let r = fetch_from_via(
+        &Route::default(),
+        &format!("http://127.0.0.2:{inner}/a.torrent"),
+        Some("http://svc.example/feed"),
+        1024,
+        &hosts,
+        only_inner,
+    )
+    .await;
+    assert_eq!(
+        r.unwrap(),
+        b"x",
+        "an internal feed keeps its internal links"
     );
 }
 
@@ -1471,4 +1569,63 @@ async fn the_preview_marks_a_match_whose_size_is_unknown() {
         .map(|a| a["title"].as_str().unwrap())
         .collect();
     assert_eq!(unknown, ["Unknown"]);
+}
+
+/// A state whose root `announce_cleartext_passkey` is `mode`.
+fn st_cleartext(tag: &str, mode: &str) -> TestState {
+    let s = state_from(
+        tag,
+        &format!("announce_cleartext_passkey = \"{mode}\"\n[daemon]\napi_key = \"{KEY}\"\n"),
+    );
+    let lib = s.dir.join("lib").display().to_string();
+    put_category(&s.state, "books", "hoard", &lib);
+    s
+}
+
+/// `announce_cleartext_passkey = "refuse"` covers an `http://` article link or
+/// feed URL that carries a key: nothing is sent, the error is shown masked.
+/// `warn` (the default) and `allow` fetch as before.
+#[tokio::test]
+async fn refuse_skips_an_http_link_that_carries_a_key() {
+    let keyed = |fake: &Fake, p: &str| fake.url(&format!("{p}?apikey={KEY}"));
+    let s = st_cleartext("rss-clear-refuse", "refuse");
+    let dir = s.dir.join("fast").display().to_string();
+    let fake = Fake::start().await;
+    fake.serve("/a.torrent", 200, torrent_bytes("clear-one"));
+    fake.serve("/feed", 200, feed_xml(&[]));
+    let article = crate::store::RssArticleRow {
+        guid: "g".into(),
+        title: "t".into(),
+        torrent_url: keyed(&fake, "/a.torrent"),
+        feed_id: feed_row(&s, &fake.url("/feed")),
+        ..Default::default()
+    };
+    let res = add_article(&s, &Exits::new(&s), &article, "", &dir, "", true, None).await;
+    let e = res.expect_err("refused").message().to_string();
+    assert!(e.contains("refused") && !e.contains(KEY), "{e}");
+    assert_eq!(fake.hits("/a.torrent"), 0, "the link was fetched");
+
+    let f = add_feed(&s, &keyed(&fake, "/feed"), "Keyed", None).unwrap();
+    let row = refresh_feed(&s, f.id).await.unwrap();
+    assert!(
+        row.last_error.contains("refused") && !row.last_error.contains(KEY),
+        "{}",
+        row.last_error
+    );
+    assert_eq!(fake.hits("/feed"), 0, "the feed was fetched");
+
+    for mode in ["warn", "allow"] {
+        let s = st_cleartext(&format!("rss-clear-{mode}"), mode);
+        let article = crate::store::RssArticleRow {
+            feed_id: feed_row(&s, &fake.url("/feed")),
+            ..article.clone()
+        };
+        let res = add_article(&s, &Exits::new(&s), &article, "", &dir, "", true, None).await;
+        assert!(
+            res.is_ok(),
+            "{mode}: {:?}",
+            res.err().map(|e| e.message().to_string())
+        );
+    }
+    assert_eq!(fake.hits("/a.torrent"), 2, "warn and allow fetch");
 }

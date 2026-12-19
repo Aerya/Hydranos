@@ -71,29 +71,54 @@ pub struct Daemon {
     pub bypass: Vec<String>,
     /// `/health` answers anyone with the status word and the version; with
     /// this on, the engines, the store, the problems and the uptime need the
-    /// API key. The status code is the same either way. Off by default.
+    /// API key. The status code is the same either way. Absent = on; `false`
+    /// leaves the detail public.
     /// Exception: while the catalogue loads (before the API is up) `/health`
     /// still answers its startup form -- status "starting", version, uptime
     /// and restore progress -- to anyone, as `/api/startup` does: the
     /// startup screen reads that progress without a key.
-    #[serde(default)]
-    pub health_detail_requires_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_detail_requires_key: Option<bool>,
     /// `/metrics` needs the API key (`X-Api-Key`; `?apikey=` too when
-    /// `api_key_in_query` is on). Off by default: it is public, as a
-    /// Prometheus scrape without a key expects.
-    #[serde(default)]
-    pub metrics_require_key: bool,
+    /// `api_key_in_query` is on). Absent = on: a Prometheus scrape sends the
+    /// key. `false` leaves it public.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_require_key: Option<bool>,
     /// Accept the API key as an `?apikey=` query parameter. Off by default:
     /// an address ends up in proxy access logs, browser history and the
     /// Referer, and the key is the whole instance. The `X-Api-Key` header is
     /// always accepted. Turn it on for a client that cannot set a header.
     #[serde(default)]
     pub api_key_in_query: bool,
+    /// Host names this daemon answers to. Absent or empty = any, as before.
+    /// With a list, a request whose `Host` is none of them, not an IP
+    /// literal, not `localhost` and not the host of `public_url` is refused
+    /// (403): a name an attacker controls that resolves to this machine is
+    /// then not served. An entry is a host (`hydra.lan`) or a host and port
+    /// (`hydra.lan:8199`); case and a trailing dot do not matter.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_hosts: Vec<String>,
+    /// Serve the API over https: paths of a PEM certificate chain and a PEM
+    /// private key. Both set and readable: the API answers https on its port.
+    /// Both empty (the default): http, as always. One without the other, or a
+    /// file that cannot be read or does not match: the daemon refuses to
+    /// start, never falls back to http.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tls_cert: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tls_key: String,
     /// The address this daemon is reached on, as a node being enrolled should
     /// use it (`https://hydra.example.net:9443`). Empty = the caller's `Host`
     /// header, as before.
     #[serde(default)]
     pub public_url: String,
+    /// Networks (CIDR, or a bare address) a fleet node may be declared over
+    /// plain `http://` on, besides loopback and the WireGuard networks
+    /// Hydranos manages: for a LAN, or a WireGuard or Tailscale network you
+    /// run yourself. Empty (the default) = none. An entry that is not an
+    /// address or a CIDR stops the daemon at start, naming this setting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_trusted_networks: Vec<String>,
     /// Whether the daemon asks an address-echo service which address it leaves
     /// by (the header's exit address, `/api/public-ip`, the Network tab's
     /// check). Absent = yes. `false` sends nothing to any echo service: what
@@ -106,11 +131,11 @@ pub struct Daemon {
     #[serde(default)]
     pub exit_probe_url: String,
     /// In gluetun mode: whether to check that the address the daemon leaves
-    /// by is the one gluetun reports for its tunnel. "off" (empty, the
-    /// default) checks nothing; "warn" logs a mismatch; "block" keeps every
+    /// by is the one gluetun reports for its tunnel. "warn" (empty, the
+    /// default) logs a mismatch; "off" checks nothing; "block" keeps every
     /// engine off the network on a mismatch, or when the check cannot be made
     /// (`exit_probe = false`, gluetun's control server unreachable). An
-    /// unknown word is read as "off" and warned about by name. The check is
+    /// unknown word is read as "warn" and warned about by name. The check is
     /// made once, at startup (under "block", up to four tries five seconds
     /// apart); there is no later re-check, so an engine kept off because
     /// gluetun stayed unready needs the daemon restarted.
@@ -172,6 +197,23 @@ pub struct Daemon {
 pub const DEFAULT_EXIT_PROBE_URL: &str = "https://api.ipify.org/";
 
 impl Daemon {
+    /// `node_trusted_networks`, read: every entry, or the first one that is
+    /// neither an address nor a CIDR, said with the setting's name.
+    pub fn node_trusted_networks(
+        &self,
+    ) -> Result<Vec<typhon_engine::peer::proxy_protocol::Cidr>, String> {
+        self.node_trusted_networks
+            .iter()
+            .map(|s| {
+                typhon_engine::peer::proxy_protocol::Cidr::parse(s.trim()).map_err(|e| {
+                    format!(
+                        "[daemon] node_trusted_networks: {s:?} is not an address or a CIDR ({e})"
+                    )
+                })
+            })
+            .collect()
+    }
+
     /// The three recheck limits, named as in the file, as set there.
     pub fn recheck_limits(&self) -> [(&'static str, Option<i64>); 3] {
         [
@@ -230,6 +272,21 @@ impl Daemon {
     /// Put the read cache budget in force, now.
     pub fn apply_read_cache(&self) {
         typhon_engine::disk::ReadCache::process().set_budget(self.read_cache_bytes());
+    }
+
+    /// The API is served over https (`tls_cert` and `tls_key`).
+    pub fn tls_enabled(&self) -> bool {
+        !self.tls_cert.trim().is_empty() && !self.tls_key.trim().is_empty()
+    }
+
+    /// `/metrics` wants the key unless the file says `false`.
+    pub fn metrics_needs_key(&self) -> bool {
+        self.metrics_require_key.unwrap_or(true)
+    }
+
+    /// The detail of `/health` wants the key unless the file says `false`.
+    pub fn health_detail_needs_key(&self) -> bool {
+        self.health_detail_requires_key.unwrap_or(true)
     }
 
     pub fn exit_probe_enabled(&self) -> bool {
@@ -496,8 +553,8 @@ pub struct Session {
     pub peer_encryption: String,
     /// Inbound handshakes naming an info_hash this engine does not have, per
     /// source IP per minute, before the source is ignored for ten minutes.
-    /// 0 / absent = no limit (the default). Applied live.
-    #[serde(default)]
+    /// 20 when absent (the default), 0 = no limit. Applied live.
+    #[serde(default = "default_max_unknown_infohash_per_ip")]
     pub max_unknown_infohash_per_ip: u32,
     #[serde(default)]
     pub enable_ipv6: bool,
@@ -513,6 +570,11 @@ pub struct Session {
     pub listen_addr_proxy_v2: String,
     #[serde(default)]
     pub proxy_v2_trusted_sources: Vec<String>,
+    /// The only sources whose PROXY v2 headers are believed (addresses or CIDR
+    /// ranges). Absent: the private ranges plus `proxy_v2_trusted_sources`;
+    /// `[]`: none. See `typhon_engine::config::EngineConfig::trusted_proxies`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_proxies: Option<Vec<String>>,
     #[serde(default)]
     pub socks5_outbound_host: String,
     #[serde(default)]
@@ -864,6 +926,12 @@ impl Default for Dedup {
     }
 }
 
+/// Unknown info_hash handshakes one source IP may send per minute before it
+/// is ignored for ten minutes, when the config does not say.
+fn default_max_unknown_infohash_per_ip() -> u32 {
+    20
+}
+
 fn default_max_uploads() -> i64 {
     -1
 }
@@ -972,6 +1040,12 @@ pub struct Config {
     #[serde(default)]
     pub announce_cleartext_passkey: String,
 
+    /// `true`: no announce, scrape or magnet lookup goes to a tracker whose URL
+    /// writes a loopback, private or link-local address (or `localhost`). On
+    /// when absent; `false` lets a tracker on the LAN announce.
+    #[serde(default = "default_true")]
+    pub tracker_refuse_internal: bool,
+
     /// Which tracker tiers a hoard announces to: "auto" (default, every tier
     /// for a public torrent, the first that answers for a private one),
     /// "all" or "first". A race announces to every tracker regardless.
@@ -1029,6 +1103,16 @@ impl Config {
         }
         if let Some(e) = cfg.daemon.read_cache_error() {
             anyhow::bail!("{}: {e}", path.display());
+        }
+        cfg.daemon
+            .node_trusted_networks()
+            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        for engine in cfg.local_engines_as_written() {
+            if let Some(list) = &engine.session.trusted_proxies {
+                typhon_engine::peer::proxy_protocol::parse_trusted_proxies(list).map_err(|e| {
+                    anyhow::anyhow!("{}: engine {:?}: {e}", path.display(), engine.id)
+                })?;
+            }
         }
         for (name, s) in [("race", &cfg.race), ("hoard", &cfg.hoard)] {
             if s.max_uploads >= 0 && !s.choking {
@@ -1157,6 +1241,18 @@ mod tests {
         path
     }
 
+    /// A section that does not name `max_unknown_infohash_per_ip` limits the
+    /// sources that guess info_hashes; an explicit 0 still turns it off.
+    #[test]
+    fn the_unknown_infohash_limit_is_20_unless_the_config_says_otherwise() {
+        let absent: Session = toml::from_str("").unwrap();
+        assert_eq!(absent.max_unknown_infohash_per_ip, 20);
+        let off: Session = toml::from_str("max_unknown_infohash_per_ip = 0\n").unwrap();
+        assert_eq!(off.max_unknown_infohash_per_ip, 0);
+        let set: Session = toml::from_str("max_unknown_infohash_per_ip = 7\n").unwrap();
+        assert_eq!(set.max_unknown_infohash_per_ip, 7);
+    }
+
     /// The shipped template has `api_key = ""`. Booting on it used to leave the
     /// expected key empty, which `authorised` matched against a caller sending
     /// no key at all -- the whole API, unauthenticated, on a fresh install.
@@ -1211,6 +1307,32 @@ mod tests {
             cfg.hoard.max_dials_per_sec, 50.0,
             "absent [hoard] must bound to 50"
         );
+    }
+
+    /// `trusted_proxies`: addresses and ranges load; one that is neither stops
+    /// the load and is named, in a role section and in an extra engine alike.
+    #[test]
+    fn trusted_proxies_is_checked_when_the_config_loads() {
+        let ok = Config::load(&write_tmp(
+            "tp-ok",
+            "[race]\ntrusted_proxies = [\"192.0.2.1\", \"198.51.100.0/24\", \"2001:db8::/32\"]\n\
+             [hoard]\ntrusted_proxies = []\n",
+        ))
+        .unwrap();
+        assert_eq!(ok.race.trusted_proxies.as_ref().unwrap().len(), 3);
+        assert_eq!(ok.hoard.trusted_proxies, Some(vec![]));
+        let absent = Config::load(&write_tmp("tp-absent", "[race]\nlisten_port = 1\n")).unwrap();
+        assert_eq!(absent.race.trusted_proxies, None);
+        for bad in [
+            "[race]\ntrusted_proxies = [\"not-an-ip\"]\n",
+            "[hoard]\ntrusted_proxies = [\"192.0.2.0/33\"]\n",
+            "[[engine]]\nname = \"vpn7\"\nrole = \"race\"\n[engine.session]\ntrusted_proxies = [\"192.0.2.0/x\"]\n",
+        ] {
+            let err = Config::load(&write_tmp("tp-bad", bad))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("trusted_proxies"), "{bad}: {err}");
+        }
     }
 
     /// `read_cache_mb`: absent is 256 MiB, 0 is no cache, anything out of
@@ -1285,6 +1407,30 @@ mod tests {
             .to_string();
         assert!(
             err.contains("memory_alert_mb") && err.contains("-1"),
+            "{err}"
+        );
+    }
+
+    /// `node_trusted_networks`: empty by default, addresses and CIDRs are read,
+    /// and an entry that is neither stops the load with the setting's name.
+    #[test]
+    fn node_trusted_networks_default_empty_and_a_bad_entry_is_refused() {
+        let absent = Config::load(&write_tmp("ntn-absent", "[daemon]\n")).unwrap();
+        assert!(absent.daemon.node_trusted_networks().unwrap().is_empty());
+        let ok = Config::load(&write_tmp(
+            "ntn-ok",
+            "[daemon]\nnode_trusted_networks = [\"198.51.100.0/24\", \"2001:db8::/32\", \"192.0.2.9\"]\n",
+        ))
+        .unwrap();
+        assert_eq!(ok.daemon.node_trusted_networks().unwrap().len(), 3);
+        let err = Config::load(&write_tmp(
+            "ntn-bad",
+            "[daemon]\nnode_trusted_networks = [\"198.51.100.0/24\", \"lan\"]\n",
+        ))
+        .expect_err("a network that cannot be read must stop the start")
+        .to_string();
+        assert!(
+            err.contains("node_trusted_networks") && err.contains("lan"),
             "{err}"
         );
     }

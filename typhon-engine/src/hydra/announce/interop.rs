@@ -39,7 +39,6 @@ struct Fixture {
     policy: Policy,
     breaker: Breaker,
     cache: Cache,
-    peer_id: String,
 }
 
 impl Drop for Fixture {
@@ -74,7 +73,6 @@ fn fixture(tag: &str) -> Fixture {
         policy,
         breaker: Breaker::default(),
         cache: Cache::default(),
-        peer_id,
     }
 }
 
@@ -145,9 +143,12 @@ fn finish(st: &TorrentState) {
 
 /// Time passing, as far as the floor is concerned. The tests would otherwise
 /// wait out a real `min interval` -- 13 minutes on opentracker, 15 here.
+/// Each tracker's own interval as well as the shared floor: a tracker that
+/// answered waits `last_ok + pace`, whatever `not_before` says.
 fn let_the_interval_pass(st: &TorrentState) {
     for slot in st.announce_book.lock().unwrap().iter_mut() {
         slot.not_before = 0;
+        slot.last_ok = 0;
     }
 }
 
@@ -388,7 +389,9 @@ async fn interop_torrust_private_tracker_stores_exactly_what_we_report() {
     announce(&fx, &hash, Mode::Hoard).await;
     let v = t.torrent(&hash).await;
     let peer = &v["peers"][0];
-    assert_eq!(peer["peer_id"]["id"], peer_id_hex(&fx.peer_id), "{v}");
+    // The announce carries the torrent's own peer id, not the engine's.
+    let announced = super::runner::torrent_peer_id(&st, &fx.policy);
+    assert_eq!(peer["peer_id"]["id"], peer_id_hex(&announced), "{v}");
     assert_eq!(peer["event"], "Started", "{v}");
     assert_eq!(peer["uploaded"], 0, "a new session reports from zero: {v}");
     assert_eq!(peer["left"], 0, "{v}");

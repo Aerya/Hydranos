@@ -42,7 +42,7 @@ pub type Socks5Config = (String, u16, Option<(String, String)>);
 use librqbit_utp::UtpSocketUdp;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpSocket};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::disk::DiskManager;
 use crate::peer::transport::PeerTransport;
@@ -762,7 +762,8 @@ pub async fn listen_proxy_v2(
         let u = utp_socket.clone();
         tokio::spawn(async move {
             let extras = tm.trusted_proxy_sources().to_vec();
-            match accept_proxied(stream, wire_addr, &extras).await {
+            let only = tm.trusted_proxies().map(|l| l.to_vec());
+            match accept_proxied(stream, wire_addr, &extras, only.as_deref()).await {
                 Ok((stream, real_addr)) => {
                     // Same rationale as the plain TCP listener: BT handshake
                     // catches real self-loops via peer_id, and the IP filter
@@ -779,7 +780,7 @@ pub async fn listen_proxy_v2(
                     )
                     .await;
                 }
-                Err(e) => warn!("[peer] proxy-v2 {}", e),
+                Err(e) => note_inbound_failure(&wire_addr, &format_args!("proxy-v2 {e}")),
             }
         });
     }
@@ -797,8 +798,9 @@ async fn accept_proxied(
     mut stream: tokio::net::TcpStream,
     wire_addr: SocketAddr,
     trusted: &[std::net::IpAddr],
+    only: Option<&[proxy_protocol::Cidr]>,
 ) -> Result<(tokio::net::TcpStream, SocketAddr), String> {
-    if !is_trusted_proxy_source(&wire_addr, trusted) {
+    if !proxy_source_allowed(&wire_addr, trusted, only) {
         return Err(format!("reject untrusted src {}", wire_addr));
     }
     match tokio::time::timeout(
@@ -810,6 +812,21 @@ async fn accept_proxied(
         Ok(Ok(real_addr)) => Ok((stream, real_addr)),
         Ok(Err(e)) => Err(format!("parse err from {}: {}", wire_addr, e)),
         Err(_) => Err(format!("read timeout from {}", wire_addr)),
+    }
+}
+
+/// Whether `addr` may send a PROXY v2 header. With `trusted_proxies` set
+/// (`only`), exactly the addresses it lists, an empty list meaning nobody:
+/// neither the private ranges nor `proxy_v2_trusted_sources` add to it. Without
+/// it, the built-in rule of `is_trusted_proxy_source`.
+fn proxy_source_allowed(
+    addr: &SocketAddr,
+    extras: &[std::net::IpAddr],
+    only: Option<&[proxy_protocol::Cidr]>,
+) -> bool {
+    match only {
+        Some(list) => list.iter().any(|c| c.contains(addr.ip())),
+        None => is_trusted_proxy_source(addr, extras),
     }
 }
 
@@ -997,9 +1014,20 @@ const MAX_HANDSHAKING: usize = 4096;
 /// The same, per source: an IPv4 address, or an IPv6 /64 (one host's usual
 /// allocation, which it can spread connections over freely).
 const MAX_HANDSHAKING_PER_SOURCE: u32 = 32;
-static HANDSHAKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static HANDSHAKING_BY_SOURCE: std::sync::OnceLock<dashmap::DashMap<std::net::IpAddr, u32>> =
-    std::sync::OnceLock::new();
+/// Past three quarters of the global budget, a source may hold only this many:
+/// what is left goes to many sources rather than to the few that fill it.
+const MAX_HANDSHAKING_PER_SOURCE_BUSY: u32 = 4;
+/// One deadline for the whole inbound handshake, however many steps it has.
+const HANDSHAKE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Handshake slots: a global count and a count per source.
+struct HandshakeBudget {
+    max: usize,
+    total: std::sync::atomic::AtomicUsize,
+    by_source: std::sync::OnceLock<dashmap::DashMap<std::net::IpAddr, u32>>,
+}
+
+static HANDSHAKE_BUDGET: HandshakeBudget = HandshakeBudget::new(MAX_HANDSHAKING);
 
 /// Inbound connections closed unread because too many were already in their
 /// handshake, from that source or overall.
@@ -1035,7 +1063,32 @@ pub struct UnknownSkeyLog {
     window: std::sync::Mutex<Option<(std::time::Instant, u64)>>,
 }
 
+/// Inbound connections that failed before a session: an encrypted handshake
+/// that did not complete, or a PROXY v2 header that was refused. Anyone who
+/// can reach the port can make these at will, so they are counted and summed
+/// up once a window, with the detail of each at debug level only.
+pub static INBOUND_HANDSHAKE_FAILURES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+static INBOUND_FAILURE_LOG: UnknownSkeyLog = UnknownSkeyLog::new();
+
+/// One failed inbound handshake: the detail at debug level, the count, and
+/// the window's summary line when a window closes.
+fn note_inbound_failure(addr: &dyn std::fmt::Display, what: &dyn std::fmt::Display) {
+    debug!("[peer] {addr} {what}");
+    INBOUND_HANDSHAKE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some((n, secs)) = INBOUND_FAILURE_LOG.note(std::time::Instant::now()) {
+        warn!("[peer] {n} incoming connections failed their handshake in the last {secs} s");
+    }
+}
+
 impl UnknownSkeyLog {
+    pub const fn new() -> Self {
+        Self {
+            window: std::sync::Mutex::new(None),
+        }
+    }
+
     /// Record one handshake. Returns `(count, seconds)` for the window that
     /// just closed when it is time to write its line, else `None`.
     pub fn note(&self, now: std::time::Instant) -> Option<(u64, u64)> {
@@ -1061,8 +1114,8 @@ impl UnknownSkeyLog {
 const UNKNOWN_HASH_WINDOW: Duration = Duration::from_secs(60);
 /// How long a source over the limit is ignored.
 const UNKNOWN_HASH_IGNORE: Duration = Duration::from_secs(600);
-/// Sources tracked at once. Full of live entries, a new source is simply not
-/// tracked: the table never grows past this, whatever the senders do.
+/// Sources tracked at once. Full of live entries, the oldest makes room for a
+/// new source: the table never grows past this, whatever the senders do.
 const UNKNOWN_HASH_MAX_TRACKED: usize = 4096;
 
 struct UnknownHashEntry {
@@ -1084,7 +1137,7 @@ impl UnknownHashEntry {
 /// Per-source count of inbound handshakes that named an info_hash we do not
 /// have (`max_unknown_infohash_per_ip`). Over the limit within a window, the
 /// source is ignored for a while. Bounded: at most `UNKNOWN_HASH_MAX_TRACKED`
-/// entries, expired ones swept when it fills.
+/// entries; when it fills, expired ones are swept, then the oldest evicted.
 #[derive(Default)]
 pub struct UnknownHashLimiter {
     sources: dashmap::DashMap<std::net::IpAddr, UnknownHashEntry>,
@@ -1110,7 +1163,16 @@ impl UnknownHashLimiter {
         if !self.sources.contains_key(&key) && self.sources.len() >= UNKNOWN_HASH_MAX_TRACKED {
             self.sources.retain(|_, e| !e.expired(now));
             if self.sources.len() >= UNKNOWN_HASH_MAX_TRACKED {
-                return false;
+                // Still full of live entries: make room for the newcomer by
+                // dropping the oldest one, a source under a ban last.
+                let oldest = self
+                    .sources
+                    .iter()
+                    .min_by_key(|e| (e.value().ignored_until.is_some(), e.value().window_start))
+                    .map(|e| *e.key());
+                if let Some(k) = oldest {
+                    self.sources.remove(&k);
+                }
             }
         }
         let mut e = self.sources.entry(key).or_insert(UnknownHashEntry {
@@ -1157,38 +1219,65 @@ fn handshake_source(ip: std::net::IpAddr) -> std::net::IpAddr {
 
 /// One inbound connection's place among those in their handshake, given back
 /// when dropped.
-struct HandshakeSlot(std::net::IpAddr);
+struct HandshakeSlot {
+    budget: &'static HandshakeBudget,
+    key: std::net::IpAddr,
+}
 
-impl HandshakeSlot {
-    fn take(ip: std::net::IpAddr) -> Option<HandshakeSlot> {
+impl HandshakeBudget {
+    const fn new(max: usize) -> Self {
+        Self {
+            max,
+            total: std::sync::atomic::AtomicUsize::new(0),
+            by_source: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn take(&'static self, ip: std::net::IpAddr) -> Option<HandshakeSlot> {
         use std::sync::atomic::Ordering;
-        if HANDSHAKING.fetch_add(1, Ordering::Relaxed) >= MAX_HANDSHAKING {
-            HANDSHAKING.fetch_sub(1, Ordering::Relaxed);
+        let before = self.total.fetch_add(1, Ordering::Relaxed);
+        if before >= self.max {
+            self.total.fetch_sub(1, Ordering::Relaxed);
             return None;
         }
+        // More than three quarters of the budget in use: the per-source
+        // allowance shrinks.
+        let cap = if (before + 1) * 4 > self.max * 3 {
+            MAX_HANDSHAKING_PER_SOURCE_BUSY
+        } else {
+            MAX_HANDSHAKING_PER_SOURCE
+        };
         let key = handshake_source(ip);
-        let mut n = HANDSHAKING_BY_SOURCE
+        let mut n = self
+            .by_source
             .get_or_init(Default::default)
             .entry(key)
             .or_insert(0);
-        if *n >= MAX_HANDSHAKING_PER_SOURCE {
+        if *n >= cap {
             drop(n);
-            HANDSHAKING.fetch_sub(1, Ordering::Relaxed);
+            self.total.fetch_sub(1, Ordering::Relaxed);
             return None;
         }
         *n += 1;
-        Some(HandshakeSlot(key))
+        Some(HandshakeSlot { budget: self, key })
+    }
+}
+
+impl HandshakeSlot {
+    fn take(ip: std::net::IpAddr) -> Option<HandshakeSlot> {
+        HANDSHAKE_BUDGET.take(ip)
     }
 }
 
 impl Drop for HandshakeSlot {
     fn drop(&mut self) {
-        HANDSHAKING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        let map = HANDSHAKING_BY_SOURCE.get_or_init(Default::default);
-        if let Some(mut n) = map.get_mut(&self.0) {
+        let b = self.budget;
+        b.total.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        let map = b.by_source.get_or_init(Default::default);
+        if let Some(mut n) = map.get_mut(&self.key) {
             *n = n.saturating_sub(1);
         }
-        map.remove_if(&self.0, |_, n| *n == 0);
+        map.remove_if(&self.key, |_, n| *n == 0);
     }
 }
 
@@ -1307,14 +1396,15 @@ pub(crate) async fn handle_incoming(
     // built, so `active_peers` never counted it and nothing ever reaped it.
     // Measured on prod: 20758 established sockets for 10874 peers.
     // Every read and write of the handshake is bounded from here on.
-    const HS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+    const HS_TIMEOUT: std::time::Duration = HANDSHAKE_DEADLINE;
+    let deadline = tokio::time::Instant::now() + HS_TIMEOUT;
 
     // Tell MSE from plaintext on the 20 bytes a plaintext handshake opens with
     // (length byte and protocol string), not on the first byte alone: the first
     // byte of an MSE public key is 19 one time in 256. An MSE initiator sends at
     // least 96 bytes, so reading 20 never waits for more than it will get.
     let mut head = [0u8; 20];
-    match tokio::time::timeout(HS_TIMEOUT, stream.read_exact(&mut head)).await {
+    match tokio::time::timeout_at(deadline, stream.read_exact(&mut head)).await {
         Ok(Ok(_)) => {}
         Ok(Err(_)) => return,
         Err(_) => {
@@ -1335,7 +1425,7 @@ pub(crate) async fn handle_incoming(
         // follows the length byte, as before.
         let mut rest = [0u8; 67];
         rest[..19].copy_from_slice(&head[1..]);
-        match tokio::time::timeout(HS_TIMEOUT, stream.read_exact(&mut rest[19..])).await {
+        match tokio::time::timeout_at(deadline, stream.read_exact(&mut rest[19..])).await {
             Ok(Ok(_)) => {}
             Ok(Err(_)) => return,
             Err(_) => {
@@ -1387,10 +1477,10 @@ pub(crate) async fn handle_incoming(
         res[5] |= 0x10; // BEP 10
         reply.extend_from_slice(&res);
         reply.extend_from_slice(&info_hash);
-        // The torrent's identity, not the binding's: on a private tracker the
-        // announce may have been spoofed, and this is what its peers compare.
-        reply.extend_from_slice(&peer_id);
-        match tokio::time::timeout(HS_TIMEOUT, stream.write_all(&reply)).await {
+        // The torrent's identity, not the binding's: the id its trackers were
+        // told, which is what its peers compare (`peer_id_or`).
+        reply.extend_from_slice(&torrent.peer_id_or(peer_id));
+        match tokio::time::timeout_at(deadline, stream.write_all(&reply)).await {
             Ok(Ok(_)) => {}
             Ok(Err(_)) => return,
             Err(_) => {
@@ -1416,10 +1506,10 @@ pub(crate) async fn handle_incoming(
         }
         let mut ya_rest = [0u8; 95];
         ya_rest[..19].copy_from_slice(&head[1..]);
-        match tokio::time::timeout(HS_TIMEOUT, stream.read_exact(&mut ya_rest[19..])).await {
+        match tokio::time::timeout_at(deadline, stream.read_exact(&mut ya_rest[19..])).await {
             Ok(Ok(_)) => {}
             Ok(Err(_)) => {
-                warn!("[peer] {} MSE: failed to read Ya", addr);
+                note_inbound_failure(&addr, &"MSE: failed to read Ya");
                 return;
             }
             Err(_) => {
@@ -1432,13 +1522,18 @@ pub(crate) async fn handle_incoming(
         let unknown_skey = std::sync::atomic::AtomicBool::new(false);
         // A torrent we hold but will not take this peer on.
         let turned_away = std::sync::atomic::AtomicBool::new(false);
-        let mse_res = tokio::time::timeout(
-            HS_TIMEOUT,
+        let mse_res = tokio::time::timeout_at(
+            deadline,
             crate::crypto::mse::handshake_incoming_with(
                 &mut stream,
                 head[0],
                 &ya_rest,
-                &peer_id,
+                // The torrent's own id, once the exchange has named it.
+                &|info_hash: &[u8; 20]| {
+                    tm_clone
+                        .get(info_hash)
+                        .map_or(peer_id, |t| t.peer_id_or(peer_id))
+                },
                 // resolved per torrent below, same rule as the plaintext path
                 |req2_hash| {
                     let Some(info_hash) = tm_clone.lookup_skey(req2_hash) else {
@@ -1521,7 +1616,7 @@ pub(crate) async fn handle_incoming(
                         );
                     }
                 } else {
-                    warn!("[peer] {} MSE handshake failed: {}", addr, e);
+                    note_inbound_failure(&addr, &format_args!("MSE handshake failed: {e}"));
                 }
                 return;
             }
@@ -1534,6 +1629,7 @@ pub(crate) async fn handle_incoming(
     // What the peer is told to call back on (BEP 10 `p`): read now, so it is
     // the public port behind a translating NAT and the new one after a rebind.
     let advertised = torrent_mgr.announced_port(listen_port);
+    let peer_id = torrent.peer_id_or(peer_id);
     session::run(
         framed,
         addr,
@@ -1684,6 +1780,7 @@ mod proxy_v2_accept_tests {
     async fn accept_as(
         wire: &str,
         trusted: &[std::net::IpAddr],
+        only: Option<&[super::proxy_protocol::Cidr]>,
         bytes: Vec<u8>,
     ) -> Result<std::net::SocketAddr, String> {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1694,7 +1791,7 @@ mod proxy_v2_accept_tests {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         });
         let (s, _) = l.accept().await.unwrap();
-        let out = accept_proxied(s, wire.parse().unwrap(), trusted)
+        let out = accept_proxied(s, wire.parse().unwrap(), trusted, only)
             .await
             .map(|(_, real)| real);
         client.abort();
@@ -1706,13 +1803,13 @@ mod proxy_v2_accept_tests {
     #[tokio::test]
     async fn a_trusted_relay_hands_over_the_real_peer_address() {
         let real = "198.51.100.7:51413".parse().unwrap();
-        let got = accept_as("127.0.0.1:40000", &[], header(real))
+        let got = accept_as("127.0.0.1:40000", &[], None, header(real))
             .await
             .unwrap();
         assert_eq!(got, std::net::SocketAddr::V4(real));
         // A public relay is trusted only once listed.
         let relay: std::net::IpAddr = "203.0.113.20".parse().unwrap();
-        let got = accept_as("203.0.113.20:40000", &[relay], header(real))
+        let got = accept_as("203.0.113.20:40000", &[relay], None, header(real))
             .await
             .unwrap();
         assert_eq!(got, std::net::SocketAddr::V4(real));
@@ -1723,17 +1820,84 @@ mod proxy_v2_accept_tests {
     #[tokio::test]
     async fn an_untrusted_source_is_refused() {
         let real = "198.51.100.7:51413".parse().unwrap();
-        let err = accept_as("203.0.113.66:40000", &[], header(real))
+        let err = accept_as("203.0.113.66:40000", &[], None, header(real))
             .await
             .unwrap_err();
         assert!(err.contains("untrusted"), "{err}");
         let listed: std::net::IpAddr = "203.0.113.20".parse().unwrap();
         assert!(
-            accept_as("203.0.113.66:40000", &[listed], header(real))
+            accept_as("203.0.113.66:40000", &[listed], None, header(real))
                 .await
                 .is_err(),
             "another listed IP is not this one"
         );
+    }
+
+    fn cidrs(list: &[&str]) -> Vec<super::proxy_protocol::Cidr> {
+        super::proxy_protocol::parse_trusted_proxies(list).unwrap()
+    }
+
+    /// ⭐ With `trusted_proxies` set, a private neighbour that is not listed is
+    /// no longer believed; the listed range and address are.
+    #[tokio::test]
+    async fn trusted_proxies_replaces_the_private_ranges() {
+        let real = "198.51.100.7:51413".parse().unwrap();
+        let only = cidrs(&["192.0.2.0/24", "2001:db8::1"]);
+        for wire in ["10.1.2.3:40000", "192.168.1.5:40000", "172.17.0.2:40000"] {
+            let err = accept_as(wire, &[], Some(&only), header(real))
+                .await
+                .unwrap_err();
+            assert!(err.contains("untrusted"), "{wire}: {err}");
+        }
+        let got = accept_as("192.0.2.9:40000", &[], Some(&only), header(real))
+            .await
+            .unwrap();
+        assert_eq!(got, std::net::SocketAddr::V4(real));
+    }
+
+    /// With the option present, the older extra list adds nothing, and an
+    /// empty list trusts no source at all, loopback included.
+    #[tokio::test]
+    async fn trusted_proxies_is_exclusive_and_empty_means_none() {
+        let real = "198.51.100.7:51413".parse().unwrap();
+        let extra: std::net::IpAddr = "203.0.113.20".parse().unwrap();
+        let only = cidrs(&["192.0.2.0/24"]);
+        assert!(
+            accept_as("203.0.113.20:40000", &[extra], Some(&only), header(real))
+                .await
+                .is_err()
+        );
+        let none = cidrs(&[]);
+        assert!(accept_as("127.0.0.1:40000", &[], Some(&none), header(real))
+            .await
+            .is_err());
+    }
+
+    /// Without the option nothing changes: the private neighbours are believed
+    /// as before.
+    #[tokio::test]
+    async fn without_trusted_proxies_the_private_ranges_are_still_believed() {
+        let real = "198.51.100.7:51413".parse().unwrap();
+        for wire in ["10.1.2.3:40000", "192.168.1.5:40000", "172.17.0.2:40000"] {
+            let got = accept_as(wire, &[], None, header(real)).await.unwrap();
+            assert_eq!(got, std::net::SocketAddr::V4(real), "{wire}");
+        }
+    }
+
+    /// ⭐ An address no peer can have is refused even from a trusted relay.
+    #[tokio::test]
+    async fn an_incoherent_declared_address_is_refused() {
+        for bad in [
+            "198.51.100.7:0",
+            "0.0.0.0:51413",
+            "224.0.0.1:51413",
+            "255.255.255.255:51413",
+        ] {
+            let err = accept_as("127.0.0.1:40000", &[], None, header(bad.parse().unwrap()))
+                .await
+                .unwrap_err();
+            assert!(err.contains("not a peer"), "{bad}: {err}");
+        }
     }
 }
 
@@ -1797,6 +1961,28 @@ mod unknown_hash_limiter_tests {
         assert_eq!(l.tracked(), 1);
     }
 
+    /// A table full of live entries keeps following new sources: the oldest
+    /// one makes room, the table stays at its cap, the newcomer is counted.
+    #[test]
+    fn n4_a_full_table_still_tracks_a_new_source() {
+        let l = UnknownHashLimiter::default();
+        let t0 = Instant::now();
+        for i in 0..UNKNOWN_HASH_MAX_TRACKED as u32 {
+            let o = i.to_be_bytes();
+            let t = t0 + Duration::from_millis(u64::from(i));
+            l.note_unknown(ip(&format!("10.{}.{}.{}", o[1], o[2], o[3])), t, 5);
+        }
+        assert_eq!(l.tracked(), UNKNOWN_HASH_MAX_TRACKED);
+        let now = t0 + Duration::from_secs(1);
+        let newcomer = ip("203.0.113.9");
+        assert!(!l.note_unknown(newcomer, now, 1));
+        assert!(l.note_unknown(newcomer, now, 1), "the newcomer is counted");
+        assert!(l.is_ignored(newcomer, now));
+        assert_eq!(l.tracked(), UNKNOWN_HASH_MAX_TRACKED, "still bounded");
+        // The oldest was the one dropped: it starts again from zero.
+        assert!(!l.is_ignored(ip("10.0.0.0"), now));
+    }
+
     /// One IPv6 host spreading over its /64 is one source.
     #[test]
     fn an_ipv6_64_is_one_source() {
@@ -1805,6 +1991,65 @@ mod unknown_hash_limiter_tests {
         assert!(!l.note_unknown(ip("2001:db8::1"), t0, 1));
         assert!(l.note_unknown(ip("2001:db8::2"), t0, 1));
         assert!(l.is_ignored(ip("2001:db8::3"), t0));
+    }
+}
+
+#[cfg(test)]
+mod n4_handshake_budget_tests {
+    use super::*;
+
+    fn ip(s: &str) -> std::net::IpAddr {
+        s.parse().unwrap()
+    }
+
+    fn budget(max: usize) -> &'static HandshakeBudget {
+        Box::leak(Box::new(HandshakeBudget::new(max)))
+    }
+
+    /// Up to three quarters of the budget a source may hold its usual 32;
+    /// past that, 4: the rest of the budget stays open to other sources.
+    #[test]
+    fn n4_past_three_quarters_a_source_is_held_to_four() {
+        let b = budget(100);
+        let mut held = Vec::new();
+        for _ in 0..32 {
+            held.push(b.take(ip("192.0.2.1")).expect("32 are allowed while quiet"));
+        }
+        assert!(b.take(ip("192.0.2.1")).is_none(), "33rd of one source");
+        for i in 0..44u32 {
+            held.push(b.take(ip(&format!("198.51.100.{}", i + 1))).unwrap());
+        }
+        assert_eq!(held.len(), 76, "more than 75 of 100 in use");
+        let mut z = Vec::new();
+        for _ in 0..4 {
+            z.push(b.take(ip("192.0.2.200")).expect("four are still allowed"));
+        }
+        assert!(
+            b.take(ip("192.0.2.200")).is_none(),
+            "a fifth from one source, with the budget this full"
+        );
+        assert!(
+            b.take(ip("192.0.2.201")).is_some(),
+            "another source still gets in"
+        );
+        // Released, the usual allowance returns.
+        drop(held);
+        drop(z);
+        let mut again = Vec::new();
+        for _ in 0..32 {
+            again.push(b.take(ip("192.0.2.200")).expect("quiet again"));
+        }
+    }
+
+    /// The global cap itself is unchanged.
+    #[test]
+    fn n4_the_global_cap_still_refuses() {
+        let b = budget(8);
+        let mut held = Vec::new();
+        for i in 0..8u32 {
+            held.push(b.take(ip(&format!("198.51.100.{}", i + 1))).unwrap());
+        }
+        assert!(b.take(ip("192.0.2.9")).is_none());
     }
 }
 
@@ -1903,6 +2148,187 @@ mod paused_inbound_tests {
             )
             .unwrap();
         assert_eq!(knock(mgr, disk, ih).await.len(), 68);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// ⭐ An inbound handshake is answered with the torrent's own peer id
+    /// (the one its trackers are told), under the listener's fingerprint --
+    /// not the listener's id, which would link every torrent to one peer.
+    #[tokio::test]
+    async fn the_handshake_answers_with_the_torrents_own_peer_id() {
+        let (mgr, disk, root) = manager("own-pid");
+        let (ih, _) = mgr
+            .add_torrent_bytes(
+                &torrent_bytes(),
+                root.join("data").to_str().unwrap(),
+                false,
+                false,
+            )
+            .unwrap();
+        let own = mgr.get(&ih).unwrap().peer_id_or([7u8; 20]);
+        let reply = knock(mgr, disk, ih).await;
+        assert_eq!(reply.len(), 68);
+        assert_eq!(&reply[48..68], &own, "the torrent's id");
+        assert_ne!(&reply[48..68], &[7u8; 20], "not the listener's");
+        assert_eq!(
+            &reply[48..56],
+            &[7u8; 8],
+            "under the listener's fingerprint"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// ⭐ Two bindings, each with its own configured id (one under the
+    /// client's fingerprint, one naming another client, replaced by the
+    /// engine's), and one torrent: every handshake on either binding --
+    /// inbound plaintext, inbound MSE, outbound dial -- presents the same id,
+    /// the one its trackers are told (`peer_id_or` of the first binding's
+    /// id, as `announce_policy` and the runner build it). The torrent's tail
+    /// wins over a binding's; the binding only gives the fingerprint.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_torrent_presents_one_id_on_every_binding() {
+        let free = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let (pa, pb) = (free(), free());
+        let fp = serde_json::from_str::<crate::config::EngineConfig>("{}")
+            .unwrap()
+            .peer_fingerprint;
+        let cfg: crate::config::EngineConfig = toml::from_str(&format!(
+            "[[bindings]]\nlisten_addr = \"127.0.0.1\"\nlisten_port = {pa}\n\
+             peer_id = \"{fp}bindingAAAAA\"\n\
+             [[bindings]]\nlisten_addr = \"127.0.0.1\"\nlisten_port = {pb}\n\
+             peer_id = \"-qB5220-abcdefghijkl\"\n"
+        ))
+        .expect("config");
+        let bindings = cfg.resolved_bindings();
+        assert_eq!(bindings.len(), 2);
+        assert_ne!(bindings[0].peer_id, bindings[1].peer_id, "the fixture");
+
+        let (mgr, disk, root) = manager("two-bindings");
+        let (ih, _) = mgr
+            .add_torrent_bytes(
+                &torrent_bytes(),
+                root.join("data").to_str().unwrap(),
+                false,
+                false,
+            )
+            .unwrap();
+        let torrent = mgr.get(&ih).unwrap();
+        // What the trackers are told: the engine's announce policy takes the
+        // first binding's id, the runner announces `peer_id_or` of it.
+        let announced = torrent.peer_id_or(bindings[0].peer_id);
+        assert_eq!(&announced[..8], fp.as_bytes(), "the client's fingerprint");
+
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = crate::stop::Stop::new();
+        let listener = tokio::spawn({
+            let (b, m, d, f, st) = (
+                bindings.clone(),
+                mgr.clone(),
+                disk.clone(),
+                flag.clone(),
+                stop.clone(),
+            );
+            async move {
+                let _ = super::listen_until(b, pa, m, d, super::UtpHandle::off(), f, st).await;
+            }
+        });
+        for _ in 0..100 {
+            if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let mut seen: Vec<(String, [u8; 20])> = Vec::new();
+        for b in &bindings {
+            let at = b.addr;
+            // Inbound plaintext.
+            let mut c = tokio::net::TcpStream::connect(at).await.unwrap();
+            let mut hs = vec![19u8];
+            hs.extend_from_slice(b"BitTorrent protocol");
+            hs.extend_from_slice(&[0u8; 8]);
+            hs.extend_from_slice(&ih);
+            hs.extend_from_slice(b"-TY0001-initiator000");
+            c.write_all(&hs).await.unwrap();
+            let mut got = [0u8; 68];
+            tokio::time::timeout(std::time::Duration::from_secs(5), c.read_exact(&mut got))
+                .await
+                .expect("answered in time")
+                .expect("a whole handshake");
+            seen.push((
+                format!("inbound plaintext on {at}"),
+                got[48..68].try_into().unwrap(),
+            ));
+            drop(c);
+
+            // Inbound MSE.
+            let mut t =
+                super::PeerTransport::Tcp(tokio::net::TcpStream::connect(at).await.unwrap());
+            let (_, _, r) = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                crate::crypto::mse::handshake_outgoing(&mut t, &ih, b"-TY0001-initiator001"),
+            )
+            .await
+            .expect("in time")
+            .expect("MSE handshake");
+            seen.push((format!("inbound MSE on {at}"), r.peer_id));
+            drop(t);
+
+            // Outbound dial from this binding to a peer that records it.
+            let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let sink_at = sink.local_addr().unwrap();
+            let heard = tokio::spawn(async move {
+                let (mut s, _) = sink.accept().await.unwrap();
+                let mut got = [0u8; 68];
+                s.read_exact(&mut got).await.map(|_| got).ok()
+            });
+            let egress = crate::netpin::Egress::default();
+            let dial = crate::tracker::dial_peer(
+                sink_at,
+                torrent.clone(),
+                disk.clone(),
+                b.peer_id,
+                None,
+                b.addr.port(),
+                &egress,
+            );
+            tokio::pin!(dial);
+            let mut heard = heard;
+            let got = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::select! {
+                    biased;
+                    r = &mut heard => r.unwrap(),
+                    _ = &mut dial => heard.await.unwrap(),
+                }
+            })
+            .await
+            .expect("dialled in time")
+            .expect("a whole handshake");
+            assert_eq!(got[0], 19, "a plaintext dial at the default policy");
+            seen.push((
+                format!("outbound dial from {at}"),
+                got[48..68].try_into().unwrap(),
+            ));
+        }
+        stop.begin();
+        listener.abort();
+
+        for (what, id) in &seen {
+            assert_eq!(
+                id,
+                &announced,
+                "{what}: {:?}, the trackers were told {:?}",
+                String::from_utf8_lossy(id),
+                String::from_utf8_lossy(&announced)
+            );
+        }
+        assert_eq!(seen.len(), 6);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2006,9 +2432,11 @@ mod paused_inbound_tests {
             "an MSE initiator whose public key starts with byte 19 was taken for a plaintext handshake and dropped",
         );
         assert_eq!(
-            hs.peer_id, [7u8; 20],
-            "the reply is ours: the handshake went through the MSE path"
+            hs.peer_id,
+            mgr.get(&ih).unwrap().peer_id_or([7u8; 20]),
+            "the reply is ours: the handshake went through the MSE path, as the torrent's own id"
         );
+        assert_ne!(hs.peer_id, [7u8; 20], "not the listener's id");
 
         // Same keys on both sides: the session's first message decrypts into
         // something the codec reads, and what we send is understood.
@@ -2686,6 +3114,48 @@ mod paused_inbound_tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// The handshake has one deadline for all its steps: a peer that gives the
+    /// head in time and the rest in time, each step within 30 s but the two
+    /// together past 30 s, is cut at 30 s, not let run to the sum.
+    #[tokio::test(start_paused = true)]
+    async fn n4_the_whole_inbound_handshake_has_one_deadline() {
+        let (mgr, disk, root) = manager("n4-deadline");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let start = tokio::time::Instant::now();
+        let server = tokio::spawn(async move {
+            let (s, addr) = listener.accept().await.unwrap();
+            handle_incoming(
+                super::PeerTransport::Tcp(s),
+                addr,
+                mgr,
+                disk,
+                [7u8; 20],
+                None,
+                at.port(),
+            )
+            .await;
+            tokio::time::Instant::now()
+        });
+        let mut c = tokio::net::TcpStream::connect(at).await.unwrap();
+        let mut hs = vec![19u8];
+        hs.extend_from_slice(b"BitTorrent protocol");
+        hs.extend_from_slice(&[0u8; 8]);
+        hs.extend_from_slice(&[0xC3u8; 20]);
+        hs.extend_from_slice(&[9u8; 20]);
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        let _ = c.write_all(&hs[..20]).await;
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        let _ = c.write_all(&hs[20..]).await;
+        let end = server.await.unwrap();
+        let took = end - start;
+        std::fs::remove_dir_all(root).ok();
+        assert!(
+            took <= std::time::Duration::from_secs(31),
+            "the handshake ran {took:?}, past its 30 s deadline"
+        );
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -3073,31 +3543,37 @@ mod unknown_skey_log_tests {
         );
     }
 
-    /// Any other way an encrypted handshake fails still has its warning, with
-    /// the peer's address, and is not counted as an unknown torrent.
+    /// Any other way an encrypted handshake fails is counted, not logged one
+    /// by one, and is not counted as an unknown torrent.
     #[test]
-    fn another_handshake_failure_still_writes_its_own_line() {
-        if !is_child("another_handshake_failure_still_writes_its_own_line") {
+    fn failed_handshakes_are_counted_not_logged_each() {
+        if !is_child("failed_handshakes_are_counted_not_logged_each") {
             return;
         }
         let out = Captured::default();
         let (rt, _g) = captured_runtime(&out);
         rt.block_on(async {
             let (mgr, disk) = manager("other");
-            for _ in 0..3 {
-                // A public key's worth of bytes, then the peer hangs up.
+            for _ in 0..200 {
+                // Twenty bytes that are no BitTorrent handshake, then the
+                // peer hangs up.
                 serve_one(&mgr, &disk, |mut c| async move {
-                    c.write_all(&[1u8; 96]).await.unwrap();
+                    c.write_all(&[1u8; 20]).await.unwrap();
                     c.shutdown().await.unwrap();
                 })
                 .await;
             }
         });
         let text = String::from_utf8_lossy(&out.0.lock().unwrap()).into_owned();
+        let lines = text.lines().filter(|l| l.contains("[peer]")).count();
+        assert!(
+            lines <= 1,
+            "{lines} log lines for 200 failed handshakes in one window: {text}"
+        );
         assert_eq!(
-            text.matches("MSE handshake failed").count(),
-            3,
-            "one warning per failure: {text}"
+            super::INBOUND_HANDSHAKE_FAILURES.load(Ordering::Relaxed),
+            200,
+            "{text}"
         );
         assert_eq!(
             super::UNKNOWN_SKEY_HANDSHAKES.load(Ordering::Relaxed),

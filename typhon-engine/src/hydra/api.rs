@@ -627,6 +627,7 @@ async fn get_nodes(
                 "url": n.url,
                 "enabled": n.enabled,
                 "added_at": n.added_at,
+                "fingerprint": n.fingerprint,
                 "health": h,
             })
         })
@@ -659,7 +660,34 @@ async fn post_node_test(
         .get("api_key")
         .and_then(|x| x.as_str())
         .unwrap_or_default();
-    Json(crate::nodes::probe(url, key).await).into_response()
+    // The same refusal as `post_node`: a probe that cannot be saved is not
+    // worth sending, and a loopback address would make this route a window on
+    // the host's own services.
+    let host = url_host(url);
+    if is_loopback_host(&host) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "{host} is this machine's own loopback: use the address other machines use."
+                )
+            })),
+        )
+            .into_response();
+    }
+    let fingerprint =
+        match node_pin_decision(url, v.get("fingerprint").and_then(|x| x.as_str()), "") {
+            Ok(f) => f,
+            Err(why) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": why})),
+                )
+                    .into_response()
+            }
+        };
+    let pin = (!fingerprint.is_empty()).then_some(fingerprint.as_str());
+    Json(crate::nodes::probe_pinned(url, key, pin).await).into_response()
 }
 
 /// Add or update a node.
@@ -732,7 +760,28 @@ async fn post_node(
             .into_response();
     }
 
-    let health = crate::nodes::probe(&url, &api_key).await;
+    let kept = state
+        .store
+        .lock()
+        .unwrap()
+        .node(&name)
+        .ok()
+        .flatten()
+        .map(|n| n.fingerprint)
+        .unwrap_or_default();
+    let fingerprint =
+        match node_pin_decision(&url, v.get("fingerprint").and_then(|x| x.as_str()), &kept) {
+            Ok(f) => f,
+            Err(why) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": why})),
+                )
+                    .into_response()
+            }
+        };
+    let pin = (!fingerprint.is_empty()).then_some(fingerprint.as_str());
+    let health = crate::nodes::probe_pinned(&url, &api_key, pin).await;
     if !health.online {
         return (
             StatusCode::BAD_REQUEST,
@@ -750,6 +799,7 @@ async fn post_node(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0),
+        fingerprint,
     };
     {
         let store = state.store.lock().unwrap();
@@ -791,6 +841,32 @@ async fn delete_node(
     Json(serde_json::json!({"status": "ok"})).into_response()
 }
 
+/// What a node declaration says about the pinned certificate, as the
+/// fingerprint to store. `given` is what the request carried, `kept` what the
+/// node already has.
+///
+/// A fingerprint goes with an https:// address and nothing else; a node that
+/// is pinned never goes back to http://, and one declared again over https://
+/// without a fingerprint keeps the one it has. Replacing the fingerprint is
+/// done by sending the new one, which needs the API key.
+fn node_pin_decision(url: &str, given: Option<&str>, kept: &str) -> Result<String, String> {
+    let https = crate::nodes::is_https(url);
+    match given.map(str::trim).filter(|g| !g.is_empty()) {
+        Some(g) => {
+            let Some(fp) = crate::nodes::normalize_fingerprint(g) else {
+                return Err("the fingerprint is the SHA-256 of the node's certificate: 64 hexadecimal digits".into());
+            };
+            if !https {
+                return Err("a fingerprint goes with an https:// address".into());
+            }
+            Ok(fp)
+        }
+        None if kept.is_empty() => Ok(String::new()),
+        None if https => Ok(kept.to_string()),
+        None => Err("this node is enrolled over https with a pinned certificate: it is not moved back to http://. Remove it and declare it again to do that".into()),
+    }
+}
+
 /// The host part of a URL, however it was written.
 fn url_host(url: &str) -> String {
     let authority = url
@@ -819,7 +895,31 @@ fn url_host(url: &str) -> String {
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "::1" | "0.0.0.0") || host.starts_with("127.")
+    let h = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.');
+    if h.eq_ignore_ascii_case("localhost") || h.starts_with("127.") {
+        return true;
+    }
+    // Read as the HTTP client reads it (a URL host: decimal, hex or short
+    // IPv4 forms are addresses too), then in canonical form: an IPv6 spelling
+    // of an IPv4 address is that IPv4 address.
+    let bracketed = if h.contains(':') {
+        format!("[{h}]")
+    } else {
+        h.to_string()
+    };
+    let ip = match reqwest::Url::parse(&format!("http://{bracketed}/"))
+        .ok()
+        .and_then(|u| u.host().map(|h| h.to_owned()))
+    {
+        Some(url::Host::Ipv4(v4)) => std::net::IpAddr::V4(v4),
+        Some(url::Host::Ipv6(v6)) => std::net::IpAddr::V6(v6),
+        Some(url::Host::Domain(d)) => return d.eq_ignore_ascii_case("localhost"),
+        None => return false,
+    };
+    let ip = ip.to_canonical();
+    ip.is_loopback() || ip.is_unspecified()
 }
 
 /// Mint a one-time enrolment token and the command that spends it.
@@ -883,11 +983,14 @@ async fn post_node_enrol(
         use sha2::{Digest, Sha256};
         typhon_engine::torrent::hex_encode_bytes(&Sha256::digest(INSTALL_SCRIPT.as_bytes()))
     };
+    // The release to install travels in the command too, beside that hash: the
+    // version the script would otherwise read from /health is unauthenticated,
+    // and an old release is a genuine archive with a valid checksum.
     Json(serde_json::json!({
         "token": token,
         "expires_at": expires,
         "command": format!(
-            "curl -fsSL {base}/install.sh -o hydranos-enrol.sh && echo '{sha}  hydranos-enrol.sh' | sha256sum -c - && HYDRANOS_ENROL_TOKEN={token} sh hydranos-enrol.sh --register-to {base}"
+            "curl -fsSL {base}/install.sh -o hydranos-enrol.sh && echo '{sha}  hydranos-enrol.sh' | sha256sum -c - && HYDRANOS_VERSION_PIN=v{HYDRANOS_VERSION} HYDRANOS_ENROL_TOKEN={token} sh hydranos-enrol.sh --register-to {base}"
         ),
     }))
     .into_response()
@@ -952,6 +1055,30 @@ async fn post_node_register(
     if is_loopback_host(&url_host(&url)) {
         return bad("a node cannot register itself at a loopback address");
     }
+    // An https:// node enrols with the fingerprint of its certificate: that is
+    // what it is called with from then on. Without one, or with one that is no
+    // fingerprint, nothing is stored and no token is spent: never a silent
+    // fall back to a certificate anyone could have issued.
+    let fingerprint = if crate::nodes::is_https(&url) {
+        match v
+            .get("fingerprint")
+            .and_then(|x| x.as_str())
+            .and_then(crate::nodes::normalize_fingerprint)
+        {
+            Some(f) => f,
+            None => {
+                return bad("an https:// node registers with the SHA-256 fingerprint of its certificate (64 hexadecimal digits), and none was given or it is malformed")
+            }
+        }
+    } else if v
+        .get("fingerprint")
+        .and_then(|x| x.as_str())
+        .is_some_and(|f| !f.trim().is_empty())
+    {
+        return bad("a fingerprint goes with an https:// address");
+    } else {
+        String::new()
+    };
 
     // A name already taken is refused BEFORE the token is spent: 4.3 burned
     // it first, so a node whose hostname matched an existing one could never
@@ -975,6 +1102,12 @@ async fn post_node_register(
             Json(serde_json::json!({"error": "enrolment token unknown, already used, or expired"})),
         )
             .into_response();
+    }
+    // A node that would be refused at every use is not stored, and the token
+    // that would have enrolled it is not spent: the operator fixes the address
+    // and runs the same command again.
+    if let Some(why) = crate::nodes::refusal_for(&url) {
+        return bad(&why);
     }
     if taken_before {
         return (
@@ -1019,6 +1152,7 @@ async fn post_node_register(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0),
+        fingerprint: fingerprint.clone(),
     };
     {
         let store = state.store.lock().unwrap();
@@ -1030,7 +1164,8 @@ async fn post_node_register(
                 .into_response();
         }
     }
-    Json(serde_json::json!({"status": "ok", "name": name})).into_response()
+    Json(serde_json::json!({"status": "ok", "name": name, "fingerprint": fingerprint}))
+        .into_response()
 }
 
 /// The enrolment script, served so the command is one line.
@@ -1609,8 +1744,11 @@ async fn patch_node(
         .and_then(|x| x.as_str())
         .map(|s| s.trim().trim_end_matches('/').to_string());
     let new_key = v.get("api_key").and_then(|x| x.as_str()).map(String::from);
-    if new_name.is_none() && new_url.is_none() && new_key.is_none() {
-        return bad("nothing to change: send name, url and/or api_key".into());
+    // A new certificate fingerprint replaces the pinned one: the way to move a
+    // node to a new certificate, and it needs the API key.
+    let new_fingerprint = v.get("fingerprint").and_then(|x| x.as_str());
+    if new_name.is_none() && new_url.is_none() && new_key.is_none() && new_fingerprint.is_none() {
+        return bad("nothing to change: send name, url, api_key and/or fingerprint".into());
     }
     if let Some(n) = &new_name {
         if let Some(why) = node_name_refusal(n) {
@@ -1618,19 +1756,27 @@ async fn patch_node(
         }
     }
     let mut probed = None;
-    if new_url.is_some() || new_key.is_some() {
+    if new_url.is_some() || new_key.is_some() || new_fingerprint.is_some() {
         let url = new_url.clone().unwrap_or_else(|| node.url.clone());
         if url.is_empty() {
             return bad("url cannot be empty".into());
         }
+        // Only a NEW address is judged: the one already stored passed this
+        // when it was declared, and a new key or certificate for it moves
+        // nothing.
         let host = url_host(&url);
-        if is_loopback_host(&host) {
+        if new_url.is_some() && is_loopback_host(&host) {
             return bad(format!(
                 "{host} is this machine's own loopback: the browser could never reach the node there. Use the address other machines use."
             ));
         }
         let key = new_key.clone().unwrap_or_else(|| node.api_key.clone());
-        let health = crate::nodes::probe(&url, &key).await;
+        let fingerprint = match node_pin_decision(&url, new_fingerprint, &node.fingerprint) {
+            Ok(f) => f,
+            Err(why) => return bad(why),
+        };
+        let pin = (!fingerprint.is_empty()).then_some(fingerprint.as_str());
+        let health = crate::nodes::probe_pinned(&url, &key, pin).await;
         if !health.online {
             return (
                 StatusCode::BAD_REQUEST,
@@ -1640,6 +1786,7 @@ async fn patch_node(
         }
         node.url = url;
         node.api_key = key;
+        node.fingerprint = fingerprint;
         probed = Some(health);
     }
     let store = state.store.lock().unwrap();
@@ -1734,6 +1881,15 @@ async fn post_api_key_rotate(
 ) -> Response {
     let query = query.unwrap_or_default();
     guard!(state, headers, query);
+    // The pending key becomes the control-plane key once confirmed: minting
+    // one is changing the credentials, which a session cookie does not do.
+    if !key_authorised(&state, &headers, &query) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "credentials are changed with the API key"})),
+        )
+            .into_response();
+    }
     let key = crate::nodes::begin_local_rotation();
     Json(serde_json::json!({
         "pending_key": key,
@@ -2003,6 +2159,13 @@ async fn get_node_open(
         )
             .into_response();
     };
+    if let Some(why) = crate::nodes::refusal_for(&node.url) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": why})),
+        )
+            .into_response();
+    }
     let target = format!("{}/#key={}", node.url.trim_end_matches('/'), node.api_key);
     (
         StatusCode::TEMPORARY_REDIRECT,
@@ -5317,6 +5480,9 @@ async fn list_rows_of(state: &AppState, ids: &[String], query: &str) -> Vec<serd
     rows
 }
 
+/// How many list requests without a `limit` build their whole list at once.
+static UNPAGED_LISTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 /// A list route's rows: the page filters applied when the query has any.
 /// 4.3 ignored every filter on these routes and returned the whole engine.
 ///
@@ -5329,6 +5495,10 @@ async fn list_rows(state: &AppState, engine_id: &str, query: &str) -> Vec<serde_
         let v = engine_page_value(state, engine_id, query).await;
         return v["rows"].as_array().cloned().unwrap_or_default();
     }
+    // The whole list is built in memory below, and each request builds its
+    // own: at a large library that is hundreds of megabytes a request. Two at
+    // a time; the others wait their turn and are all answered.
+    let _slot = UNPAGED_LISTS.acquire().await.ok();
     let filtered = crate::selection::FILTER_KEYS
         .iter()
         .any(|k| query_param(query, k).is_some_and(|v| !v.is_empty()));
@@ -6810,6 +6980,8 @@ struct NetworkFields<'a> {
     hoard_proxy_v2_port: u16,
     proxy_v2_listen_addr: &'a str,
     proxy_v2_trusted_sources: &'a [String],
+    /// `null` when the file has no `trusted_proxies`; `[]` means none.
+    trusted_proxies: Option<&'a [String]>,
     gluetun_port_forward: bool,
     gluetun_url: &'a str,
     gluetun_api_key: &'a str,
@@ -6843,6 +7015,7 @@ fn network_fields(cfg: &Config) -> NetworkFields<'_> {
         hoard_proxy_v2_port: hoard.listen_port_proxy_v2,
         proxy_v2_listen_addr: &race.listen_addr_proxy_v2,
         proxy_v2_trusted_sources: &race.proxy_v2_trusted_sources,
+        trusted_proxies: race.trusted_proxies.as_deref(),
         gluetun_port_forward: gluetun.gluetun_port_forward,
         gluetun_url: &gluetun.gluetun_url,
         gluetun_api_key: &gluetun.gluetun_api_key,
@@ -11863,7 +12036,10 @@ async fn get_torrent_trackers(
                 .read()
                 .map(|p| p.clone())
                 .unwrap_or_else(|e| e.into_inner().clone());
-            printable_peer_id(&crate::announce::policy::announced_peer_id(&p, &tiers))
+            // The torrent's own id (`peer_id_or`).
+            printable_peer_id(
+                &torrent.peer_id_or(crate::announce::policy::announced_peer_id(&p, &tiers)),
+            )
         });
 
     Json(serde_json::json!({
@@ -12432,6 +12608,24 @@ async fn post_settings(
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "no changes"})),
+        )
+            .into_response();
+    }
+
+    // The credentials are the key's to change. A session cookie reads the
+    // settings and edits the rest of them, but sets neither the control-plane
+    // key nor the login: that takes the key, or the password route.
+    if !key_authorised(&state, &headers, &query)
+        && req.changes.iter().any(|c| {
+            !is_kept_secret(&c.key, &c.value)
+                && ((c.section == "daemon" && c.key == "api_key")
+                    || c.section == "auth"
+                    || c.section.starts_with("auth."))
+        })
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "credentials are changed with the API key"})),
         )
             .into_response();
     }
@@ -15581,6 +15775,16 @@ fn remove_one_inner(
         // on 2026-10-06.
         //
         // And only files under the download roots go at all.
+        //
+        // The folder is held from the moment the files to spare are worked
+        // out until the engine has let go: an add of a cross-seed holds it
+        // too, so it is either registered before this looks (and its files
+        // are spared) or waits until the files are gone and finds them gone.
+        let held = if keep {
+            None
+        } else {
+            Some(crate::pathclaim::reserve_for_delete(&torrent))
+        };
         let spare = if keep {
             Default::default()
         } else {
@@ -15601,6 +15805,7 @@ fn remove_one_inner(
             engine
                 .manager
                 .remove_torrent_sparing(&torrent.info_hash, keep, &spare);
+        drop(held);
         if engine_tm.spared > 0 {
             tracing::info!(hash = %hash, session, spared = engine_tm.spared, "files kept: another torrent reads them");
         }
@@ -16230,6 +16435,11 @@ fn remove_torrent_everywhere(
                 // torrent of another hash reads: copies need not share a path
                 // (see `remove_one_inner`), so "the last copy deletes" left
                 // the others' payloads behind.
+                let held = if keep_data {
+                    None
+                } else {
+                    Some(crate::pathclaim::reserve_for_delete(&copy))
+                };
                 let spare = if keep_data {
                     Default::default()
                 } else {
@@ -16242,11 +16452,12 @@ fn remove_torrent_everywhere(
                     spare
                 };
                 state.engines.spawn_departure(&engine.id, copy.clone());
-                if let Err(e) = engine
+                let removed = engine
                     .manager
                     .remove_torrent_sparing(&ih, keep_data, &spare)
-                    .0
-                {
+                    .0;
+                drop(held);
+                if let Err(e) = removed {
                     tracing::warn!(hash = %hash, "engine refused removal: {e}");
                     return Err(e.to_string());
                 }
@@ -16566,6 +16777,25 @@ async fn post_settings_reset(
         }
     }
 
+    // An armed kill switch stays armed. The template is direct mode, where
+    // the switch is deduced off, so the reset would otherwise open the way out
+    // of the daemon's own requests the moment it is applied. Written
+    // explicitly, the arming no longer depends on the mode that is gone.
+    // A switch that was off, or never armed, changes nothing.
+    let was_armed = toml::from_str::<Config>(&current)
+        .map(|c| crate::killswitch::armed(&c))
+        .unwrap_or_else(|_| crate::killswitch::armed(&state.cfg()));
+    if was_armed {
+        if let Ok(next) = crate::tomledit::set_toml_table(
+            &doc,
+            "daemon",
+            &[("kill_switch".to_string(), "true".to_string())],
+        ) {
+            doc = next;
+            kept.push("daemon.kill_switch".to_string());
+        }
+    }
+
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -16590,7 +16820,13 @@ async fn post_settings_reset(
     }
     drop(writer);
 
-    Json(serde_json::json!({"backup": backup, "preserved": kept, "status": "ok"})).into_response()
+    let mut answer = serde_json::json!({"backup": backup, "preserved": kept, "status": "ok"});
+    if was_armed {
+        answer["note"] = serde_json::json!(
+            "The kill switch was armed and stays armed ([daemon] kill_switch = true): the engines and the daemon's own requests stay off the network until the network mode is set again."
+        );
+    }
+    Json(answer).into_response()
 }
 
 // Start a qBittorrent import.
@@ -17369,6 +17605,10 @@ async fn post_network_check(
                 .map(str::to_string)
         })
         .filter(|u| !u.trim().is_empty());
+    // An address the caller named is theirs to ask for, not ours to follow
+    // further or to quote back: no redirect is followed and none of the reply
+    // is repeated. The configured service keeps both.
+    let from_caller = asked.is_some();
     let mode = crate::netmode::current(&cfg);
     // `[daemon] exit_probe = false`: no echo service is asked unless the
     // request names one itself. Every comparison here needs an address, so
@@ -17389,6 +17629,9 @@ async fn post_network_check(
         let mut b = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(8))
             .no_proxy();
+        if from_caller {
+            b = b.redirect(reqwest::redirect::Policy::none());
+        }
         if let Some(url) = proxy {
             b = b.proxy(reqwest::Proxy::all(&url).map_err(|e| e.to_string())?);
         }
@@ -17411,7 +17654,7 @@ async fn post_network_check(
             let r = c.get(&echo).send().await.map_err(|e| e.to_string())?;
             // An echo answers a bare address; anything else would prove
             // nothing by being compared.
-            crate::netprobe::echo_address(r).await
+            crate::netprobe::echo_address_quoting(r, !from_caller).await
         }
     };
 
@@ -17486,7 +17729,11 @@ async fn post_network_check(
 
     // 3. The daemon's own requests, compared the same way.
     let route = typhon_engine::egress::route();
-    let own = match typhon_engine::egress::client() {
+    let own = match if from_caller {
+        typhon_engine::egress::client_without_redirects()
+    } else {
+        typhon_engine::egress::client()
+    } {
         Ok(c) => ask(Ok(c)).await,
         Err(e) => Err(e),
     };
@@ -17640,6 +17887,15 @@ async fn post_password_route(
                 .and_then(|p| p.as_str())
                 .map(str::to_string)
         });
+    // A session cookie alone is not the key: it proves a login, and a login
+    // changing the password must say the current one.
+    if old.is_none() && !key_authorised(&state, &headers, &q) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "old_password is required with a session"})),
+        )
+            .into_response();
+    }
     if let Some(old) = old {
         let who = crate::session::Caller::of(peer.ip());
         let throttle = &state.sessions.throttle;
@@ -17778,6 +18034,13 @@ async fn post_network_mode(
     // 0 / "" / false, so a client sending only the keys it changes (anything
     // but the tab, which sends them all) wiped the rest -- or was refused,
     // a race listen port of 0 being out of range.
+    // `trusted_proxies` is written only when the client sends it: the file may
+    // hold `[]` (trust no one), which a form that shows an empty box must not
+    // turn into "key removed" by saving something else.
+    let sent_trusted = parsed
+        .get("fields")
+        .and_then(|f| f.get("trusted_proxies"))
+        .cloned();
     let mut merged = serde_json::to_value(network_fields(&cfg)).unwrap_or_default();
     if let (Some(m), Some(sent)) = (
         merged.as_object_mut(),
@@ -17947,6 +18210,30 @@ async fn post_network_mode(
         }
     }
     let trusted = trusted_list.join(", ");
+    // The `trusted_proxies` the form sent: Some(list) to write, an empty list
+    // when the box was emptied (the key is removed, never written as `[]`).
+    let mut trusted_proxies_write: Option<Vec<String>> = None;
+    let mut trusted_proxies_drop = false;
+    if mode == "proxy_v2" {
+        if let Some(v) = &sent_trusted {
+            let list: Vec<String> = v
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str())
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect();
+            if list.is_empty() {
+                trusted_proxies_drop = true;
+            } else {
+                if let Err(e) = typhon_engine::peer::proxy_protocol::parse_trusted_proxies(&list) {
+                    return bad(e);
+                }
+                trusted_proxies_write = Some(list);
+            }
+        }
+    }
 
     // What every mode writes, then what THIS mode owns. The keys of the other
     // modes are not carried along: they are removed below, which is what
@@ -17973,6 +18260,10 @@ async fn post_network_mode(
                 q(txt("proxy_v2_listen_addr").trim()),
             ));
             kv.push(("proxy_v2_trusted_sources".into(), format!("[{trusted}]")));
+            if let Some(list) = &trusted_proxies_write {
+                let items: Vec<String> = list.iter().map(|x| q(x)).collect();
+                kv.push(("trusted_proxies".into(), format!("[{}]", items.join(", "))));
+            }
         }
         kv
     };
@@ -17993,7 +18284,10 @@ async fn post_network_mode(
             kv.push(("gluetun_api_key".into(), q(&txt("gluetun_api_key"))));
         }
     }
-    let cleared = crate::netmode::cleared_keys(&mode);
+    let mut cleared = crate::netmode::cleared_keys(&mode);
+    if trusted_proxies_drop {
+        cleared.push("trusted_proxies");
+    }
 
     let extras: Vec<serde_json::Value> = parsed
         .get("extra_engines")
@@ -18926,7 +19220,7 @@ async fn get_health(State(state): State<AppState>) -> Response {
 }
 
 /// `/health` as the router serves it. `[daemon] health_detail_requires_key`
-/// (off by default) keeps the detail -- engines, store, problems, uptime --
+/// (on by default) keeps the detail -- engines, store, problems, uptime --
 /// for a caller with the key; any other caller gets the status word and the
 /// version (what a probe and `install.sh` read), with the same status code.
 async fn get_health_gated(
@@ -18935,7 +19229,7 @@ async fn get_health_gated(
     headers: HeaderMap,
 ) -> Response {
     let query = query.unwrap_or_default();
-    if state.cfg().daemon.health_detail_requires_key && !authorised(&state, &headers, &query) {
+    if state.cfg().daemon.health_detail_needs_key() && !authorised(&state, &headers, &query) {
         crate::obs::refresh_store(&state).await;
         let (ok, body) = crate::obs::health(&state);
         let code = if ok {
@@ -18952,8 +19246,7 @@ async fn get_health_gated(
     get_health(State(state)).await
 }
 
-/// `/metrics` as the router serves it: public unless `[daemon]
-/// metrics_require_key` is on, in which case it wants the key like the rest of
+/// `/metrics` as the router serves it: it wants the key like the rest of
 /// the API (`X-Api-Key`; `?apikey=` for a scraper that cannot set a header,
 /// with `[daemon] api_key_in_query`).
 async fn get_metrics_gated(
@@ -18962,7 +19255,7 @@ async fn get_metrics_gated(
     headers: HeaderMap,
 ) -> Response {
     let query = query.unwrap_or_default();
-    if state.cfg().daemon.metrics_require_key {
+    if state.cfg().daemon.metrics_needs_key() {
         guard!(state, headers, query);
     }
     crate::bootstrap::metrics(State(state)).await
@@ -19725,6 +20018,14 @@ async fn refuse_by_default(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    if let Some(host) = host_refusal(
+        req.headers(),
+        req.uri().authority(),
+        &state.cfg().daemon.allowed_hosts,
+        &state.cfg().daemon.public_url,
+    ) {
+        return host_refused_response(&host);
+    }
     if !is_open_path(req.uri().path()) {
         let query = req.uri().query().unwrap_or_default();
         if !authorised(&state, req.headers(), query) {
@@ -19770,6 +20071,185 @@ async fn refuse_by_default(
     next.run(req).await
 }
 
+/// `host`, lower case, without a trailing dot, with its port when it has one.
+fn canon_host(authority: &str) -> String {
+    let a = authority.trim().to_ascii_lowercase();
+    match a.rsplit_once(':') {
+        Some((host, port)) if !port.contains(']') => {
+            format!("{}:{port}", host.trim_end_matches('.'))
+        }
+        _ => a.trim_end_matches('.').to_string(),
+    }
+}
+
+/// Names that cannot be a public DNS name an attacker controls: the ones a
+/// container, a router or a home network gives out. A name without a dot
+/// (`hydra-go`, `seedbox`) is one too.
+const LOCAL_SUFFIXES: [&str; 4] = [".local", ".lan", ".home.arpa", ".internal"];
+
+/// `authority` as a name to judge: lower case, port and brackets removed, one
+/// trailing dot removed (`evil.example.` is still a public name, `hydra-go.`
+/// still a name without a dot).
+fn judged_host(authority: &str) -> String {
+    let with_port = canon_host(authority);
+    let host = match with_port.rsplit_once(':') {
+        Some((h, p)) if !p.contains(']') => h.to_string(),
+        _ => with_port,
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.strip_suffix('.').unwrap_or(bare).to_string()
+}
+
+/// Which Host names the API answers to. Every request is judged, the open
+/// routes and the qBittorrent shim included: a page whose name an attacker
+/// controls and points at this machine reaches the API under that name.
+///
+/// Served: an IP literal (v4, or v6 in brackets), `localhost`, the host of
+/// `public_url`, a name in `[daemon] allowed_hosts`, any name without a dot (a
+/// container name) and the suffixes `.local`, `.lan`, `.home.arpa` and
+/// `.internal`. A request that names no host at all is not a browser
+/// following a rebound name, and passes. Refused: the host as judged, so the
+/// answer can say what to add to `allowed_hosts`.
+pub(crate) fn host_refusal(
+    headers: &HeaderMap,
+    uri_authority: Option<&axum::http::uri::Authority>,
+    allowed: &[String],
+    public_url: &str,
+) -> Option<String> {
+    let named = headers
+        .get(axum::http::header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| uri_authority.map(|a| a.as_str().to_string()))
+        .filter(|h| !h.trim().is_empty())?;
+    let with_port = canon_host(&named);
+    let bare = judged_host(&named);
+    if bare.is_empty()
+        || !bare.contains('.')
+        || bare.parse::<std::net::IpAddr>().is_ok()
+        || bare == "localhost"
+        || LOCAL_SUFFIXES.iter().any(|s| bare.ends_with(s))
+    {
+        return None;
+    }
+    let public = public_url
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split('/').next())
+        .map(canon_host)
+        .filter(|p| !p.is_empty());
+    let listed = allowed
+        .iter()
+        .map(|a| canon_host(a))
+        .chain(public)
+        .any(|entry| entry == with_port || entry == bare);
+    if listed {
+        return None;
+    }
+    Some(bare)
+}
+
+/// The 403 for a Host that is not served, naming what to add.
+pub(crate) fn host_refused_response(host: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "error": format!(
+                "host not allowed: add \"{host}\" to [daemon] allowed_hosts in the config file to reach the API under this name"
+            )
+        })),
+    )
+        .into_response()
+}
+
+/// What `[daemon] allowed_hosts` and `public_url` said when the daemon started,
+/// for the surfaces served before the real router exists (the startup screen,
+/// the rescue screen).
+#[derive(Clone, Default)]
+pub struct HostPolicy {
+    allowed: Vec<String>,
+    public_url: String,
+}
+
+impl HostPolicy {
+    pub fn of(cfg: &Config) -> Self {
+        HostPolicy {
+            allowed: cfg.daemon.allowed_hosts.clone(),
+            public_url: cfg.daemon.public_url.clone(),
+        }
+    }
+}
+
+/// `router` with the Host check in front of it, while `when` says so.
+pub fn with_host_policy(
+    router: Router,
+    policy: HostPolicy,
+    when: impl Fn() -> bool + Send + Sync + Clone + 'static,
+) -> Router {
+    router.layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let policy = policy.clone();
+            let when = when.clone();
+            async move {
+                if when() {
+                    if let Some(host) = host_refusal(
+                        req.headers(),
+                        req.uri().authority(),
+                        &policy.allowed,
+                        &policy.public_url,
+                    ) {
+                        return host_refused_response(&host);
+                    }
+                }
+                next.run(req).await
+            }
+        },
+    ))
+}
+
+/// What to say once at start when the API listens beyond this machine over
+/// plain HTTP and leaves `/metrics` or the detail of `/health` public: both
+/// name the trackers and the store path, and every credential crosses the
+/// network in clear. `None` when the listener is loopback only, when
+/// `public_url` is an https address (a proxy ends TLS before it), or when
+/// both are behind the key.
+pub(crate) fn exposure_warning(cfg: &Config) -> Option<String> {
+    let host = cfg.daemon.api_host.trim();
+    let host = if host.is_empty() { "0.0.0.0" } else { host };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    // The API itself speaks https: nothing crosses the network in clear.
+    if cfg.daemon.tls_enabled() {
+        return None;
+    }
+    let loopback = bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if loopback
+        || cfg
+            .daemon
+            .public_url
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("https://")
+    {
+        return None;
+    }
+    let mut open = Vec::new();
+    if !cfg.daemon.metrics_needs_key() {
+        open.push("/metrics");
+    }
+    if !cfg.daemon.health_detail_needs_key() {
+        open.push("the detail of /health");
+    }
+    if open.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "the API listens on {host} over plain HTTP and {} answer without a key: they name the trackers and the store path, and the key and the password cross the network in clear. Put it behind HTTPS, bind it to 127.0.0.1, or remove metrics_require_key = false and health_detail_requires_key = false from [daemon]; [daemon] allowed_hosts lists the public names it answers to",
+        open.join(" and ")
+    ))
+}
+
 /// The two open paths that take a password. Each failure they count brings the
 /// caller's address closer to a block, so a page of another origin must not be
 /// able to post to them: five tries from the owner's own browser would lock
@@ -19805,7 +20285,14 @@ fn login_from_another_page(
 /// reverse proxy that rewrites Host forwards the page's own), or the
 /// authority of `[daemon] public_url`. A page of another origin sets none of
 /// these: Origin is the browser's, and a form cannot add a header. A default
-/// port counts as none (`https://h` is `h:443`).
+/// port counts as none (`https://h` is `h:443`), a trailing dot on the host
+/// too, and case never matters.
+///
+/// The scheme is compared when the deployment's is known: the first
+/// `X-Forwarded-Proto` a proxy sends, else the scheme of `public_url` when the
+/// request was sent to that very authority. An `http` page does not pass for
+/// an `https` deployment, nor the reverse. Unknown, the scheme is not looked
+/// at (what it always was).
 fn same_origin(
     headers: &HeaderMap,
     uri_authority: Option<&axum::http::uri::Authority>,
@@ -19817,32 +20304,59 @@ fn same_origin(
     let Some((scheme, named)) = origin.to_str().ok().and_then(|o| o.split_once("://")) else {
         return false;
     };
-    let bare = |authority: &str| -> String {
+    let scheme = scheme.trim().to_ascii_lowercase();
+    // Host, lower case, no default port of `of`, no trailing dot.
+    let canon = |authority: &str, of: &str| -> String {
         let a = authority.trim().to_ascii_lowercase();
-        let default = if scheme.eq_ignore_ascii_case("https") {
-            ":443"
-        } else {
-            ":80"
-        };
-        a.strip_suffix(default).map(str::to_string).unwrap_or(a)
+        let default = if of == "https" { ":443" } else { ":80" };
+        let a = a.strip_suffix(default).map(str::to_string).unwrap_or(a);
+        match a.rsplit_once(':') {
+            Some((host, port)) if !port.contains(']') => {
+                format!("{}:{port}", host.trim_end_matches('.'))
+            }
+            _ => a.trim_end_matches('.').to_string(),
+        }
     };
+    let bare = |authority: &str| canon(authority, &scheme);
     let named = bare(named);
     let header = |name: &str| headers.get(name).and_then(|h| h.to_str().ok());
+    let host = header("host").map(str::to_string);
+    let public = public_url.split_once("://");
+    let public_authority = public
+        .and_then(|(_, rest)| rest.split('/').next())
+        .map(str::to_string);
     let candidates = [
-        header("host").map(str::to_string),
+        host.clone(),
         uri_authority.map(|a| a.as_str().to_string()),
         header("x-forwarded-host")
             .and_then(|f| f.split(',').next())
             .map(str::to_string),
-        public_url
-            .split_once("://")
-            .and_then(|(_, rest)| rest.split('/').next())
-            .map(str::to_string),
+        public_authority.clone(),
     ];
-    candidates
+    let matches = candidates
         .iter()
         .flatten()
-        .any(|c| !c.trim().is_empty() && bare(c) == named)
+        .any(|c| !c.trim().is_empty() && bare(c) == named);
+    if !matches {
+        return false;
+    }
+    let forwarded = header("x-forwarded-proto")
+        .and_then(|p| p.split(',').next())
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| p == "http" || p == "https");
+    let known = forwarded.or_else(|| {
+        let (pscheme, _) = public?;
+        let pscheme = pscheme.trim().to_ascii_lowercase();
+        let pa = public_authority.filter(|a| !a.trim().is_empty())?;
+        let to = canon(&pa, &pscheme);
+        let reached = [host, uri_authority.map(|a| a.as_str().to_string())];
+        let on_public = reached
+            .iter()
+            .flatten()
+            .any(|h| !h.trim().is_empty() && canon(h, &pscheme) == to);
+        (on_public && (pscheme == "http" || pscheme == "https")).then_some(pscheme)
+    });
+    known.is_none_or(|k| k == scheme)
 }
 
 #[cfg(test)]

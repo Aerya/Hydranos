@@ -11,6 +11,10 @@
 # "first": the first tier that answers (BEP 12). Within a tier the first URL
 # that answers always ends it; a race announces to every tracker regardless.
 # announce_tiers = "auto"
+# `true`: no announce, scrape or magnet lookup goes to a tracker whose URL writes a
+# loopback, private or link-local address (or localhost). Default true; set it
+# to false if a tracker of yours is on the LAN.
+# tracker_refuse_internal = true
 
 [daemon]
 api_host = "0.0.0.0"
@@ -114,17 +118,32 @@ create_torrent_folder = false
 #   false  disarm it: leaks accepted knowingly, every engine runs
 #   true   arm it even in direct mode: nothing without a way out leaves
 # kill_switch = false
-# /health answers anyone with {status, version}. With this on, the engines, the
-# store, the problems and the uptime need the API key; the status code does not
-# change. A Docker or Kubernetes probe reads the code and keeps working.
+# /health answers anyone with {status, version}; the engines, the store, the
+# problems and the uptime need the API key, and the status code does not change.
+# A Docker or Kubernetes probe reads the code and keeps working. false makes the
+# detail public again.
 # Exception: while the catalogue is still loading, /health answers (status
 # "starting", version, uptime, restore progress) without a key, as
 # /api/startup does for the startup screen; the option applies once it is up.
-# health_detail_requires_key = false
-# /metrics is public. With this on it wants the API key (X-Api-Key, or ?apikey=
-# for a scraper that cannot set a header, with api_key_in_query below): give
-# Prometheus one before enabling it.
-# metrics_require_key = false
+# health_detail_requires_key = true
+# /metrics wants the API key (X-Api-Key, or ?apikey= for a scraper that cannot
+# set a header, with api_key_in_query below): give Prometheus one. false makes
+# it public again.
+# metrics_require_key = true
+# Serve the API over https: paths of a PEM certificate chain and a PEM private
+# key, both readable. The API then answers https on its port (and no longer
+# http: a client, a *arr or a Docker probe must use https://). Empty (the
+# default) = plain http. A set path that cannot be read, or a cert without its
+# key, stops the daemon at start with the reason; it never falls back to http.
+# tls_cert = "/config/tls/cert.pem"
+# tls_key = "/config/tls/key.pem"
+# Host names the API answers to. A request whose Host is none of these gets a
+# 403 that names the host to add: an IP address, localhost, a name without a dot
+# (a container name such as hydra-go), a name ending in .local, .lan,
+# .home.arpa or .internal, the host of public_url, and the names listed here.
+# A public domain name you reach it by (a reverse proxy) goes here or in
+# public_url. Entries: "hydra.example.net" or "hydra.example.net:8199".
+# allowed_hosts = ["hydra.lan"]
 # The API key is read from the X-Api-Key header only. true also accepts it as
 # an ?apikey= parameter, for a client that cannot set a header; an address ends
 # up in reverse-proxy access logs and browser history, and the key is the whole
@@ -135,6 +154,14 @@ create_torrent_folder = false
 # the Nodes page prints). Empty = the Host header of the request that asked for
 # it, which is whatever name the browser used. Set it behind a reverse proxy.
 # public_url = "https://hydra.example.net:9443"
+# Networks a fleet node may be declared over plain http:// on, besides loopback
+# and the WireGuard networks Hydranos manages: a LAN you control, or a
+# WireGuard or Tailscale network you run yourself. A node on any other plain
+# http:// address is refused (its key and torrents would cross the network
+# readable); an https:// node is never refused for that. Addresses or CIDR
+# ranges; empty (the default) = none. An entry that cannot be read stops the
+# daemon at start.
+# node_trusted_networks = ["192.0.2.0/24"]
 # Exit-address probe. The daemon asks an address-echo service which address it
 # leaves by (header, /api/public-ip, Network tab check) every 3 minutes.
 # exit_probe = false sends nothing to any echo service: whatever needs that
@@ -147,16 +174,16 @@ create_torrent_folder = false
 # exit probe above) is the one gluetun's control server reports for its tunnel
 # (GET /v1/publicip/ip, with gluetun_url / gluetun_api_key of the engine that
 # follows the forwarded port).
-#   "off"    check nothing (the default)
-#   "warn"   say a mismatch in the log
+#   "off"    check nothing
+#   "warn"   say a mismatch in the log (the default)
 #   "block"  keep every engine off the network on a mismatch, or when the check
 #            cannot be made (exit_probe = false, control server unreachable);
 #            the reason is on /api/network/egress and the Network tab
 # The check is made once, at startup (under "block", up to four tries five
 # seconds apart, for a gluetun that is not ready yet), never again: an engine
 # kept off because gluetun stayed unready needs the daemon restarted. A value
-# that is none of the three is read as "off" and warned about by name.
-# gluetun_verify = "off"
+# that is none of the three is read as "warn" and warned about by name.
+# gluetun_verify = "warn"
 # While the kill switch is armed, refuse to resolve a tracker name with the
 # host's own resolver: a lookup for an engine pinned to an interface with no
 # tunnel DNS server (an interface Hydranos did not create, or a WireGuard file
@@ -274,7 +301,7 @@ peer_timeout = 300
 peer_encryption = "allow"
 # Inbound handshakes naming an info_hash we do not have, per source IP per
 # minute; past it the source is ignored for ten minutes. 0 = no limit.
-max_unknown_infohash_per_ip = 0
+max_unknown_infohash_per_ip = 20
 # Seconds between the quick saves of the downloads that moved (a crash loses
 # at most this much progress). 0 = only the full save, every 300 s.
 resume_fast_secs = 60
@@ -323,9 +350,14 @@ share_limit_action = "stop"
 # Incoming peers forwarded by a relay (haproxy...) with a PROXY-v2 header that
 # carries their real address. 0 = no such listener. Loopback and private ranges
 # are always trusted as the relay; list a public relay explicitly.
+# trusted_proxies narrows that: addresses or CIDR ranges, IPv4 and IPv6, and
+# then ONLY these sources are believed (the private ranges and
+# proxy_v2_trusted_sources no longer count). Absent = the behaviour above;
+# [] = no source. A bad entry stops the start.
 # listen_port_proxy_v2 = 0
 # listen_addr_proxy_v2 = ""
 # proxy_v2_trusted_sources = []
+# trusted_proxies = ["192.0.2.10", "198.51.100.0/24", "2001:db8::/32"]
 
 # ─────────────────────────────────────────────
 # HOARD SESSION - upload-optimized (long-term seeding)
@@ -416,9 +448,14 @@ share_limit_action = "stop"
 # Incoming peers forwarded by a relay (haproxy...) with a PROXY-v2 header that
 # carries their real address. 0 = no such listener. Loopback and private ranges
 # are always trusted as the relay; list a public relay explicitly.
+# trusted_proxies narrows that: addresses or CIDR ranges, IPv4 and IPv6, and
+# then ONLY these sources are believed (the private ranges and
+# proxy_v2_trusted_sources no longer count). Absent = the behaviour above;
+# [] = no source. A bad entry stops the start.
 # listen_port_proxy_v2 = 0
 # listen_addr_proxy_v2 = ""
 # proxy_v2_trusted_sources = []
+# trusted_proxies = ["192.0.2.10", "198.51.100.0/24", "2001:db8::/32"]
 
 # ─────────────────────────────────────────────
 # VPN SPEEDTEST

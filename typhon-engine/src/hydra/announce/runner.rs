@@ -191,16 +191,20 @@ fn ratio_key(ratio: f64) -> u64 {
 /// announce -- passkey, IP family, interface, tracker id -- with the session's
 /// counters, once per tracker, never retried (as every client does). Returns
 /// how many trackers acknowledged it.
+///
+/// A tracker the engine's breaker has set aside, or that asked us to wait
+/// (`Retry-After`, `retry in`) and has not yet let that time pass, is not
+/// sent a `stopped`: it would time our entry out by itself, and a mass removal
+/// must not be a burst to a host that is down or asked for quiet. At most
+/// `DEPARTURES_PER_TRACKER` are in flight to one tracker at a time, and every
+/// wait here is inside the caller's budget, so a stop is never held up past it.
 pub async fn depart(
     torrent: Arc<typhon_engine::torrent::meta::TorrentState>,
     policy: Arc<Policy>,
     port: u16,
+    breaker: &Breaker,
 ) -> usize {
-    let ih = typhon_engine::torrent::hex_encode(&torrent.info_hash);
-    let uploaded = torrent.session_uploaded() as i64;
-    let downloaded = torrent.session_downloaded() as i64;
-    let left = torrent.bytes_left() as i64;
-    let owed: Vec<(String, Option<String>)> = {
+    let mut owed: Vec<(String, Option<String>)> = {
         let book = torrent
             .announce_book
             .lock()
@@ -218,13 +222,68 @@ pub async fn depart(
             })
             .collect()
     };
+    // Trackers an edit of the list dropped while they held our session.
+    owed.extend(torrent.take_leaving());
+    {
+        // Asked to wait: a floor nothing crosses, owed event or not.
+        let now = typhon_engine::torrent::meta::now_secs();
+        let book = torrent
+            .announce_book
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        owed.retain(|(url, _)| {
+            let key = typhon_engine::torrent::meta::tracker_key(url);
+            !book.iter().any(|s| s.key == key && now < s.hint_until)
+        });
+    }
+    let pid = torrent_peer_id(&torrent, &policy);
+    let acknowledged = send_stopped(&torrent, &policy, &pid, port, breaker, owed).await;
+    let mut book = torrent
+        .announce_book
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for slot in book.iter_mut() {
+        slot.started = false;
+        slot.stopped_owed = false;
+        slot.completed_owed = false;
+        slot.tracker_id = None;
+    }
+    acknowledged
+}
+
+/// The peer id this torrent announces as: its own (`peer_id_or`) under the
+/// engine's fingerprint.
+pub(crate) fn torrent_peer_id(
+    torrent: &typhon_engine::torrent::meta::TorrentState,
+    policy: &Policy,
+) -> String {
+    let engine = policy::announced_peer_id(policy, &[]);
+    String::from_utf8_lossy(&torrent.peer_id_or(engine)).into_owned()
+}
+
+/// One `stopped` to each of these trackers, once, with the session's counters,
+/// as `peer_id`: the id these sessions were opened with. Returns how many
+/// answered.
+async fn send_stopped(
+    torrent: &typhon_engine::torrent::meta::TorrentState,
+    policy: &Policy,
+    peer_id: &str,
+    port: u16,
+    breaker: &Breaker,
+    owed: Vec<(String, Option<String>)>,
+) -> usize {
+    let ih = typhon_engine::torrent::hex_encode(&torrent.info_hash);
+    let uploaded = torrent.session_uploaded() as i64;
+    let downloaded = torrent.session_downloaded() as i64;
+    let left = torrent.bytes_left() as i64;
     let mut acknowledged = 0;
     for (url, tracker_id) in owed {
         if policy.skip_udp && typhon_engine::tracker::udp::is_udp(&url) {
             continue;
         }
-        let Some(req) = policy::prepare(
-            &policy,
+        let Some(req) = policy::prepare_as(
+            policy,
+            peer_id,
             &url,
             &ih,
             port,
@@ -237,6 +296,13 @@ pub async fn depart(
         ) else {
             continue;
         };
+        let endpoint = super::breaker::endpoint(&url);
+        // Waits for its turn on this tracker, then looks at the breaker: what
+        // the departures ahead of this one learnt about the host counts.
+        let _turn = TrackerTurn::take(&endpoint).await;
+        if !breaker.allows(&endpoint, std::time::Instant::now()) {
+            continue;
+        }
         let result = match &req.udp {
             Some(u) => {
                 typhon_engine::tracker::udp::send_announce_on(
@@ -258,21 +324,79 @@ pub async fn depart(
                 .await
             }
         };
-        if result.is_ok() {
-            acknowledged += 1;
+        match result {
+            Ok(_) => {
+                breaker.record(&endpoint, true, std::time::Instant::now());
+                acknowledged += 1;
+            }
+            Err(e) => {
+                let e = scrub_url_secrets(&e, &req.url);
+                let kind = classify(&redact(e.split(" | v6: ").next().unwrap_or(&e)));
+                breaker.record(
+                    &endpoint,
+                    proves_alive(kind) || book::is_refusal(&e),
+                    std::time::Instant::now(),
+                );
+            }
         }
     }
-    let mut book = torrent
-        .announce_book
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    for slot in book.iter_mut() {
-        slot.started = false;
-        slot.stopped_owed = false;
-        slot.completed_owed = false;
-        slot.tracker_id = None;
-    }
     acknowledged
+}
+
+/// How many `stopped` announces may be in flight to one tracker at once, all
+/// the torrents leaving together.
+const DEPARTURES_PER_TRACKER: usize = 8;
+
+type Gates = std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>;
+
+fn tracker_gates() -> &'static Gates {
+    static GATES: std::sync::OnceLock<Gates> = std::sync::OnceLock::new();
+    GATES.get_or_init(Default::default)
+}
+
+/// A place among the departures to one tracker, given back (and the gate
+/// forgotten once nobody uses it) on drop, a cancelled budget included.
+struct TrackerTurn {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    gate: Option<(String, Arc<tokio::sync::Semaphore>)>,
+}
+
+impl TrackerTurn {
+    async fn take(endpoint: &str) -> Self {
+        // No host: nothing to count it under.
+        if endpoint.is_empty() {
+            return Self {
+                permit: None,
+                gate: None,
+            };
+        }
+        let gate = tracker_gates()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(endpoint.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(DEPARTURES_PER_TRACKER)))
+            .clone();
+        // Built before the wait, so a cancelled wait still cleans up.
+        let mut turn = Self {
+            permit: None,
+            gate: Some((endpoint.to_string(), gate.clone())),
+        };
+        turn.permit = gate.acquire_owned().await.ok();
+        turn
+    }
+}
+
+impl Drop for TrackerTurn {
+    fn drop(&mut self) {
+        self.permit = None;
+        if let Some((endpoint, gate)) = self.gate.take() {
+            let mut gates = tracker_gates().lock().unwrap_or_else(|e| e.into_inner());
+            // The map's own handle and ours: nobody else waits or sends.
+            if Arc::strong_count(&gate) == 2 {
+                gates.remove(&endpoint);
+            }
+        }
+    }
 }
 
 /// Start announcing this engine's torrents. Returns immediately; the scheduler
@@ -297,7 +421,8 @@ pub fn start(
     let hook_manager = manager.clone();
     // One breaker for the engine, not one per torrent: an outage belongs to the
     // host, and every torrent listing it has to learn from the same evidence.
-    let breaker = Arc::new(Breaker::default());
+    // The cache's own, so a departure reads the same evidence (`depart`).
+    let breaker = cache.breaker().clone();
     // Swarm counts for what has not been announced yet: same policy, same
     // breaker, never the announce cache (`scrape`).
     super::scrape::spawn(
@@ -490,6 +615,16 @@ pub(super) async fn announce_one(
     // torrent as a 0 %-complete leecher.
     let left = torrent.bytes_left() as i64;
 
+    // The torrent's own id (drawn here at its first announce if its record
+    // had none: the `started` of the session this restart opens).
+    let pid = torrent_peer_id(&torrent, policy);
+    // A tracker an edit of the list dropped while it held our session: the
+    // lists below no longer name it, so it is told here, once.
+    let leaving = torrent.take_leaving();
+    if !leaving.is_empty() {
+        send_stopped(&torrent, policy, &pid, port, breaker, leaving).await;
+    }
+
     // The engine's raised events, filed onto the trackers they are owed to.
     // Taken in the same breath: from here on the book is the only record.
     let mut raised = torrent
@@ -550,6 +685,20 @@ pub(super) async fn announce_one(
     // torrent by default). Owed events still reach every tracker they are
     // owed to.
     let every_tier = policy.tiers.every_tier(torrent.meta.private);
+    // A new port goes to every tracker at once, as before each kept its own
+    // pace: only the pace is lifted, `min interval` and `retry in` still hold.
+    {
+        let told = torrent.announced_port.load(Ordering::Relaxed);
+        if told != 0 && told != port {
+            let mut book = torrent
+                .announce_book
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for slot in book.iter_mut() {
+                slot.pace = 0;
+            }
+        }
+    }
     let mut tier_done = false;
     // A starved seed asked one tracker for peers this pass (`seedreach`).
     let mut reached_out = false;
@@ -571,6 +720,15 @@ pub(super) async fn announce_one(
                 continue;
             }
             let host = override_host(tracker_url);
+            // A public torrent that names an internal address as its tracker
+            // is worth one line; a private one on a LAN tracker is the setup.
+            if !torrent.meta.private
+                && !policy.refuse_internal
+                && typhon_engine::tracker::names_internal_address(tracker_url)
+                && policy::first_internal_note(&job.info_hash)
+            {
+                tracing::warn!(tracker = %host, info_hash = %job.info_hash, "a public torrent announces to an internal address its metadata writes; set tracker_refuse_internal = true to refuse such trackers");
+            }
             let endpoint = super::breaker::endpoint(tracker_url);
             // At most two sends to one tracker in one pass, and the second
             // only ever an event: `completed` then `stopped`, for a download
@@ -594,6 +752,14 @@ pub(super) async fn announce_one(
                     if let book::Step::Skip(why) = st {
                         if mode == Mode::Hoard && book::holds_us(slot, why) {
                             tier_done = true;
+                        }
+                        // A tracker left alone for its own pace is due again
+                        // at its own time: the next pass comes back then, not
+                        // one interval of another tracker later.
+                        if pass == 0 && why == book::Why::Floor {
+                            if let Some(due) = book::due_in(slot, now) {
+                                interval = Some(interval.map_or(due, |i| i.min(due)));
+                            }
                         }
                     }
                     (st, slot.tracker_id.as_deref().map(String::from))
@@ -632,8 +798,9 @@ pub(super) async fn announce_one(
                 } else {
                     None
                 };
-                let Some(req) = policy::prepare(
+                let Some(req) = policy::prepare_as(
                     policy,
+                    &pid,
                     tracker_url,
                     &job.info_hash,
                     port,
@@ -644,8 +811,7 @@ pub(super) async fn announce_one(
                     numwant_this,
                     tracker_id.as_deref(),
                 ) else {
-                    if policy::refused_for_cleartext(policy, tracker_url) {
-                        let e = "refused: the announce URL carries a passkey unencrypted, over http:// or udp:// (announce_cleartext_passkey = \"refuse\")".to_string();
+                    if let Some(e) = policy::refusal(policy, tracker_url) {
                         let result: Result<typhon_engine::tracker::http::AnnounceResponse, String> =
                             Err(e.clone());
                         {
@@ -934,11 +1100,14 @@ pub(super) async fn announce_one(
     }
 
     if announced_at_all {
+        torrent.announced_port.store(port, Ordering::Relaxed);
         // What a tracker was actually told, recorded only now that one has
         // answered. Derived from the intention instead, every torrent would
         // look compliant the instant a setting was saved -- which is the
         // failure mode where nothing contradicts itself.
-        let sent = policy::announced_peer_id(policy, &tiers);
+        let mut sent = [0u8; 20];
+        let n = pid.len().min(20);
+        sent[..n].copy_from_slice(&pid.as_bytes()[..n]);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -1040,25 +1209,36 @@ fn redact(message: &str) -> String {
     out
 }
 
-/// A message with every long path segment or query value of `url` masked.
+/// A message with every secret piece of `url` masked, wherever it is quoted.
 ///
 /// `redact` only finds a URL that starts with `http`. A passkey quoted alone
 /// -- in a tracker's failure reason, or in a relative path an error page
-/// shows -- slips past it. Short pieces (`announce`, `1`) are left: they are
-/// not credentials, and masking them would mangle the message.
+/// shows -- slips past it. The pieces are the ones `mask_tracker_url` hides
+/// (every path segment but `announce`/`scrape` and their `.php` forms, judged
+/// by its rule and not by how much a segment looks like a key) and the query
+/// values. Pieces under `MIN` characters are left (`1`, `ab`): replacing them
+/// everywhere would mangle the message.
 fn scrub_url_secrets(message: &str, url: &str) -> String {
-    const MIN: usize = 12;
+    const MIN: usize = 4;
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
     let path = path.split_once('/').map_or("", |(_, p)| p);
-    let pieces = path.split('/').chain(
-        query
-            .split('&')
-            .filter_map(|kv| kv.split_once('=').map(|(_, v)| v)),
-    );
+    let masked = crate::rss::mask_tracker_url(url);
+    let masked_path = masked
+        .split_once("://")
+        .and_then(|(_, r)| r.split_once('/'))
+        .map_or("", |(_, p)| p.split_once('?').map_or(p, |(p, _)| p));
+    let hidden = path
+        .split('/')
+        .zip(masked_path.split('/'))
+        .filter(|(_, m)| *m == "***")
+        .map(|(seg, _)| seg);
+    let values = query
+        .split('&')
+        .filter_map(|kv| kv.split_once('=').map(|(_, v)| v));
     let mut out = message.to_string();
-    for piece in pieces {
-        if piece.len() >= MIN && !piece.starts_with("announce") {
+    for piece in hidden.chain(values) {
+        if piece.len() >= MIN {
             out = out.replace(piece, "<redacted>");
         }
     }
@@ -1346,6 +1526,30 @@ mod classify_tests {
             scrub_url_secrets("unregistered torrent", url),
             "unregistered torrent"
         );
+    }
+
+    /// A short or letters-only key, in the path or the query, quoted back by
+    /// a tracker is masked in the failure message that reaches the journal and
+    /// the API, and in a tracker's logged warning.
+    #[test]
+    fn a_short_tracker_key_quoted_back_is_scrubbed() {
+        for url in [
+            "https://t.example/kqwzmbtv/announce",
+            "https://t.example/announce/kqwzmbtv",
+            "https://t.example/announce.php?passkey=kqwzmbtv&compact=1",
+        ] {
+            let out = scrub_url_secrets("invalid passkey kqwzmbtv (code 7)", url);
+            assert!(!out.contains("kqwzmbtv"), "{url}: the key survived: {out}");
+            assert!(
+                out.contains("invalid passkey") && out.contains("code 7"),
+                "{out}"
+            );
+            let warn = loggable_warning("key kqwzmbtv expires soon", url);
+            assert!(
+                !warn.contains("kqwzmbtv"),
+                "{url}: warning kept the key: {warn}"
+            );
+        }
     }
 
     #[test]
@@ -2202,6 +2406,7 @@ mod announce_one_tests {
         state(&mgr, &hash)
             .total_uploaded
             .fetch_add(5000, Ordering::Relaxed);
+        age_book(&mgr, &hash, 3600);
         run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
         let q = t.last();
         assert_eq!(
@@ -2213,6 +2418,7 @@ mod announce_one_tests {
 
         mgr.stop_torrent(&typhon_engine::torrent::hex_decode(&hash).unwrap())
             .unwrap();
+        age_book(&mgr, &hash, 3600);
         let out = run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
         let q = t.last();
         assert_eq!(param(&q, "event").as_deref(), Some("stopped"), "{q}");
@@ -2226,11 +2432,13 @@ mod announce_one_tests {
             "a stopped torrent leaves the schedule once it said so"
         );
 
+        age_book(&mgr, &hash, 3600);
         run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
         assert_eq!(t.queries().len(), 3, "silence while paused");
 
         mgr.start_torrent(&typhon_engine::torrent::hex_decode(&hash).unwrap())
             .unwrap();
+        age_book(&mgr, &hash, 3600);
         run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
         let q = t.last();
         assert_eq!(
@@ -2414,12 +2622,14 @@ mod announce_one_tests {
             .store(TorrentStatus::Seeding as u8, Ordering::Relaxed);
         st.pending_announce_event
             .fetch_or(ANNOUNCE_EVENT_COMPLETED, Ordering::Relaxed);
+        age_book(&mgr, &hash, 3600);
         run(&mgr, &policy, &breaker, &cache, Mode::Race, &hash).await;
         for t in [&a, &b] {
             let q = t.last();
             assert_eq!(param(&q, "event").as_deref(), Some("completed"), "{q}");
             assert_eq!(param(&q, "left").as_deref(), Some("0"));
         }
+        age_book(&mgr, &hash, 3600);
         run(&mgr, &policy, &breaker, &cache, Mode::Race, &hash).await;
         assert_eq!(param(&a.last(), "event"), None, "completed is said once");
         let _ = std::fs::remove_dir_all(root);
@@ -2464,6 +2674,232 @@ mod announce_one_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A pause undone before its `stopped` was taken is the same session: the
+    /// tracker never heard the departure, so a `completed` still owed and the
+    /// bytes moved since the last announce are reported on the next one, and
+    /// no second `started` is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resume_before_the_stop_went_out_keeps_the_session() {
+        use std::sync::atomic::Ordering;
+        let t = recording_tracker(OPEN_BODY).await;
+        let (mgr, root) = manager("resume-before-stop");
+        let hash = add(&mgr, "quick", &t.url);
+        let ih = typhon_engine::torrent::hex_decode(&hash).unwrap();
+        let st = state(&mgr, &hash);
+        let (policy, breaker, cache) = parts();
+
+        run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        assert_eq!(param(&t.last(), "event").as_deref(), Some("started"));
+
+        st.total_uploaded.fetch_add(5000, Ordering::Relaxed);
+        st.pending_announce_event.fetch_or(
+            typhon_engine::torrent::meta::ANNOUNCE_EVENT_COMPLETED,
+            Ordering::Relaxed,
+        );
+        mgr.stop_torrent(&ih).unwrap();
+        mgr.start_torrent(&ih).unwrap();
+
+        run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        let q = t.last();
+        assert_eq!(
+            param(&q, "event").as_deref(),
+            Some("completed"),
+            "the owed completed is said, not dropped: {q}"
+        );
+        assert_eq!(
+            param(&q, "uploaded").as_deref(),
+            Some("5000"),
+            "with the bytes moved since the last announce: {q}"
+        );
+        assert_eq!(t.queries().len(), 2, "no second started, no stopped");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Editing the tracker list takes the dropped URL's session with it: the
+    /// next pass says `stopped` to the tracker that heard `started` at the
+    /// old address, once, and `started` to the new one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tracker_dropped_by_an_edit_hears_stopped() {
+        let old = recording_tracker(OPEN_BODY).await;
+        let new = recording_tracker(OPEN_BODY).await;
+        let (mgr, root) = manager("edit-departs");
+        let hash = add(&mgr, "edited", &old.url);
+        let ih = typhon_engine::torrent::hex_decode(&hash).unwrap();
+        let (policy, breaker, cache) = parts();
+        run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        assert_eq!(param(&old.last(), "event").as_deref(), Some("started"));
+
+        mgr.set_trackers(&ih, vec![vec![new.url.clone()]])
+            .expect("the edit is kept");
+        run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        assert_eq!(param(&new.last(), "event").as_deref(), Some("started"));
+        let events: Vec<_> = old
+            .queries()
+            .iter()
+            .map(|q| param(q, "event").unwrap_or_default())
+            .collect();
+        assert_eq!(events, ["started", "stopped"], "the old URL is left");
+
+        // Once: the next pass does not say it again.
+        let mut again = job(&hash);
+        again.forced = true;
+        announce_one(&mgr, &policy, &breaker, &cache, 16371, Mode::Hoard, again).await;
+        assert_eq!(old.queries().len(), 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The same for a torrent that leaves before the next pass: its
+    /// departure reaches the URL the edit dropped as well as the live ones.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_departure_after_an_edit_reaches_the_dropped_tracker_too() {
+        let old = recording_tracker(OPEN_BODY).await;
+        let new = recording_tracker(OPEN_BODY).await;
+        let (mgr, root) = manager("edit-then-depart");
+        let hash = add(&mgr, "editleave", &old.url);
+        let ih = typhon_engine::torrent::hex_decode(&hash).unwrap();
+        let st = state(&mgr, &hash);
+        let (policy, breaker, cache) = parts();
+        run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+
+        mgr.set_trackers(&ih, vec![vec![new.url.clone()]]).unwrap();
+        depart(st, Arc::new(policy), 6881, &breaker).await;
+        assert_eq!(param(&old.last(), "event").as_deref(), Some("stopped"));
+        assert!(
+            new.queries().is_empty(),
+            "the new tracker never heard started, so it hears nothing"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `started` was heard by this tracker, as a pass would have left the book.
+    fn mark_started(st: &typhon_engine::torrent::meta::TorrentState, url: &str) {
+        let mut book = st.announce_book.lock().unwrap();
+        book::slot_mut(&mut book, url).started = true;
+    }
+
+    /// A tracker the breaker has set aside is not sent the burst of `stopped`
+    /// a mass removal makes: it would time the entries out by itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_departure_skips_a_tracker_the_breaker_has_set_aside() {
+        let t = recording_tracker(OPEN_BODY).await;
+        let (mgr, root) = manager("depart-breaker");
+        let hash = add(&mgr, "brk", &t.url);
+        let st = state(&mgr, &hash);
+        mark_started(&st, &t.url);
+        let breaker = Breaker::default();
+        let host = super::super::breaker::endpoint(&t.url);
+        for _ in 0..20 {
+            breaker.record(&host, false, std::time::Instant::now());
+        }
+        assert!(!breaker.allows(&host, std::time::Instant::now()));
+        let acked = depart(st.clone(), Arc::new(Policy::default()), 6881, &breaker).await;
+        assert_eq!(acked, 0);
+        assert!(t.queries().is_empty(), "got {:?}", t.queries());
+        assert!(
+            !st.announce_book.lock().unwrap().iter().any(|s| s.started),
+            "the session is closed on our side all the same"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A tracker that said to wait (`Retry-After`, `retry in`) is not sent a
+    /// `stopped` before that time; once it has passed, it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_departure_waits_out_a_retry_after() {
+        let t = recording_tracker(OPEN_BODY).await;
+        let (mgr, root) = manager("depart-retry-after");
+        let hash = add(&mgr, "ra", &t.url);
+        let st = state(&mgr, &hash);
+        let now = typhon_engine::torrent::meta::now_secs();
+        {
+            let mut book = st.announce_book.lock().unwrap();
+            let slot = book::slot_mut(&mut book, &t.url);
+            slot.started = true;
+            slot.hint_until = now + 600;
+        }
+        let breaker = Breaker::default();
+        let acked = depart(st.clone(), Arc::new(Policy::default()), 6881, &breaker).await;
+        assert_eq!(acked, 0);
+        assert!(t.queries().is_empty(), "got {:?}", t.queries());
+
+        mark_started(&st, &t.url);
+        st.announce_book
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .for_each(|s| s.hint_until = now - 1);
+        let acked = depart(st, Arc::new(Policy::default()), 6881, &breaker).await;
+        assert_eq!(acked, 1);
+        assert_eq!(t.queries().len(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Departures of many torrents to one tracker are not all in flight at
+    /// once: the limit per tracker holds, and every one is still sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn departures_to_one_tracker_are_limited_in_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let now = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let total = Arc::new(AtomicUsize::new(0));
+        let (n2, p2, t2) = (now.clone(), peak.clone(), total.clone());
+        let app = axum::Router::new().route(
+            "/announce",
+            axum::routing::get(move || {
+                let (n, p, t) = (n2.clone(), p2.clone(), t2.clone());
+                async move {
+                    let cur = n.fetch_add(1, SeqCst) + 1;
+                    p.fetch_max(cur, SeqCst);
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    n.fetch_sub(1, SeqCst);
+                    t.fetch_add(1, SeqCst);
+                    OPEN_BODY.to_vec()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/announce", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        const COUNT: usize = 24;
+        let (mgr, root) = manager("depart-limit");
+        let breaker = Arc::new(Breaker::default());
+        // All built first, then released together.
+        let states: Vec<_> = (0..COUNT)
+            .map(|i| {
+                let hash = add(&mgr, &format!("lim{i}"), &url);
+                let st = state(&mgr, &hash);
+                mark_started(&st, &url);
+                st
+            })
+            .collect();
+        let mut set = tokio::task::JoinSet::new();
+        for st in states {
+            let breaker = breaker.clone();
+            set.spawn(async move { depart(st, Arc::new(Policy::default()), 6881, &breaker).await });
+        }
+        let mut acked = 0;
+        while let Some(r) = set.join_next().await {
+            acked += r.unwrap();
+        }
+        assert_eq!(acked, COUNT, "every one is still sent");
+        assert_eq!(total.load(SeqCst), COUNT);
+        assert!(
+            peak.load(SeqCst) <= 8,
+            "{} in flight at once",
+            peak.load(SeqCst)
+        );
+        assert!(
+            !tracker_gates()
+                .lock()
+                .unwrap()
+                .contains_key(&super::super::breaker::endpoint(&url)),
+            "the gate is forgotten once nobody uses it"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// A departure says `stopped` to the tracker that heard `started`, and
     /// to no one else; the book forgets the session. Private, so the second
     /// tier is only a fail-over and never hears `started`.
@@ -2479,7 +2915,7 @@ mod announce_one_tests {
         run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
         assert_eq!(param(&a.last(), "event").as_deref(), Some("started"));
 
-        let acked = depart(st.clone(), Arc::new(policy), 6881).await;
+        let acked = depart(st.clone(), Arc::new(policy), 6881, &breaker).await;
         assert_eq!(acked, 1);
         assert_eq!(param(&a.last(), "event").as_deref(), Some("stopped"));
         assert!(
@@ -2502,6 +2938,7 @@ mod announce_one_tests {
         *state(&mgr, &hash).live_trackers.write() = vec![vec![a.url.clone()], vec![b.url.clone()]];
         let (policy, breaker, cache) = parts();
         run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        age_book(&mgr, &hash, 3600);
         run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
         assert_eq!(a.queries().len(), 2);
         assert!(
@@ -2523,6 +2960,7 @@ mod announce_one_tests {
         *state(&mgr, &hash).live_trackers.write() = vec![vec![a.url.clone()], vec![b.url.clone()]];
         let (policy, breaker, cache) = parts();
         run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        age_book(&mgr, &hash, 3600);
         run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
         assert_eq!(a.queries().len(), 2);
         assert_eq!(b.queries().len(), 2, "every tier hears every announce");
@@ -2566,9 +3004,105 @@ mod announce_one_tests {
             Duration::from_secs(1800),
             "600 s raised to its 2400 s floor, so the 1800 s tier is the shortest"
         );
+        age_book(&mgr, &hash, 1800);
         run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
         assert_eq!(a.queries().len(), 1, "inside its min interval: not asked");
         assert_eq!(b.queries().len(), 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Time passing for the trackers' own paces: every floor and answer moves
+    /// `secs` into the past, as if the last pass had been that long ago.
+    fn age_book(mgr: &Arc<TorrentManager>, hash: &str, secs: i64) {
+        for slot in state(mgr, hash).announce_book.lock().unwrap().iter_mut() {
+            slot.last_ok -= secs;
+            slot.not_before -= secs;
+        }
+    }
+
+    /// ⭐ Each tracker keeps its own interval. A answers 60 s, B 1800 s: the
+    /// pass A brings back a minute on asks A alone, and B waits its half hour.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_short_interval_does_not_re_announce_the_other_trackers() {
+        const SHORT: &[u8] = b"d8:intervali60e5:peers0:e";
+        const LONG: &[u8] = b"d8:intervali1800e5:peers0:e";
+        let a = recording_tracker(SHORT).await;
+        let b = recording_tracker(LONG).await;
+        let (mgr, root) = manager("own-interval");
+        let hash = add(&mgr, "ownint", &a.url);
+        *state(&mgr, &hash).live_trackers.write() = vec![vec![a.url.clone()], vec![b.url.clone()]];
+        let (policy, breaker, cache) = parts();
+        let first = run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        assert_eq!(first.next_in, Duration::from_secs(60), "A drives the pass");
+        assert_eq!((a.queries().len(), b.queries().len()), (1, 1));
+        age_book(&mgr, &hash, 60);
+        run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        assert_eq!(a.queries().len(), 2, "A is due again");
+        assert_eq!(b.queries().len(), 1, "B is not: it asked for half an hour");
+        age_book(&mgr, &hash, 1740);
+        run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        assert_eq!(b.queries().len(), 2, "B is due at its own interval");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// ⭐ A tracker left alone for its pace is asked at its own time. A answers
+    /// 1700 s, B 1800 s: the pass A brings back at 1700 s comes back again for
+    /// B at 1800 s, not at A's next one (3400 s, past what a tracker that
+    /// forgets a peer after 45 min would keep).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tracker_skipped_for_its_pace_brings_the_next_pass_back_when_due() {
+        const A: &[u8] = b"d8:intervali1700e5:peers0:e";
+        const B: &[u8] = b"d8:intervali1800e5:peers0:e";
+        let a = recording_tracker(A).await;
+        let b = recording_tracker(B).await;
+        let (mgr, root) = manager("pace-due");
+        let hash = add(&mgr, "pacedue", &a.url);
+        *state(&mgr, &hash).live_trackers.write() = vec![vec![a.url.clone()], vec![b.url.clone()]];
+        let (policy, breaker, cache) = parts();
+        let first = run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        assert_eq!(first.next_in, Duration::from_secs(1700));
+        age_book(&mgr, &hash, 1700);
+        let second = run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        assert_eq!((a.queries().len(), b.queries().len()), (2, 1));
+        let back = second.next_in.as_secs();
+        assert!(
+            (99..=101).contains(&back),
+            "the next pass is B's turn, 100 s on, not A's 1700: {back} s"
+        );
+        age_book(&mgr, &hash, back as i64);
+        run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        assert_eq!(b.queries().len(), 2, "B is asked at 1800 s");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// ⭐ A new forwarded port reaches every tracker at once, whatever its
+    /// pace: the tracker would hand out the old one until its interval ended.
+    /// Its `min interval` still holds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_port_change_re_announces_to_every_tracker() {
+        const SHORT: &[u8] = b"d8:intervali60e5:peers0:e";
+        const LONG: &[u8] = b"d8:intervali1800e5:peers0:e";
+        const FLOORED: &[u8] = b"d8:intervali1800e12:min intervali900e5:peers0:e";
+        let a = recording_tracker(SHORT).await;
+        let b = recording_tracker(LONG).await;
+        let c = recording_tracker(FLOORED).await;
+        let (mgr, root) = manager("port-moves");
+        let hash = add(&mgr, "portmoves", &a.url);
+        *state(&mgr, &hash).live_trackers.write() = vec![
+            vec![a.url.clone()],
+            vec![b.url.clone()],
+            vec![c.url.clone()],
+        ];
+        let (policy, breaker, cache) = parts();
+        run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        age_book(&mgr, &hash, 60);
+        run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        assert_eq!((a.queries().len(), b.queries().len()), (2, 1), "same port");
+        mgr.set_live_port(40123);
+        age_book(&mgr, &hash, 60);
+        run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        assert_eq!(b.queries().len(), 2, "the new port goes to B at once");
+        assert_eq!(c.queries().len(), 1, "but not across C's min interval");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2629,6 +3163,7 @@ mod announce_one_tests {
         let (policy, breaker, cache) = parts();
         run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
         assert_eq!(param(&b.last(), "event").as_deref(), Some("started"));
+        age_book(&mgr, &hash, 3600);
         run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
         assert_eq!(param(&b.last(), "event"), None);
         let _ = std::fs::remove_dir_all(root);
@@ -2648,6 +3183,7 @@ mod announce_one_tests {
             None,
             "nothing to echo on the first one"
         );
+        age_book(&mgr, &hash, 3600);
         run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
         assert_eq!(param(&t.last(), "trackerid").as_deref(), Some("T-123"));
         let _ = std::fs::remove_dir_all(root);
@@ -2988,6 +3524,102 @@ mod announce_one_tests {
         run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(seen.lock().unwrap().is_empty(), "not a single packet");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// What one tracker heard, as (event, peer_id), in order.
+    fn heard(t: &Recording) -> Vec<(Option<String>, String)> {
+        t.queries()
+            .iter()
+            .map(|q| (param(q, "event"), param(q, "peer_id").unwrap_or_default()))
+            .collect()
+    }
+
+    /// ⭐ A torrent from before per-torrent peer ids presents its own id from
+    /// the `started` its restart sends anyway: one announce, no `stopped` as
+    /// the engine's id, no extra `started`. Its record then carries the id,
+    /// and after a second restart it is the same peer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_old_torrent_presents_its_own_id_from_the_startup_started() {
+        const ENGINE: &str = "-HY4P00-engine000001";
+        let a = recording_tracker(OPEN_BODY).await;
+        let b = recording_tracker(OPEN_BODY).await;
+        let (src, root) = manager("pid-old-src");
+        let hash = add(&src, "pidold", &a.url);
+        *state(&src, &hash).live_trackers.write() = vec![vec![a.url.clone()], vec![b.url.clone()]];
+        let ih = typhon_engine::torrent::hex_decode(&hash).unwrap();
+        let mut rd = src.export_state(&ih).expect("exported");
+        // A record written before per-torrent peer ids.
+        rd.peer_id_tail.clear();
+        let (mgr, root2) = manager("pid-old");
+        mgr.import_state_bytes(&rd, &torrent_bytes("pidold", &a.url))
+            .expect("adopted");
+        assert!(
+            !state(&mgr, &hash).has_own_peer_id(),
+            "the old record has no id of its own"
+        );
+        let (mut policy, breaker, cache) = parts();
+        policy.peer_id = ENGINE.into();
+
+        // The session the restart opens: one `started`, as the torrent's own id.
+        run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        let first = heard(&a);
+        assert_eq!(first.len(), 1, "one announce, as any restart: {first:?}");
+        let own = first[0].1.clone();
+        assert_eq!(first[0].0.as_deref(), Some("started"));
+        assert_ne!(own, ENGINE, "not the engine's id");
+        assert_eq!(own.len(), 20, "{own}");
+        assert_eq!(&own[..8], &ENGINE[..8], "under the client's fingerprint");
+        assert_eq!(heard(&b), vec![(Some("started".into()), own.clone())]);
+
+        // Not due yet: nothing more is announced.
+        run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        assert_eq!(a.queries().len(), 1, "no extra announce");
+        assert_eq!(b.queries().len(), 1, "no extra announce");
+
+        // The record carries the id; a second restart presents the same one.
+        let saved = mgr.export_state(&ih).expect("exported");
+        assert_eq!(saved.peer_id_tail, own[8..], "the id is in the record");
+        let (again, root3) = manager("pid-old-again");
+        again
+            .import_state_bytes(&saved, &torrent_bytes("pidold", &a.url))
+            .expect("adopted");
+        run(&again, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        for t in [&a, &b] {
+            assert_eq!(
+                heard(t),
+                vec![
+                    (Some("started".into()), own.clone()),
+                    (Some("started".into()), own.clone()),
+                ],
+                "the same peer after the second restart"
+            );
+        }
+        for r in [root, root2, root3] {
+            let _ = std::fs::remove_dir_all(r);
+        }
+    }
+
+    /// Two torrents, two peer ids, both under the engine's fingerprint, and
+    /// each tracker is told the id of the torrent it is announced for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_torrents_announce_two_peer_ids() {
+        let t = recording_tracker(OPEN_BODY).await;
+        let (mgr, root) = manager("pid-two");
+        let one = add(&mgr, "pidone", &t.url);
+        let two = add(&mgr, "pidtwo", &t.url);
+        let (mut policy, breaker, cache) = parts();
+        policy.peer_id = "-HY4P00-engine000002".into();
+        run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &one).await;
+        run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &two).await;
+        let ids: Vec<String> = heard(&t).into_iter().map(|(_, id)| id).collect();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1], "one id per torrent");
+        for id in &ids {
+            assert_eq!(id.len(), 20, "{id}");
+            assert!(id.starts_with("-HY4P00-"), "{id}");
+            assert_ne!(id, "-HY4P00-engine000002", "not the engine's id");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 }

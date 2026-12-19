@@ -84,6 +84,14 @@ pub struct EngineConfig {
     /// FW must restrict inbound 16271/16272 to these sources only.
     #[serde(default)]
     pub proxy_v2_trusted_sources: Vec<String>,
+    /// The only sources whose PROXY v2 headers are believed: addresses or CIDR
+    /// ranges, IPv4 and IPv6 (`["192.0.2.10", "198.51.100.0/24", "2001:db8::/32"]`).
+    /// Absent (the default): loopback, RFC 1918 and ULA sources plus
+    /// `proxy_v2_trusted_sources`. Present: exactly this list, and the other
+    /// two no longer count; an empty list trusts no source. An entry that is
+    /// not an address or a range is refused when the config is loaded.
+    #[serde(default)]
+    pub trusted_proxies: Option<Vec<String>>,
     /// SOCKS5 proxy EVERY outbound peer connection of this engine goes
     /// through, v4 and v6 alike. Empty = disabled, peers are dialled directly.
     ///
@@ -149,10 +157,15 @@ pub struct EngineConfig {
     /// daemon's `announce_cleartext_passkey`, passed on for the magnets.
     #[serde(default)]
     pub announce_cleartext_passkey: String,
+    /// `true`: a magnet's resolution does not contact a tracker whose URL writes
+    /// an internal address. The daemon's `tracker_refuse_internal`, passed on.
+    /// On when absent.
+    #[serde(default = "default_true")]
+    pub tracker_refuse_internal: bool,
     /// Inbound handshakes naming an info_hash this engine does not have, per
     /// source IP per minute, before the source is ignored for ten minutes.
-    /// 0 (default) = no limit. See `peer::UnknownHashLimiter`.
-    #[serde(default)]
+    /// 20 by default, 0 = no limit. See `peer::UnknownHashLimiter`.
+    #[serde(default = "default_max_unknown_infohash_per_ip")]
     pub max_unknown_infohash_per_ip: u32,
     #[serde(default = "default_peer_timeout")]
     pub inactivity_timeout: u64,
@@ -242,7 +255,13 @@ pub struct EngineConfig {
     /// name that resolves to one. Off by default: the `url-list` comes from
     /// the .torrent, not from the operator, so a torrent cannot point this
     /// engine's requests at the machine itself or its network. Turn it on for
-    /// a mirror you run on your own network.
+    /// a mirror you run on your own network. Behind a proxy (configured, from
+    /// the environment, or the SOCKS5 one) the proxy resolves the names, so
+    /// only mirrors and redirects written as an address are judged; a name
+    /// that resolves to an internal address on the proxy's side is not caught
+    /// when the proxy is remote. When the proxy itself is on a local address
+    /// (loopback, private, a name with no dot), a mirror or redirect given by
+    /// a name is not followed at all.
     #[serde(default)]
     pub webseed_allow_internal: bool,
     /// Open the peer listening port (TCP, uTP and the PROXY v2 relay) while
@@ -298,6 +317,9 @@ fn default_max_dials_per_sec() -> f64 {
 }
 fn default_max_uploads_per_torrent() -> i32 {
     -1
+}
+fn default_max_unknown_infohash_per_ip() -> u32 {
+    20
 }
 fn default_max_uploads() -> i32 {
     -1
@@ -729,7 +751,10 @@ impl EngineConfig {
                 };
                 // A binding's own id must carry this client's fingerprint: one
                 // naming another client gets the engine's id instead, the way
-                // `peer_fingerprint` itself is never read from a config.
+                // `peer_fingerprint` itself is never read from a config. This
+                // is also what keeps a torrent one peer across bindings: a
+                // torrent presents its own tail under its binding's first
+                // eight bytes (`TorrentState::peer_id_or`), the same on all.
                 let pid = if b.peer_id.is_empty()
                     || !b.peer_id.starts_with(self.peer_fingerprint.as_str())
                 {

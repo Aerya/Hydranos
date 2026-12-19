@@ -36,7 +36,11 @@ pub const RESOLVE_BUDGET: Duration = Duration::from_secs(120);
 const ROUND_PAUSE: Duration = Duration::from_secs(3);
 
 /// Between two asks to the trackers and the DHT within one job.
-const DISCOVERY_EVERY: Duration = Duration::from_secs(30);
+const DISCOVERY_EVERY: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(30)
+};
 
 /// We cannot know the torrent's size before we have the dict, which is the
 /// point of the exercise. Trackers only read `left` to tell a leecher from a
@@ -205,8 +209,18 @@ impl MagnetJobs {
             .announce_cleartext_passkey
             .trim()
             .eq_ignore_ascii_case("refuse");
+        let refuse_internal = config.tracker_refuse_internal;
         let jobs = self.clone();
         let policy = self.policy.clone();
+        let departure = Arc::new(Departure::new(
+            info_hash,
+            peer_id,
+            port,
+            egress.device.clone(),
+            http_proxy.clone(),
+            ip_mode,
+            policy.user_agent(),
+        ));
         let resolve = async move {
             // Rounds until the budget runs out, not one. A peer that is still
             // checking the torrent refuses the connection (libtorrent does, for
@@ -216,10 +230,10 @@ impl MagnetJobs {
             let started = Instant::now();
             let mut last = String::from("no peers found");
             let mut round = 0u32;
-            // Peers found so far. Asked again every round; the trackers and the
-            // DHT only every DISCOVERY_EVERY -- each tracker ask is an announce,
-            // and a magnet must not announce `started` to a tracker every three
-            // seconds.
+            // Peers found so far. Asked again every round; the DHT only every
+            // DISCOVERY_EVERY, and each tracker once for the whole job -- each
+            // tracker ask is an announce, and a tracker watches how often a
+            // peer says `started`.
             let mut peers: Vec<SocketAddr> = seed_peers.clone();
             let mut discovered_at: Option<Instant> = None;
             while started.elapsed() < RESOLVE_BUDGET {
@@ -237,7 +251,8 @@ impl MagnetJobs {
                         &http_proxy,
                         ip_mode,
                         refuse_cleartext_key,
-                        &policy.user_agent(),
+                        refuse_internal,
+                        &departure,
                     )
                     .await
                     {
@@ -276,6 +291,10 @@ impl MagnetJobs {
                                 dict.len(),
                                 round
                             );
+                            // `stopped` first: the torrent made from this dict
+                            // announces `started` as soon as it is added, and
+                            // ours must not arrive after it.
+                            departure.finish().await;
                             jobs.set_state(info_hash, id, JobState::Done(dict));
                             return;
                         }
@@ -290,6 +309,7 @@ impl MagnetJobs {
                 round,
                 last
             );
+            departure.finish().await;
             jobs.set_state(info_hash, id, JobState::Failed(last));
         };
         let jobs = self.clone();
@@ -345,7 +365,12 @@ async fn discover(
     // `announce_cleartext_passkey = "refuse"`: an http:// or udp:// tracker whose
     // URL carries a key is not contacted.
     refuse_cleartext_key: bool,
-    user_agent: &str,
+    // `tracker_refuse_internal`: a tracker whose URL writes an internal address
+    // is not contacted.
+    refuse_internal: bool,
+    // Which trackers this job already announced to, and what to tell them at
+    // the end: a tracker already asked is not asked again.
+    departure: &Departure,
 ) -> Vec<SocketAddr> {
     let mut out: Vec<SocketAddr> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -356,6 +381,13 @@ async fn discover(
     }
 
     for url in trackers {
+        if refuse_internal && crate::tracker::names_internal_address(url) {
+            debug!(
+                "[magnet] tracker {} skipped: tracker_refuse_internal",
+                log_host(url)
+            );
+            continue;
+        }
         if refuse_cleartext_key && crate::tracker::carries_key_in_clear(url) {
             debug!(
                 "[magnet] tracker {} skipped: its URL carries a key unencrypted",
@@ -363,7 +395,16 @@ async fn discover(
             );
             continue;
         }
-        let asked = if crate::tracker::udp::is_udp(url) {
+        let udp = crate::tracker::udp::is_udp(url);
+        if !(udp || url.starts_with("http://") || url.starts_with("https://")) {
+            continue;
+        }
+        // Once per tracker for the whole job: the peers it gave are already in
+        // the job's list, and a second `started` would only be counted.
+        if !departure.note(url) {
+            continue;
+        }
+        let asked = if udp {
             // Most public magnets list only UDP trackers.
             let a = crate::tracker::udp::UdpAnnounce {
                 tracker: url.clone(),
@@ -383,7 +424,7 @@ async fn discover(
                 port,
             };
             crate::tracker::udp::send_announce_on(&a, ip_mode, device, proxy).await
-        } else if url.starts_with("http://") || url.starts_with("https://") {
+        } else {
             crate::tracker::http::announce_on_mode_with_identity(
                 url,
                 &info_hash,
@@ -396,11 +437,9 @@ async fn discover(
                 device,
                 proxy,
                 ip_mode,
-                user_agent,
+                &departure.user_agent,
             )
             .await
-        } else {
-            continue;
         };
         match asked {
             Ok(resp) => {
@@ -425,6 +464,144 @@ async fn discover(
         dht_peers(info_hash, &mut out, &mut seen, dht).await;
     }
     out
+}
+
+/// What a resolution job owes the trackers it announced to: the list of them,
+/// and the `stopped` that closes each announce once the job is over -- done,
+/// failed, timed out or forgotten.
+struct Departure {
+    asked: Mutex<Vec<String>>,
+    info_hash: [u8; 20],
+    peer_id: [u8; 20],
+    port: u16,
+    device: String,
+    proxy: String,
+    ip_mode: crate::tracker::http::IpMode,
+    user_agent: String,
+}
+
+impl Departure {
+    /// The longest the end of a job waits for the trackers to take its `stopped`.
+    const STOP_WAIT: Duration = Duration::from_secs(5);
+
+    fn new(
+        info_hash: [u8; 20],
+        peer_id: [u8; 20],
+        port: u16,
+        device: String,
+        proxy: String,
+        ip_mode: crate::tracker::http::IpMode,
+        user_agent: String,
+    ) -> Self {
+        Self {
+            asked: Mutex::new(Vec::new()),
+            info_hash,
+            peer_id,
+            port,
+            device,
+            proxy,
+            ip_mode,
+            user_agent,
+        }
+    }
+
+    /// Records that `url` is about to be announced to; false if it already was.
+    fn note(&self, url: &str) -> bool {
+        let Ok(mut asked) = self.asked.lock() else {
+            return false;
+        };
+        if asked.iter().any(|u| u == url) {
+            return false;
+        }
+        asked.push(url.to_string());
+        true
+    }
+
+    fn take(&self) -> Vec<String> {
+        self.asked
+            .lock()
+            .map(|mut a| std::mem::take(&mut *a))
+            .unwrap_or_default()
+    }
+
+    /// `stopped` to every tracker announced to, once, at most `STOP_WAIT`.
+    async fn finish(&self) {
+        let urls = self.take();
+        let _ = tokio::time::timeout(Self::STOP_WAIT, self.stop_all(urls)).await;
+    }
+
+    async fn stop_all(&self, urls: Vec<String>) {
+        futures::future::join_all(urls.iter().map(|u| self.stop(u))).await;
+    }
+
+    /// The `started` of `discover`, closed: same peer, same `left`.
+    async fn stop(&self, url: &str) {
+        let res = if crate::tracker::udp::is_udp(url) {
+            let a = crate::tracker::udp::UdpAnnounce {
+                tracker: url.to_string(),
+                info_hash: self.info_hash,
+                peer_id: self.peer_id,
+                downloaded: 0,
+                left: UNKNOWN_LEFT,
+                uploaded: 0,
+                event: crate::tracker::udp::event_code("stopped"),
+                ip: 0,
+                key: u32::from_str_radix(
+                    &crate::tracker::http::announce_key(&self.peer_id, &self.info_hash),
+                    16,
+                )
+                .unwrap_or(0),
+                num_want: 0,
+                port: self.port,
+            };
+            crate::tracker::udp::send_announce_on(&a, self.ip_mode, &self.device, &self.proxy).await
+        } else {
+            crate::tracker::http::announce_on_mode_with_identity(
+                url,
+                &self.info_hash,
+                &self.peer_id,
+                self.port,
+                0,
+                0,
+                UNKNOWN_LEFT,
+                "stopped",
+                &self.device,
+                &self.proxy,
+                self.ip_mode,
+                &self.user_agent,
+            )
+            .await
+        };
+        if let Err(e) = res {
+            debug!("[magnet] tracker {} stopped failed: {}", log_host(url), e);
+        }
+    }
+}
+
+/// A job that ends without `finish` (forgotten, replaced, cut by the job
+/// ceiling) still tells its trackers `stopped`, from a task of its own.
+impl Drop for Departure {
+    fn drop(&mut self) {
+        let urls = self.take();
+        if urls.is_empty() {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let gone = Departure::new(
+            self.info_hash,
+            self.peer_id,
+            self.port,
+            std::mem::take(&mut self.device),
+            std::mem::take(&mut self.proxy),
+            self.ip_mode,
+            std::mem::take(&mut self.user_agent),
+        );
+        rt.spawn(async move {
+            let _ = tokio::time::timeout(Departure::STOP_WAIT, gone.stop_all(urls)).await;
+        });
+    }
 }
 
 /// Whether a magnet's info hash may be looked up in the DHT. Not when one of
@@ -708,6 +885,67 @@ mod tests {
         (port, asked)
     }
 
+    /// A tracker that answers every announce with a refusal and records the
+    /// `event` of each.
+    async fn recording_tracker() -> (u16, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut c, _)) = l.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let n = c.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let event = head
+                    .split(['?', '&', ' '])
+                    .find_map(|p| p.strip_prefix("event="))
+                    .unwrap_or("none")
+                    .to_string();
+                log.lock().unwrap().push(event);
+                let body = "d14:failure reason4:nopee";
+                let _ = c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        (port, events)
+    }
+
+    /// A magnet that keeps looking for peers asks each of its trackers once:
+    /// an announce is a `started` the tracker counts, and a tracker watches
+    /// how often it gets them. Forgotten, the job says `stopped` to the
+    /// trackers it announced to, so none is left holding a phantom leecher.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_magnet_announces_started_once_per_tracker_and_stopped_when_it_ends() {
+        let (port, events) = recording_tracker().await;
+        let trackers = vec![format!("http://127.0.0.1:{port}/announce")];
+        let jobs = Arc::new(MagnetJobs::default());
+        // The tracker is on loopback: `tracker_refuse_internal` (on by
+        // default) is off for this one.
+        let cfg: crate::config::EngineConfig =
+            toml::from_str("tracker_refuse_internal = false").expect("config");
+        assert!(jobs.start(ih(8), trackers, vec![], &cfg, None, None));
+        // Several rounds: each would ask the trackers again, DISCOVERY_EVERY
+        // being a fraction of a second under test.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        jobs.forget(&ih(8));
+        for _ in 0..50 {
+            if events.lock().unwrap().iter().any(|e| e == "stopped") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let seen = events.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec!["started".to_string(), "stopped".to_string()],
+            "what the tracker was told"
+        );
+    }
+
     /// `announce_cleartext_passkey = "refuse"`: a plain http:// `tr=` that
     /// carries a key is not contacted; the other trackers of the magnet still
     /// are. Left at its default the same tracker is contacted as before.
@@ -720,9 +958,10 @@ mod tests {
                 format!("http://127.0.0.1:{keyed_port}/announce?passkey=0123456789abcdef0123"),
                 format!("http://127.0.0.1:{plain_port}/announce"),
             ];
-            let cfg: crate::config::EngineConfig =
-                toml::from_str(&format!("announce_cleartext_passkey = \"{mode}\""))
-                    .expect("config");
+            let cfg: crate::config::EngineConfig = toml::from_str(&format!(
+                "announce_cleartext_passkey = \"{mode}\"\ntracker_refuse_internal = false"
+            ))
+            .expect("config");
             assert!(
                 !cfg.resolved_bindings().is_empty(),
                 "the job needs a binding to run"

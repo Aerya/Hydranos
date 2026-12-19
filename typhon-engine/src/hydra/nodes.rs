@@ -39,17 +39,406 @@ pub struct Health {
 /// catalogue-sized status, short enough that six dead nodes cost six seconds.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
-fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(PROBE_TIMEOUT)
-        .build()
-        .unwrap_or_default()
+/// The client of a call to the node at `url`: the certificate pinned for it
+/// when it has one, else the public roots.
+fn client(url: &str) -> reqwest::Client {
+    client_with(url, PROBE_TIMEOUT)
+}
+
+/// The most redirects a node answer may chain, same host throughout.
+const MAX_NODE_REDIRECTS: usize = 10;
+
+/// Redirect policy of every call to a node: follow a redirect only when it
+/// stays on the same host (a node moving to HTTPS, or to another path, is
+/// still that node) and never when it would leave TLS for cleartext. Anything
+/// else stops, and the 3xx comes back as the answer: the node's key travels
+/// in a header that reqwest does not strip across hosts, so a redirect to
+/// another host would hand it over.
+fn node_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_NODE_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let same_host = attempt.previous().last().is_some_and(|from| {
+            let to = attempt.url();
+            from.host_str() == to.host_str()
+                && matches!(to.scheme(), "http" | "https")
+                && !(from.scheme() == "https" && to.scheme() == "http")
+        });
+        if same_host {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+/// A client for the node routes at `url`, with `timeout` and the node redirect
+/// policy, pinned to the certificate enrolled for that node if there is one.
+fn client_with(url: &str, timeout: Duration) -> reqwest::Client {
+    client_pinned(pin_for(url).as_deref(), timeout)
+}
+
+/// A client for the node routes that accepts, over https, only the certificate
+/// whose SHA-256 is `pin` (and no public certificate) when `pin` is given.
+fn client_pinned(pin: Option<&str>, timeout: Duration) -> reqwest::Client {
+    let builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(node_redirects());
+    match pin {
+        None => builder.build().unwrap_or_default(),
+        // Never the default client on a failure: it would trust the public
+        // roots, which a pinned node does not.
+        Some(pin) => builder
+            .use_preconfigured_tls(pinned_tls(pin))
+            .build()
+            .unwrap_or_else(|_| {
+                reqwest::Client::builder()
+                    .use_preconfigured_tls(pinned_tls(""))
+                    .build()
+                    .unwrap_or_default()
+            }),
+    }
+}
+
+/// Lowercase hex SHA-256 of a DER certificate: the fingerprint a node is
+/// enrolled with, as `openssl x509 -outform DER | sha256sum` prints it. The
+/// script computes it on the node; the tests compute it for their servers.
+#[cfg(test)]
+pub fn fingerprint_of_der(der: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    typhon_engine::torrent::hex_encode_bytes(&Sha256::digest(der))
+}
+
+/// A fingerprint as written by a person or a script: 64 hex digits, colons
+/// and case ignored. Anything else is not one.
+pub fn normalize_fingerprint(text: &str) -> Option<String> {
+    let hex: String = text
+        .trim()
+        .chars()
+        .filter(|c| *c != ':')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+}
+
+/// Accepts a server whose certificate is the pinned one, whatever its name,
+/// issuer or dates: the pin is the whole of the trust. The handshake signature
+/// is still checked, so the peer must hold the key of that certificate.
+#[derive(Debug)]
+struct PinnedCert {
+    sha256: Vec<u8>,
+    algs: tokio_rustls::rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl tokio_rustls::rustls::client::danger::ServerCertVerifier for PinnedCert {
+    fn verify_server_cert(
+        &self,
+        end_entity: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[tokio_rustls::rustls::pki_types::CertificateDer<'_>],
+        _server_name: &tokio_rustls::rustls::pki_types::ServerName<'_>,
+        _ocsp: &[u8],
+        _now: tokio_rustls::rustls::pki_types::UnixTime,
+    ) -> Result<tokio_rustls::rustls::client::danger::ServerCertVerified, tokio_rustls::rustls::Error>
+    {
+        use sha2::{Digest, Sha256};
+        if Sha256::digest(end_entity.as_ref()).as_slice() == self.sha256.as_slice() {
+            Ok(tokio_rustls::rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(tokio_rustls::rustls::Error::General(
+                "the node's certificate is not the one pinned for it".into(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+        dss: &tokio_rustls::rustls::DigitallySignedStruct,
+    ) -> Result<
+        tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
+        tokio_rustls::rustls::Error,
+    > {
+        tokio_rustls::rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+        dss: &tokio_rustls::rustls::DigitallySignedStruct,
+    ) -> Result<
+        tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
+        tokio_rustls::rustls::Error,
+    > {
+        tokio_rustls::rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+/// The TLS client configuration that trusts the one certificate `pin` names.
+/// A pin that is not a fingerprint matches no certificate: it fails closed.
+fn pinned_tls(pin: &str) -> tokio_rustls::rustls::ClientConfig {
+    use tokio_rustls::rustls;
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let sha256 = normalize_fingerprint(pin)
+        .and_then(|h| unhex_bytes(&h))
+        .unwrap_or_default();
+    let verifier = PinnedCert {
+        sha256,
+        algs: provider.signature_verification_algorithms,
+    };
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("the ring provider supports the default protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
+        .with_no_client_auth()
+}
+
+fn unhex_bytes(h: &str) -> Option<Vec<u8>> {
+    (0..h.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(h.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// The certificate fingerprint each node origin (`host:port`) is pinned to,
+/// filled from the store whenever nodes are read or written: every call to a
+/// node reads its url from there first.
+static PINS: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<String, String>>> =
+    std::sync::OnceLock::new();
+
+fn pins() -> &'static std::sync::RwLock<std::collections::HashMap<String, String>> {
+    PINS.get_or_init(Default::default)
+}
+
+/// `host:port` of a node url, lowercase, the port defaulted by the scheme.
+fn origin_of(url: &str) -> Option<String> {
+    let u = reqwest::Url::parse(url).ok()?;
+    let host = u.host_str()?.trim_matches(|c| c == '[' || c == ']');
+    Some(format!(
+        "{}:{}",
+        host.to_ascii_lowercase(),
+        u.port_or_known_default()?
+    ))
+}
+
+/// Whether `url` is an `https://` address.
+pub fn is_https(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| u.scheme() == "https")
+}
+
+/// Pin the node at `url` to the certificate `fingerprint` (empty: unpin).
+pub fn set_pin(url: &str, fingerprint: &str) {
+    let Some(origin) = origin_of(url) else { return };
+    let mut pins = pins().write().unwrap_or_else(|e| e.into_inner());
+    match normalize_fingerprint(fingerprint) {
+        Some(fp) => pins.insert(origin, fp),
+        None => pins.remove(&origin),
+    };
+}
+
+/// The fingerprint the node at `url` is pinned to, if it has one.
+pub fn pin_for(url: &str) -> Option<String> {
+    let origin = origin_of(url)?;
+    pins()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&origin)
+        .cloned()
+}
+
+/// Most bytes of a JSON answer from a node (status, engine list, a page of
+/// rows, a proof). Generous: the largest is a page of rows, far below this.
+const MAX_NODE_JSON: usize = 16 << 20;
+/// Most bytes of an answer relayed whole (a listing of a node's catalogue).
+const MAX_NODE_RELAY: usize = 1 << 30;
+/// Most bytes of a .torrent fetched from a node.
+const MAX_NODE_METAINFO: usize = 128 << 20;
+
+/// Why a node's answer was not read.
+enum NodeBodyError {
+    /// Past the cap: said as such, never silently cut.
+    TooLarge(usize),
+    /// Cut short, or not what was expected.
+    Unreadable,
+}
+
+impl NodeBodyError {
+    /// The operator's wording for an answer that is too big.
+    fn message(max: usize) -> String {
+        format!("the node's answer is larger than {} MiB", max >> 20)
+    }
+}
+
+/// A node's answer body, at most `max` bytes: the other end is whatever sits
+/// at the declared address, and nothing past the cap is held.
+async fn body_of(res: reqwest::Response, max: usize) -> Result<Vec<u8>, NodeBodyError> {
+    crate::importer::body_within(res, max)
+        .await
+        .map_err(|e| match e {
+            crate::importer::BodyError::TooLarge(m) => NodeBodyError::TooLarge(m),
+            crate::importer::BodyError::Network(_) => NodeBodyError::Unreadable,
+        })
+}
+
+/// A node's JSON answer, read within `MAX_NODE_JSON`.
+async fn json_of(res: reqwest::Response) -> Result<serde_json::Value, NodeBodyError> {
+    let body = body_of(res, MAX_NODE_JSON).await?;
+    serde_json::from_slice(&body).map_err(|_| NodeBodyError::Unreadable)
+}
+
+/// The host of `url` when it is plain `http://` toward a host that is neither
+/// loopback nor inside one of the `managed` WireGuard networks. The control
+/// plane carries the node's API key and the torrents sent to it, so on a path
+/// nobody encrypts they are readable (and the answers replaceable) by whoever
+/// sits on it.
+fn cleartext_host(
+    url: &str,
+    managed: &[typhon_engine::peer::proxy_protocol::Cidr],
+) -> Option<String> {
+    let u = reqwest::Url::parse(url).ok()?;
+    if u.scheme() != "http" {
+        return None;
+    }
+    let host = u.host_str()?.trim_matches(|c| c == '[' || c == ']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        // Canonical form: an IPv6 spelling of an IPv4 address is judged as
+        // that address, like the loopback guard of the routes.
+        let ip = ip.to_canonical();
+        if ip.is_loopback() || managed.iter().any(|n| n.contains(ip)) {
+            return None;
+        }
+    }
+    Some(host.to_string())
+}
+
+/// Nodes declared over cleartext `http://` outside loopback and the managed
+/// WireGuard networks, as `(name, host)`.
+pub fn cleartext_nodes(
+    nodes: &[(String, String)],
+    managed: &[typhon_engine::peer::proxy_protocol::Cidr],
+) -> Vec<(String, String)> {
+    nodes
+        .iter()
+        .filter_map(|(name, url)| Some((name.clone(), cleartext_host(url, managed)?)))
+        .collect()
+}
+
+/// Why a node at `url` is not used, when it is declared over cleartext
+/// `http://` outside loopback and the managed WireGuard networks: nothing is
+/// sent to it, no key, token or .torrent, and no answer from it is trusted.
+pub fn cleartext_refusal(
+    url: &str,
+    managed: &[typhon_engine::peer::proxy_protocol::Cidr],
+) -> Option<String> {
+    let host = cleartext_host(url, managed)?;
+    Some(format!(
+        "{host} is declared over cleartext http://: its API key and the torrents sent to it would cross the network readable, and its answers could be forged. Declare it over https://, reach it through a WireGuard network, or list its network in node_trusted_networks"
+    ))
+}
+
+/// Where the WireGuard config files live, set at start: the networks they put
+/// this host on are the second kind of path a node may be declared over.
+static CONF_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Tell the node calls where the WireGuard files are (`<data_dir>/wireguard`).
+pub fn set_conf_dir(dir: std::path::PathBuf) {
+    let _ = CONF_DIR.set(dir);
+}
+
+/// `[daemon] node_trusted_networks`, as read at start: networks the operator
+/// vouches for (their own WireGuard or Tailscale, a LAN they control).
+static TRUSTED: std::sync::RwLock<Vec<typhon_engine::peer::proxy_protocol::Cidr>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// Set the networks a node may be declared over plain `http://` on.
+pub fn set_trusted_networks(list: Vec<typhon_engine::peer::proxy_protocol::Cidr>) {
+    *TRUSTED.write().unwrap_or_else(|e| e.into_inner()) = list;
+}
+
+/// The networks a plain `http://` node is allowed on: the WireGuard ones
+/// Hydranos manages, then `node_trusted_networks`.
+pub fn clear_networks() -> Vec<typhon_engine::peer::proxy_protocol::Cidr> {
+    let mut nets = match CONF_DIR.get() {
+        Some(dir) => crate::wgtunnel::managed_networks(dir),
+        None => Vec::new(),
+    };
+    nets.extend(TRUSTED.read().unwrap_or_else(|e| e.into_inner()).iter());
+    nets
+}
+
+/// `cleartext_refusal` against the WireGuard networks as they are now and the
+/// trusted networks of the settings.
+pub fn refusal_for(url: &str) -> Option<String> {
+    refusal_pinned(url, pin_for(url).as_deref())
+}
+
+/// `refusal_for` for a node whose pin is `pin`: one pinned to a certificate is
+/// reached over https only, whatever networks are trusted.
+fn refusal_pinned(url: &str, pin: Option<&str>) -> Option<String> {
+    if pin.is_some() && !is_https(url) {
+        return Some(
+            "this node is enrolled over https with a pinned certificate and is never called over plain http://".into(),
+        );
+    }
+    cleartext_refusal(url, &clear_networks())
+}
+
+/// Log a warning for each node `cleartext_nodes` finds: from now on it is
+/// refused, whatever is asked of it.
+pub fn warn_cleartext(
+    nodes: &[(String, String)],
+    managed: &[typhon_engine::peer::proxy_protocol::Cidr],
+) {
+    for (name, host) in cleartext_nodes(nodes, managed) {
+        tracing::warn!(
+            node = %name,
+            host = %host,
+            "fleet node is declared over cleartext http:// and is refused: nothing is sent to it. \
+             Declare it over https://, reach it through a WireGuard network, or list its network in node_trusted_networks"
+        );
+    }
+}
+
+/// Whether a failed request was refused by the pin: the node answered with a
+/// certificate other than the one enrolled for it.
+fn pin_mismatch(e: &reqwest::Error) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cur {
+        if err.to_string().contains("not the one pinned") {
+            return true;
+        }
+        cur = err.source();
+    }
+    false
 }
 
 /// Ask a node what it is. Never fails: an error IS the answer.
 pub async fn probe(url: &str, api_key: &str) -> Health {
+    probe_pinned(url, api_key, pin_for(url).as_deref()).await
+}
+
+/// `probe` against the certificate `pin` rather than the one stored for the
+/// node: to check a new fingerprint before it is saved.
+pub async fn probe_pinned(url: &str, api_key: &str, pin: Option<&str>) -> Health {
+    if let Some(why) = refusal_pinned(url, pin) {
+        return Health {
+            online: false,
+            error: why,
+            ..Default::default()
+        };
+    }
     let target = format!("{}/api/status", url.trim_end_matches('/'));
-    let res = client()
+    let res = client_pinned(pin, PROBE_TIMEOUT)
         .get(&target)
         .header("X-API-Key", api_key)
         .send()
@@ -64,6 +453,8 @@ pub async fn probe(url: &str, api_key: &str) -> Health {
                 // habit is worth keeping: report the class, not the string.
                 error: if e.is_timeout() {
                     "timeout".into()
+                } else if pin_mismatch(&e) {
+                    "certificat different de celui epingle a l'enrolement".into()
                 } else if e.is_connect() {
                     "connexion refusee".into()
                 } else {
@@ -89,9 +480,16 @@ pub async fn probe(url: &str, api_key: &str) -> Health {
             ..Default::default()
         };
     }
-    let body: serde_json::Value = match res.json().await {
+    let body: serde_json::Value = match json_of(res).await {
         Ok(v) => v,
-        Err(_) => {
+        Err(NodeBodyError::TooLarge(_)) => {
+            return Health {
+                online: false,
+                error: "reponse trop grosse".into(),
+                ..Default::default()
+            };
+        }
+        Err(NodeBodyError::Unreadable) => {
             // A 200 that is not our JSON means something else is on that port.
             return Health {
                 online: false,
@@ -105,13 +503,13 @@ pub async fn probe(url: &str, api_key: &str) -> Health {
     // node hosts. /api/status only ever carries `race` and `hoard` -- its shape
     // is frozen for 3.x compatibility -- so a third engine is invisible there.
     let mut engines: Vec<String> = Vec::new();
-    if let Ok(r) = client()
+    if let Ok(r) = client(url)
         .get(format!("{}/api/engines", url.trim_end_matches('/')))
         .header("X-API-Key", api_key)
         .send()
         .await
     {
-        if let Ok(list) = r.json::<serde_json::Value>().await {
+        if let Ok(list) = json_of(r).await {
             if let Some(arr) = list.as_array() {
                 engines = arr
                     .iter()
@@ -174,12 +572,27 @@ pub async fn forward(
     path_and_query: &str,
     body: Vec<u8>,
 ) -> Result<(reqwest::StatusCode, Vec<u8>, String), String> {
+    forward_within(url, api_key, method, path_and_query, body, MAX_NODE_RELAY).await
+}
+
+/// `forward`, with the answer held to `max` bytes.
+async fn forward_within(
+    url: &str,
+    api_key: &str,
+    method: reqwest::Method,
+    path_and_query: &str,
+    body: Vec<u8>,
+    max: usize,
+) -> Result<(reqwest::StatusCode, Vec<u8>, String), String> {
+    if let Some(why) = refusal_for(url) {
+        return Err(why);
+    }
     let target = format!(
         "{}/{}",
         url.trim_end_matches('/'),
         path_and_query.trim_start_matches('/')
     );
-    let mut req = client()
+    let mut req = client(url)
         .request(method, &target)
         .header("X-API-Key", api_key);
     if !body.is_empty() {
@@ -203,11 +616,11 @@ pub async fn forward(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json")
         .to_string();
-    let bytes = res
-        .bytes()
-        .await
-        .map_err(|_| "corps illisible".to_string())?;
-    Ok((status, bytes.to_vec(), ctype))
+    let bytes = body_of(res, max).await.map_err(|e| match e {
+        NodeBodyError::TooLarge(m) => NodeBodyError::message(m),
+        NodeBodyError::Unreadable => "corps illisible".to_string(),
+    })?;
+    Ok((status, bytes, ctype))
 }
 
 #[cfg(test)]
@@ -276,21 +689,28 @@ pub async fn handoff(
     category: &str,
     engine: &str,
 ) -> Result<serde_json::Value, String> {
+    if let Some(why) = refusal_for(url) {
+        return Err(why);
+    }
     let base = url.trim_end_matches('/');
 
     // Cross-node I2P peering is unsupported. Verify the destination before
     // uploading metadata or starting any announce on the other network.
-    let engines: serde_json::Value = client()
-        .get(format!("{base}/api/engines"))
-        .header("X-API-Key", api_key)
-        .send()
-        .await
-        .map_err(|_| "cannot verify remote engine networks")?
-        .error_for_status()
-        .map_err(|_| "cannot verify remote engine networks")?
-        .json()
-        .await
-        .map_err(|_| "invalid remote engine list")?;
+    let engines: serde_json::Value = json_of(
+        client(url)
+            .get(format!("{base}/api/engines"))
+            .header("X-API-Key", api_key)
+            .send()
+            .await
+            .map_err(|_| "cannot verify remote engine networks")?
+            .error_for_status()
+            .map_err(|_| "cannot verify remote engine networks")?,
+    )
+    .await
+    .map_err(|e| match e {
+        NodeBodyError::TooLarge(m) => NodeBodyError::message(m),
+        NodeBodyError::Unreadable => "invalid remote engine list".to_string(),
+    })?;
     let list = engines.as_array().ok_or("invalid remote engine list")?;
     let is_i2p = |e: &serde_json::Value| {
         e["network"] == "i2p" || e["i2p_sam"].as_str().is_some_and(|s| !s.trim().is_empty())
@@ -321,13 +741,13 @@ pub async fn handoff(
     // would work. Creating it on the far side would need its save path, which
     // is that node's decision, not this one's.
     if !category.is_empty() {
-        if let Ok(r) = client()
+        if let Ok(r) = client(url)
             .get(format!("{base}/api/categories"))
             .header("X-API-Key", api_key)
             .send()
             .await
         {
-            if let Ok(list) = r.json::<serde_json::Value>().await {
+            if let Ok(list) = json_of(r).await {
                 if let Some(arr) = list.as_array() {
                     let names: Vec<&str> = arr
                         .iter()
@@ -360,7 +780,7 @@ pub async fn handoff(
     if !engine.is_empty() {
         form = form.text("engine", engine.to_string());
     }
-    let res = client()
+    let res = client(url)
         .post(format!("{base}/api/torrents/upload"))
         .header("X-API-Key", api_key)
         .multipart(form)
@@ -376,7 +796,7 @@ pub async fn handoff(
 
     // 2. Where to fetch it from. Without this the torrent sits there knowing
     //    nobody, since nothing else will tell it about us.
-    let res = client()
+    let res = client(url)
         .post(format!("{base}/api/torrents/{info_hash}/peers"))
         .header("X-API-Key", api_key)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -384,7 +804,7 @@ pub async fn handoff(
         .send()
         .await
         .map_err(|_| "the node took the torrent but not the peer".to_string())?;
-    let queued: serde_json::Value = res.json().await.unwrap_or(serde_json::Value::Null);
+    let queued: serde_json::Value = json_of(res).await.unwrap_or(serde_json::Value::Null);
 
     Ok(serde_json::json!({
         "status": "ok",
@@ -441,6 +861,9 @@ pub async fn add_torrent(
     name: &str,
     opts: &RemoteAdd<'_>,
 ) -> RemoteOutcome {
+    if let Some(why) = refusal_for(url) {
+        return RemoteOutcome::Refused(why);
+    }
     let base = url.trim_end_matches('/');
     let part = match reqwest::multipart::Part::bytes(torrent)
         .file_name(format!("{name}.torrent"))
@@ -471,10 +894,7 @@ pub async fn add_torrent(
     if opts.seed_only {
         form = form.text("seed_only", "true");
     }
-    let client = reqwest::Client::builder()
-        .timeout(ADD_TIMEOUT)
-        .build()
-        .unwrap_or_default();
+    let client = client_with(url, ADD_TIMEOUT);
     let res = match client
         .post(format!("{base}/api/torrents/upload"))
         .header("X-API-Key", api_key)
@@ -486,7 +906,13 @@ pub async fn add_torrent(
         Err(_) => return RemoteOutcome::Refused("the node did not answer".into()),
     };
     let status = res.status();
-    let body = res.bytes().await.unwrap_or_default();
+    let body = match body_of(res, MAX_NODE_JSON).await {
+        Ok(b) => b,
+        Err(NodeBodyError::TooLarge(m)) => {
+            return RemoteOutcome::Refused(NodeBodyError::message(m))
+        }
+        Err(NodeBodyError::Unreadable) => Vec::new(),
+    };
     if status.is_success() {
         return match serde_json::from_slice(&body) {
             Ok(v) => RemoteOutcome::Added(v),
@@ -509,6 +935,9 @@ pub async fn add_magnet(
     magnet: &str,
     opts: &RemoteAdd<'_>,
 ) -> RemoteOutcome {
+    if let Some(why) = refusal_for(url) {
+        return RemoteOutcome::Refused(why);
+    }
     let body = serde_json::json!({
         "magnet_uri": magnet,
         "category": opts.category,
@@ -565,17 +994,24 @@ pub async fn remote_progress(
     info_hash: &str,
     engine: &str,
 ) -> Result<Option<f64>, String> {
+    if let Some(why) = refusal_for(url) {
+        return Err(why);
+    }
     let base = url.trim_end_matches('/');
     let engines: Vec<String> = if engine.is_empty() {
-        let list: serde_json::Value = client()
-            .get(format!("{base}/api/engines"))
-            .header("X-API-Key", api_key)
-            .send()
-            .await
-            .map_err(|_| "the node is unreachable".to_string())?
-            .json()
-            .await
-            .map_err(|_| "the node's engine list did not parse".to_string())?;
+        let list: serde_json::Value = json_of(
+            client(url)
+                .get(format!("{base}/api/engines"))
+                .header("X-API-Key", api_key)
+                .send()
+                .await
+                .map_err(|_| "the node is unreachable".to_string())?,
+        )
+        .await
+        .map_err(|e| match e {
+            NodeBodyError::TooLarge(m) => NodeBodyError::message(m),
+            NodeBodyError::Unreadable => "the node's engine list did not parse".to_string(),
+        })?;
         list.as_array()
             .map(|a| {
                 a.iter()
@@ -590,7 +1026,7 @@ pub async fn remote_progress(
     let mut best: Option<f64> = None;
     let mut answered = false;
     for e in &engines {
-        let res = client()
+        let res = client(url)
             .get(format!(
                 "{base}/api/engines/{e}/page?limit=1&search={info_hash}"
             ))
@@ -601,7 +1037,7 @@ pub async fn remote_progress(
         if !res.status().is_success() {
             continue;
         }
-        let Ok(body) = res.json::<serde_json::Value>().await else {
+        let Ok(body) = json_of(res).await else {
             continue;
         };
         answered = true;
@@ -706,11 +1142,11 @@ pub async fn prove_pieces(
     pieces: &[u32],
     nonce: &[u8],
 ) -> Result<std::collections::HashMap<u32, ProofPiece>, String> {
+    if let Some(why) = refusal_for(url) {
+        return Err(why);
+    }
     let base = url.trim_end_matches('/');
-    let client = reqwest::Client::builder()
-        .timeout(PROOF_TIMEOUT)
-        .build()
-        .unwrap_or_default();
+    let client = client_with(url, PROOF_TIMEOUT);
     let body = serde_json::json!({
         "nonce": proof_hex(nonce),
         "pieces": pieces,
@@ -743,10 +1179,10 @@ pub async fn prove_pieces(
             status.as_u16()
         ));
     }
-    let v: serde_json::Value = res
-        .json()
-        .await
-        .map_err(|_| "the node's proof did not parse".to_string())?;
+    let v: serde_json::Value = json_of(res).await.map_err(|e| match e {
+        NodeBodyError::TooLarge(m) => NodeBodyError::message(m),
+        NodeBodyError::Unreadable => "the node's proof did not parse".to_string(),
+    })?;
     let Some(rows) = v.get("pieces").and_then(|p| p.as_array()) else {
         return Err("the node's proof has no pieces".into());
     };
@@ -831,8 +1267,11 @@ pub fn take_pending_key(presented: &str) -> Option<String> {
 /// Controller side: rotate a node's key. Returns the new key, already the
 /// only one the node accepts.
 pub async fn rotate_key(url: &str, old_key: &str) -> Result<String, String> {
+    if let Some(why) = refusal_for(url) {
+        return Err(why);
+    }
     let base = url.trim_end_matches('/');
-    let res = client()
+    let res = client(url)
         .post(format!("{base}/api/auth/api-key/rotate"))
         .header("X-API-Key", old_key)
         .send()
@@ -846,10 +1285,10 @@ pub async fn rotate_key(url: &str, old_key: &str) -> Result<String, String> {
         404 | 405 => return Err("the node is too old to rotate its key (needs 4.4)".into()),
         s => return Err(format!("the node refused the rotation: HTTP {s}")),
     }
-    let v: serde_json::Value = res
-        .json()
-        .await
-        .map_err(|_| "the node's answer did not parse".to_string())?;
+    let v: serde_json::Value = json_of(res).await.map_err(|e| match e {
+        NodeBodyError::TooLarge(m) => NodeBodyError::message(m),
+        NodeBodyError::Unreadable => "the node's answer did not parse".to_string(),
+    })?;
     let new_key = v
         .get("pending_key")
         .and_then(|k| k.as_str())
@@ -858,7 +1297,7 @@ pub async fn rotate_key(url: &str, old_key: &str) -> Result<String, String> {
     if new_key.len() < 16 {
         return Err("the node answered no usable key".into());
     }
-    let res = client()
+    let res = client(url)
         .post(format!("{base}/api/auth/api-key/confirm"))
         .header("X-API-Key", &new_key)
         .send()
@@ -887,9 +1326,12 @@ pub async fn fetch_metainfo(
     info_hash: &str,
     from_engine: &str,
 ) -> Result<(Vec<u8>, u16), String> {
+    if let Some(why) = refusal_for(url) {
+        return Err(why);
+    }
     let base = url.trim_end_matches('/');
 
-    let res = client()
+    let res = client(url)
         .get(format!(
             "{base}/api/torrents/{info_hash}/torrent?transfer=standard"
         ))
@@ -904,25 +1346,24 @@ pub async fn fetch_metainfo(
             res.status().as_u16()
         ));
     }
-    let blob = res
-        .bytes()
-        .await
-        .map_err(|_| "the .torrent could not be read".to_string())?
-        .to_vec();
+    let blob = body_of(res, MAX_NODE_METAINFO).await.map_err(|e| match e {
+        NodeBodyError::TooLarge(m) => NodeBodyError::message(m),
+        NodeBodyError::Unreadable => "the .torrent could not be read".to_string(),
+    })?;
 
     // Which port to dial. Read from the node rather than assumed: an engine on
     // its own tunnel listens where its own session says, and guessing 16372
     // would point at a different engine or at nothing.
-    let res = client()
+    let res = client(url)
         .get(format!("{base}/api/engines"))
         .header("X-API-Key", api_key)
         .send()
         .await
         .map_err(|_| "the node stopped answering".to_string())?;
-    let list: serde_json::Value = res
-        .json()
-        .await
-        .map_err(|_| "the node's engine list did not parse".to_string())?;
+    let list: serde_json::Value = json_of(res).await.map_err(|e| match e {
+        NodeBodyError::TooLarge(m) => NodeBodyError::message(m),
+        NodeBodyError::Unreadable => "the node's engine list did not parse".to_string(),
+    })?;
     if list.as_array().into_iter().flatten().any(|e| {
         e["id"] == from_engine
             && (e["network"] == "i2p"
@@ -943,6 +1384,10 @@ pub async fn fetch_metainfo(
     }
     Ok((blob, port as u16))
 }
+
+#[cfg(test)]
+#[path = "nodes_tls_tests.rs"]
+pub(crate) mod tls_tests;
 
 #[cfg(test)]
 mod relay_tests {
@@ -1204,6 +1649,216 @@ mod relay_tests {
         let h = probe(&node.url, "key").await;
         assert!(!h.online);
         assert_eq!(h.error, "reponse non-Hydra");
+    }
+
+    /// A node that redirects to ANOTHER host is not followed: the key sits in
+    /// a header the HTTP client would otherwise carry across, and the other
+    /// host never sees it.
+    #[tokio::test]
+    async fn a_redirect_to_another_host_is_not_followed_and_the_key_stays_home() {
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let seen_b = seen.clone();
+        let other = fake_node(
+            Router::new().fallback(move |headers: axum::http::HeaderMap| {
+                let seen = seen_b.clone();
+                async move {
+                    if let Some(k) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+                        seen.lock().unwrap().push(k.to_string());
+                    }
+                    axum::Json(
+                        serde_json::json!({"version": "9.9.9", "hoard": {"total_torrents": 1}}),
+                    )
+                }
+            }),
+        )
+        .await;
+        // Same machine, spelled differently: another host as far as a
+        // redirect is concerned.
+        let target = other.url.replace("127.0.0.1", "localhost");
+        let app = Router::new().fallback(move || {
+            let target = target.clone();
+            async move { axum::response::Redirect::temporary(&format!("{target}/api/status")) }
+        });
+        let node = fake_node(app).await;
+        let h = probe(&node.url, "secret-node-key").await;
+        assert!(!h.online, "a cross-host redirect is not an answer: {h:?}");
+        assert_eq!(h.error, "HTTP 307");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "the key reached the other host: {:?}",
+            seen.lock().unwrap()
+        );
+    }
+
+    /// A redirect that stays on the node (another path) is still followed.
+    #[tokio::test]
+    async fn a_redirect_on_the_same_host_is_followed() {
+        let app = Router::new()
+            .route(
+                "/api/status",
+                get(|| async { axum::response::Redirect::temporary("/moved/status") }),
+            )
+            .route(
+                "/moved/status",
+                get(|| async {
+                    axum::Json(
+                        serde_json::json!({"version": "4.30.0", "hoard": {"total_torrents": 3}}),
+                    )
+                }),
+            );
+        let node = fake_node(app).await;
+        let h = probe(&node.url, "key").await;
+        assert!(h.online, "{h:?}");
+        assert_eq!(h.version, "4.30.0");
+    }
+
+    /// A status answer past the cap is refused with a reason, not held whole.
+    #[tokio::test]
+    async fn a_status_answer_past_the_cap_is_an_error_not_an_allocation() {
+        let big = "a".repeat(16 * 1024 * 1024 + 1);
+        let app = Router::new().route(
+            "/api/status",
+            get(move || {
+                let big = big.clone();
+                async move { axum::Json(serde_json::json!({"version": "4.30.0", "pad": big})) }
+            }),
+        );
+        let node = fake_node(app).await;
+        let h = probe(&node.url, "key").await;
+        assert!(!h.online, "an answer past the cap is not read: {h:?}");
+        assert_eq!(h.error, "reponse trop grosse");
+    }
+
+    /// A relayed answer is held to its cap, and the refusal says so; one
+    /// within the cap comes back whole.
+    #[tokio::test]
+    async fn a_relayed_answer_past_its_cap_is_refused_with_a_reason() {
+        let app = Router::new().route("/api/big", get(|| async { "x".repeat(2048) }));
+        let node = fake_node(app).await;
+        let ok = forward_within(
+            &node.url,
+            "k",
+            reqwest::Method::GET,
+            "/api/big",
+            vec![],
+            4096,
+        )
+        .await
+        .expect("within the cap");
+        assert_eq!(ok.1.len(), 2048);
+        let err = forward_within(
+            &node.url,
+            "k",
+            reqwest::Method::GET,
+            "/api/big",
+            vec![],
+            1024,
+        )
+        .await
+        .expect_err("past the cap");
+        assert!(err.contains("larger than"), "{err}");
+    }
+
+    /// A node over cleartext http:// to a host outside loopback and the
+    /// managed WireGuard networks is reported; https, loopback and a managed
+    /// network are not.
+    #[test]
+    fn cleartext_nodes_are_reported_unless_loopback_https_or_in_a_managed_network() {
+        use typhon_engine::peer::proxy_protocol::Cidr;
+        let n = |name: &str, url: &str| (name.to_string(), url.to_string());
+        let nodes = vec![
+            n("lan", "http://192.0.2.10:8199"),
+            n("named", "http://box.example:8199"),
+            n("tls", "https://192.0.2.11:8199"),
+            n("local", "http://127.0.0.1:8199"),
+            n("local6", "http://[::1]:8199"),
+            n("localname", "http://localhost:8199"),
+            n("wg", "http://198.51.100.7:8199"),
+            n("wg6", "http://[2001:db8::7]:8199"),
+            n("junk", "not a url"),
+        ];
+        let managed = vec![
+            Cidr::parse("198.51.100.2/24").unwrap(),
+            Cidr::parse("2001:db8::2/64").unwrap(),
+        ];
+        let names: Vec<String> = cleartext_nodes(&nodes, &managed)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, vec!["lan", "named"]);
+        // With no managed network, the WireGuard-side ones are reported too.
+        assert_eq!(cleartext_nodes(&nodes, &[]).len(), 4);
+    }
+
+    /// A node over cleartext http:// outside loopback and the managed
+    /// WireGuard networks is refused, with what to do; https, loopback and a
+    /// managed network are not.
+    #[test]
+    fn cleartext_refusal_names_the_fix_and_spares_https_loopback_and_wireguard() {
+        use typhon_engine::peer::proxy_protocol::Cidr;
+        let managed = vec![Cidr::parse("198.51.100.2/24").unwrap()];
+        for url in ["http://192.0.2.10:8199", "http://box.example:8199"] {
+            let why = cleartext_refusal(url, &managed).unwrap_or_default();
+            assert!(
+                why.contains("https") && why.contains("WireGuard"),
+                "{url}: {why}"
+            );
+        }
+        for url in [
+            "https://192.0.2.11:8199",
+            "http://127.0.0.1:8199",
+            "http://[::1]:8199",
+            "http://localhost:8199",
+            "http://198.51.100.7:8199",
+            // The IPv6 form of the same addresses: the same answer.
+            "http://[::ffff:127.0.0.1]:8199",
+            "http://[::ffff:198.51.100.7]:8199",
+        ] {
+            assert!(cleartext_refusal(url, &managed).is_none(), "{url}");
+        }
+    }
+
+    /// Every call to a node says the refusal instead of reaching for the
+    /// network: no key, token or .torrent is sent, and no answer is read.
+    #[tokio::test]
+    async fn no_call_reaches_a_node_declared_over_cleartext_http() {
+        let url = "http://192.0.2.50:8199";
+        let key = "k";
+        let h = probe(url, key).await;
+        assert!(!h.online && h.error.contains("cleartext"), "{}", h.error);
+        let e = forward(url, key, reqwest::Method::GET, "/api/status", Vec::new())
+            .await
+            .unwrap_err();
+        assert!(e.contains("cleartext"), "{e}");
+        let e = remote_progress(url, key, "ab", "").await.unwrap_err();
+        assert!(e.contains("cleartext"), "{e}");
+        let e = rotate_key(url, key).await.unwrap_err();
+        assert!(e.contains("cleartext"), "{e}");
+        let e = fetch_metainfo(url, key, "ab", "").await.unwrap_err();
+        assert!(e.contains("cleartext"), "{e}");
+        let e = prove_pieces(url, key, "ab", &[0], b"n").await.unwrap_err();
+        assert!(e.contains("cleartext"), "{e}");
+        let e = handoff(url, key, "ab", vec![1], "from", "", "")
+            .await
+            .unwrap_err();
+        assert!(e.contains("cleartext"), "{e}");
+        let opts = RemoteAdd {
+            category: "",
+            engine: "",
+            paused: false,
+            seed_mode: false,
+            seed_only: false,
+            tags: "",
+            save_path: "",
+        };
+        match add_magnet(url, key, "magnet:?xt=urn:btih:ab", &opts).await {
+            RemoteOutcome::Refused(why) => assert!(why.contains("cleartext"), "{why}"),
+            _ => panic!("a magnet was sent over cleartext"),
+        }
+        match add_torrent(url, key, vec![1, 2, 3], "x", &opts).await {
+            RemoteOutcome::Refused(why) => assert!(why.contains("cleartext"), "{why}"),
+            _ => panic!("a torrent was sent over cleartext"),
+        }
     }
 
     /// The node's own engine list wins over the shape of /api/status, and it

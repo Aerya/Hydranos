@@ -20,6 +20,14 @@
 # The controller's Nodes page prints that command with the hash of the script it
 # serves, so a script altered on the way is refused before it runs.
 #
+# The node answers over https with a certificate it makes for itself (openssl is
+# needed): a key readable by its owner alone, valid for CERT_DAYS days, in
+# <config folder>/tls. The script prints the SHA-256 fingerprint of that
+# certificate and registers it with the node: the controller then calls the node
+# with that certificate and no other. When --register-to is plain http://, the
+# fingerprint travels in clear: compare the one printed here with the one the
+# Nodes page shows for the node. An https:// controller address avoids the doubt.
+#
 # Three ways to install, picked in this order unless --user forces the last:
 #   docker  docker is on the PATH: a container, config in --dir (/opt/hydranos)
 #   system  root without docker: /usr/local/bin and a system unit
@@ -33,11 +41,23 @@
 #                   daemon may read or write, or which capabilities it has
 #   --listen ADDR   the address the node's API binds to (default 0.0.0.0, every
 #                   interface); the controller must be able to reach it
+#   --force         install a release OLDER than the one installed (the way back
+#                   after a bad release); refused without it
 #
-# A new system install runs the daemon as a `hydranos` account. One that already
-# runs as root stays root unless:
-#   --drop-root     move it to that account (system mode). Download folders
-#                   outside --dir then have to be made writable by it
+# A new system install runs the daemon as a `hydranos` account, in a sandbox:
+# no new privileges, a read-only system (ProtectSystem=strict) with write access
+# to --dir only, no access to /home, a private /tmp, and only the capabilities it
+# uses (NET_ADMIN for managed WireGuard, NET_BIND_SERVICE for a port below 1024).
+#   --rw-path DIR   let the daemon write in DIR as well, e.g. a download folder
+#                   outside --dir (repeatable; DIR must exist). Later, the same
+#                   in a drop-in: ReadWritePaths= under `systemctl edit hydranos`
+# An install that already exists is not changed silently: one that runs as root
+# stays root, and one that has no sandbox keeps its unit as it is, unless:
+#   --migrate-user  move it to the `hydranos` account (system mode), after
+#                   checking that the account can reach its data. Download
+#                   folders outside --dir then have to be made writable by it.
+#                   Nothing else changes: no sandbox is added (--harden does,
+#                   lightly). --drop-root is the older name of this option.
 set -eu
 
 REGISTER_TO=""
@@ -52,7 +72,12 @@ IMAGE=""
 MODE=""
 HARDEN=0
 DROP_ROOT=0
+FORCE=0
+RW_PATHS=""
 LISTEN="0.0.0.0"
+# How long the node's own certificate is valid: ten years. A certificate that
+# expires is a node the controller can no longer reach until it is pinned again.
+CERT_DAYS=3650
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -66,7 +91,9 @@ while [ $# -gt 0 ]; do
         --image)       IMAGE="$2";       shift 2 ;;
         --user)        MODE="user";      shift ;;
         --harden)      HARDEN=1;         shift ;;
-        --drop-root)   DROP_ROOT=1;      shift ;;
+        --drop-root|--migrate-user) DROP_ROOT=1; shift ;;
+        --rw-path)     RW_PATHS="$RW_PATHS $2"; shift 2 ;;
+        --force)       FORCE=1;          shift ;;
         --listen)      LISTEN="$2";      shift 2 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
@@ -114,8 +141,9 @@ case "$MODE" in
 esac
 CONFIG="$CFG_DIR/default.toml"
 
-# --harden: lines added at the end of the unit's [Service] section. Only what
-# costs a torrent client nothing. Left out on purpose, because they break paths
+# --harden: lines added at the end of the unit's [Service] section of an install
+# that already exists (a NEW system install gets the stricter sandbox below).
+# Only what costs a torrent client nothing. Left out on purpose, because they break paths
 # or privileges the operator chose: ProtectHome, ProtectSystem (the downloads
 # and the config live wherever --dir and the config say), an empty
 # CapabilityBoundingSet (managed WireGuard needs NET_ADMIN), ProtectKernelTunables
@@ -149,7 +177,11 @@ case "$LISTEN" in
     *) HEALTH_HOST=$(url_host "$LISTEN"); LISTEN_SPECIFIC="$LISTEN" ;;
 esac
 
-if [ "$MODE" = "system" ] && [ "$(id -u)" -ne 0 ]; then
+# HYDRANOS_PLAN=1 (tests): say what would be decided, then stop before anything
+# is written, downloaded or needs root. HYDRANOS_PLAN_MODE picks the mode.
+PLAN="${HYDRANOS_PLAN:-}"
+[ -z "$PLAN" ] || MODE="${HYDRANOS_PLAN_MODE:-$MODE}"
+if [ "$MODE" = "system" ] && [ "$(id -u)" -ne 0 ] && [ -z "$PLAN" ]; then
     echo "the system install needs root: rerun with sudo, or pass --user" >&2
     exit 1
 fi
@@ -161,10 +193,21 @@ fi
 # names an account keeps it, and one that runs as root stays root unless
 # --drop-root asks: its download folders are owned by root, and the account
 # could not write them.
-UNIT_FILE=/etc/systemd/system/hydranos.service
+UNIT_FILE="${HYDRANOS_UNIT_FILE:-/etc/systemd/system/hydranos.service}"
 RUN_AS=root
 TAKE_OWNERSHIP=0
+NEW_INSTALL=0
+# The sandbox a NEW system install gets; an unit that carries this mark keeps it
+# on every re-run, and a unit that does not is never given it behind its owner's back.
+SANDBOX_MARK="# hydranos-sandbox: strict"
+STRICT=0
 if [ "$MODE" = "system" ] && command -v systemctl >/dev/null 2>&1; then
+    if [ ! -f "$UNIT_FILE" ]; then
+        NEW_INSTALL=1
+        STRICT=1
+    elif grep -qxF "$SANDBOX_MARK" "$UNIT_FILE" 2>/dev/null; then
+        STRICT=1
+    fi
     if [ ! -f "$UNIT_FILE" ] || [ "$DROP_ROOT" = 1 ]; then
         RUN_AS=hydranos
     else
@@ -200,6 +243,96 @@ if [ "$RUN_AS" != root ]; then
     fi
 fi
 
+# --migrate-user: the account must be able to reach the data the daemon already
+# has. What is under --dir is handed over; anything else must already be its.
+if [ "$MODE" = "system" ] && [ "$DROP_ROOT" = 1 ] && [ "$NEW_INSTALL" = 0 ] && [ -f "$CONFIG" ]; then
+    cfg_data=$(sed -n 's/^data_dir[[:space:]]*=[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$CONFIG" | head -1)
+    if [ -n "$cfg_data" ]; then
+        real_cfg=$(readlink -m "$CFG_DIR"); real_data=$(readlink -m "$cfg_data")
+        case "$real_data/" in
+            "$real_cfg"/*) ;;
+            *)
+                if id "$RUN_AS" >/dev/null 2>&1 && command -v runuser >/dev/null 2>&1; then
+                    runuser -u "$RUN_AS" -- test -w "$real_data" || {
+                        echo "$RUN_AS cannot write $real_data (the data_dir of $CONFIG, outside $CFG_DIR): make it writable by that account first (chown -R $RUN_AS: $real_data), then rerun. Nothing was changed" >&2
+                        exit 1
+                    }
+                else
+                    echo "the data_dir of $CONFIG ($real_data) is outside $CFG_DIR, so it would stay root's and $RUN_AS could not write it: chown it to $RUN_AS once the account exists, or keep the data under $CFG_DIR, then rerun. Nothing was changed" >&2
+                    exit 1
+                fi
+                ;;
+        esac
+    fi
+fi
+
+# The sandbox of a new install: the system read-only, writes only where the
+# daemon keeps its config, data and log (and the folders --rw-path names).
+SANDBOX_STRICT=""
+if [ "$STRICT" = 1 ] && [ "$RUN_AS" != root ]; then
+    rw="$CFG_DIR"
+    for d in $RW_PATHS; do
+        [ -d "$d" ] || { echo "--rw-path $d: no such folder" >&2; exit 2; }
+        case " $rw " in *" $d "*) ;; *) rw="$rw $d" ;; esac
+    done
+    # A re-run keeps the folders the unit already lets the daemon write: a
+    # re-enrolment or an update that does not repeat --rw-path must not turn a
+    # download folder read-only behind its owner's back.
+    if [ "$NEW_INSTALL" = 0 ] && [ -f "$UNIT_FILE" ]; then
+        for d in $(sed -n 's/^ReadWritePaths=//p' "$UNIT_FILE" | head -1); do
+            case " $rw " in
+                *" $d "*) ;;
+                *)
+                    rw="$rw $d"
+                    RW_PATHS="$RW_PATHS $d"
+                    echo "==> kept from the unit: the daemon can still write $d" >&2
+                    ;;
+            esac
+        done
+    fi
+    # Under /home a ProtectHome=yes would hide the folder itself. A folder is
+    # judged by where it really is: a link to /home is under /home.
+    real_paths="$(readlink -m "$CFG_DIR")"
+    for d in $RW_PATHS; do real_paths="$real_paths $(readlink -m "$d")"; done
+    case "$real_paths" in
+        /home/*|/root*|/run/user/*|*" /home/"*|*" /root"*) home_mode=read-only ;;
+        *) home_mode=yes ;;
+    esac
+    SANDBOX_STRICT="
+$SANDBOX_MARK
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=$rw
+ProtectHome=$home_mode
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE"
+    SANDBOX_SYSTEM="$SANDBOX_STRICT"
+    if [ "$NEW_INSTALL" = 1 ]; then
+        echo "==> new install: the daemon runs as $RUN_AS in a sandbox that can write only $rw" >&2
+        echo "==> a download folder elsewhere needs --rw-path <folder>, or ReadWritePaths= in a systemd drop-in" >&2
+    fi
+elif [ "$MODE" = "system" ] && [ "$NEW_INSTALL" = 0 ] && [ -z "$SANDBOX_SYSTEM" ]; then
+    echo "==> this install keeps its unit's sandboxing as it is (none added); --harden adds a light set" >&2
+fi
+
+if [ -n "$PLAN" ]; then
+    sandbox=none
+    [ -z "$SANDBOX_SYSTEM" ] || sandbox=light
+    [ -z "$SANDBOX_STRICT" ] || sandbox=strict
+    echo "plan: mode=$MODE new=$NEW_INSTALL run_as=$RUN_AS sandbox=$sandbox take_ownership=$TAKE_OWNERSHIP"
+    printf '%s\n' "$SANDBOX_SYSTEM"
+    exit 0
+fi
+
 # The address the CONTROLLER will use to reach this node. Taken from the route
 # to the controller itself rather than from `hostname -I`: a machine with a
 # tunnel and a LAN link has several addresses, and only one of them is the one
@@ -214,6 +347,46 @@ SELF_IP=$(ip route get "$(getent hosts "$controller_host" | awk '{print $1; exit
 SELF_URL_HOST=$(url_host "$SELF_IP")
 
 API_KEY=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+
+# Version of the hydranos installed at $BIN, asked of the binary itself, and
+# only if nobody but root and this account could have written it.
+installed_version() {
+    [ -x "$BIN" ] || return 0
+    owner=$(stat -c %u "$BIN" 2>/dev/null) || return 0
+    perm=$(stat -c %a "$BIN" 2>/dev/null) || return 0
+    case "$owner" in 0|"$(id -u)") ;; *) return 0 ;; esac
+    case "${perm#"${perm%??}"}" in *[2367]*) return 0 ;; esac
+    "$BIN" --version 2>/dev/null | awk 'NR==1 {print $2}'
+}
+
+# version_lt A B: A is an older release than B (dotted numbers, a -suffix
+# comes before the release it precedes).
+version_lt() {
+    awk -v a="$1" -v b="$2" 'function parse(v, o,   n, p, i) {
+        sub(/^v/, "", v); o["pre"] = ""
+        if (index(v, "-")) { o["pre"] = substr(v, index(v, "-") + 1); v = substr(v, 1, index(v, "-") - 1) }
+        n = split(v, p, "."); o["n"] = n; for (i = 1; i <= n; i++) o[i] = p[i] + 0
+    }
+    BEGIN {
+        parse(a, x); parse(b, y); m = (x["n"] > y["n"]) ? x["n"] : y["n"]
+        for (i = 1; i <= m; i++) { xi = (i in x) ? x[i] : 0; yi = (i in y) ? y[i] : 0
+            if (xi < yi) exit 0; if (xi > yi) exit 1 }
+        if (x["pre"] != "" && y["pre"] == "") exit 0
+        exit 1 }'
+}
+
+# A release older than the installed one is refused unless --force: the
+# version comes from the controller's /health, which nothing authenticates, and
+# an old release is a genuine archive with a valid checksum.
+refuse_rollback() {
+    [ "$FORCE" != 1 ] || return 0
+    have=$(installed_version)
+    [ -n "$have" ] || return 0
+    if version_lt "$1" "$have"; then
+        echo "$1 is older than the installed $have -- refusing to go back. To return to it on purpose (after a bad release), rerun with --force" >&2
+        return 1
+    fi
+}
 
 # The node runs the controller's version, not whatever :latest is today: a
 # re-run months later must not upgrade one node of the fleet behind the
@@ -233,6 +406,11 @@ if [ -n "$VER" ]; then
         exit 1
     fi
 fi
+
+command -v openssl >/dev/null 2>&1 || {
+    echo "openssl is needed to give the node an https certificate: install it (e.g. apt install openssl), then run the command again. Nothing was changed" >&2
+    exit 1
+}
 
 echo "==> node   : $NAME"
 echo "==> address: $SELF_URL_HOST:$PORT"
@@ -260,6 +438,45 @@ if [ -n "$AS" ] && { [ -e "$CONFIG" ] || [ -L "$CONFIG" ]; }; then
     fi
 fi
 $AS mkdir -p "$CFG_DIR" "$DATA_DIR"
+
+# The node's certificate. A config that already names one (tls_cert) keeps it;
+# otherwise a self-signed one is made once and kept across re-runs, its key
+# readable by the owner alone. No silent fall back to http: without a
+# certificate the script stops.
+TLS_DIR="$CFG_DIR/tls"
+if [ "$MODE" = "docker" ]; then TLS_DIR_IN="/configs/tls"; else TLS_DIR_IN="$TLS_DIR"; fi
+CERT_FILE="$TLS_DIR/cert.pem"
+TLS_IN_CONFIG=0
+if [ -f "$CONFIG" ]; then
+    cfg_cert=$($AS sed -n 's/^tls_cert[[:space:]]*=[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$CONFIG" | head -1)
+    if [ -n "$cfg_cert" ]; then
+        TLS_IN_CONFIG=1
+        # In a container the config names the path as the container sees it.
+        if [ "$MODE" = "docker" ]; then cfg_cert="$CFG_DIR/${cfg_cert#/configs/}"; fi
+        CERT_FILE="$cfg_cert"
+    fi
+fi
+if [ "$TLS_IN_CONFIG" = 0 ] && ! { $AS test -s "$TLS_DIR/cert.pem" && $AS test -s "$TLS_DIR/key.pem"; }; then
+    echo "==> making the node's certificate (valid $CERT_DAYS days)"
+    # shellcheck disable=SC2016  # $1 and $2 belong to the inner shell
+    $AS sh -c 'umask 077; mkdir -p "$1"
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+            -keyout "$1/key.pem" -out "$1/cert.pem" -days "$2" -subj "/CN=hydranos-node" >/dev/null 2>&1' \
+        sh "$TLS_DIR" "$CERT_DAYS" || {
+        echo "openssl could not make the node's certificate: nothing was registered. Fix openssl, or set tls_cert and tls_key in $CONFIG, then run the command again" >&2
+        exit 1
+    }
+    $AS chmod 600 "$TLS_DIR/key.pem"
+fi
+# SHA-256 of the DER certificate: what the controller pins, and what a browser
+# or `openssl x509 -fingerprint -sha256` shows.
+FINGERPRINT=$($AS openssl x509 -in "$CERT_FILE" -outform DER 2>/dev/null | openssl dgst -sha256 -r 2>/dev/null | cut -d' ' -f1 | tr 'A-F' 'a-f') || FINGERPRINT=""
+printf '%s\n' "$FINGERPRINT" | grep -Eq '^[0-9a-f]{64}$' || {
+    echo "could not read the fingerprint of the certificate $CERT_FILE: nothing was registered" >&2
+    exit 1
+}
+echo "==> certificate fingerprint (SHA-256): $FINGERPRINT"
+
 if ! $AS test -f "$CONFIG"; then
     # Created owner-only rather than chmod-ed afterwards: the key in here is the
     # node's whole authority, and it must never sit readable by other accounts,
@@ -273,6 +490,8 @@ api_port = $PORT
 api_key = "$API_KEY"
 data_dir = "$CONFIG_DATA_DIR"
 enrolled = true
+tls_cert = "$TLS_DIR_IN/cert.pem"
+tls_key = "$TLS_DIR_IN/key.pem"
 
 [race]
 listen_port = 16371
@@ -307,6 +526,20 @@ else
         $AS chmod --reference="$CONFIG" "$CONFIG.new" 2>/dev/null || true
         $AS mv "$CONFIG.new" "$CONFIG"
     fi
+    # An install made before nodes spoke https: its API starts answering https
+    # with the certificate above, once the unit or container is restarted below.
+    if [ "$TLS_IN_CONFIG" = 0 ]; then
+        # shellcheck disable=SC2016  # $1, $2 and $3 belong to the inner shell
+        $AS sh -c 'set -e; umask 077
+        if grep -q "^\[daemon\]" "$1"; then
+            awk -v c="tls_cert = \"$2/cert.pem\"" -v k="tls_key = \"$2/key.pem\"" "{print} /^\[daemon\]/ && !d {print c; print k; d=1}" "$1" > "$1.new"
+        else
+            { cat "$1"; printf "\n[daemon]\ntls_cert = \"%s/cert.pem\"\ntls_key = \"%s/key.pem\"\n" "$2" "$2"; } > "$1.new"
+        fi' sh "$CONFIG" "$TLS_DIR_IN"
+        $AS chown --reference="$CONFIG" "$CONFIG.new" 2>/dev/null || true
+        $AS chmod --reference="$CONFIG" "$CONFIG.new" 2>/dev/null || true
+        $AS mv "$CONFIG.new" "$CONFIG"
+    fi
 fi
 # Every mode, an older config included: the system and docker installs used to
 # leave it at the umask's 0644.
@@ -329,6 +562,7 @@ fetch_binary() {
     # 404 from the day it was written. The tag comes from the API first.
     [ -n "$VER" ] || VER="$(curl -fsSL https://api.github.com/repos/Aerya/Hydranos/releases/latest | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)"
     [ -n "$VER" ] || { echo "could not resolve the latest release tag" >&2; exit 1; }
+    refuse_rollback "$VER" || exit 1
     # HYDRANOS_RELEASE_BASE points at a mirror of the release downloads.
     URL="${HYDRANOS_RELEASE_BASE:-https://github.com/Aerya/Hydranos/releases/download}/$VER/hydranos-$VER-linux-$ARCH.tar.gz"
     echo "==> fetching $URL" >&2
@@ -434,7 +668,7 @@ AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE"
     new_bin=$(fetch_binary)
     place_binary "$new_bin"
     if command -v systemctl >/dev/null 2>&1; then
-        cat > /etc/systemd/system/hydranos.service <<UNIT
+        cat > "$UNIT_FILE" <<UNIT
 [Unit]
 Description=Hydranos torrent daemon
 After=network-online.target
@@ -564,24 +798,47 @@ i=0
 while [ $i -lt 60 ]; do
     # The port opens while the catalogue still loads, and /health then says
     # "starting": the controller would be handed a node that answers 503.
-    h=$(curl -fsS -m 2 "http://$HEALTH_HOST:$PORT/health" 2>/dev/null) && \
+    # -k: the node's own certificate is not signed by anyone this machine
+    # knows; the controller pins it by the fingerprint above.
+    h=$(curl -fsSk -m 2 "https://$HEALTH_HOST:$PORT/health" 2>/dev/null) && \
         ! printf '%s' "$h" | grep -q '"status": *"starting"' && break
     i=$((i + 1)); sleep 1
 done
 [ $i -lt 60 ] || { echo "the node did not come up; look at: $LOGS_HINT" >&2; exit 1; }
 
 echo "==> registering with $REGISTER_TO"
+case "$REGISTER_TO" in
+    https://*) ;;
+    *)
+        echo "!! $REGISTER_TO is plain http://: the fingerprint below travels in clear, and a machine on the path could swap it." >&2
+        echo "!! Once registered, check that the Nodes page shows exactly this fingerprint for $NAME:" >&2
+        echo "!!   $FINGERPRINT" >&2
+        ;;
+esac
 # The body (token and the node's key) goes to curl on stdin, never as an
 # argument: arguments are visible to every local user in the process table.
-if printf '{"token":"%s","name":"%s","url":"http://%s:%s","api_key":"%s"}' \
-        "$TOKEN" "$NAME" "$SELF_URL_HOST" "$PORT" "$API_KEY" |
-   curl -fsS -m 15 -H 'Content-Type: application/json' --data-binary @- \
-     "$REGISTER_TO/api/nodes/register"; then
-    echo ""
-    echo "==> done. The node is in the fleet."
-else
-    echo "" >&2
-    echo "the node is installed and running, but registering failed." >&2
-    echo "add it by hand: url http://$SELF_URL_HOST:$PORT  (the key is in $CONFIG)" >&2
-    exit 1
-fi
+# The answer is kept (not -f): a refusal says why, and the reason is shown.
+REPLY=$(mktemp)
+trap 'rm -f "$REPLY"' EXIT
+CODE=$(printf '{"token":"%s","name":"%s","url":"https://%s:%s","api_key":"%s","fingerprint":"%s"}' \
+        "$TOKEN" "$NAME" "$SELF_URL_HOST" "$PORT" "$API_KEY" "$FINGERPRINT" |
+   curl -sS -m 15 -o "$REPLY" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary @- \
+     "$REGISTER_TO/api/nodes/register") || CODE=000
+case "$CODE" in
+    2??)
+        RECORDED=$(sed -n 's/.*"fingerprint" *: *"\([^"]*\)".*/\1/p' "$REPLY" | head -1)
+        echo ""
+        if [ -n "$RECORDED" ] && [ "$RECORDED" != "$FINGERPRINT" ]; then
+            echo "the controller recorded the fingerprint $RECORDED, not $FINGERPRINT: do not trust this node until they match (remove it on the Nodes page and run the command again)" >&2
+            exit 1
+        fi
+        echo "==> done. The node is in the fleet, pinned to the certificate $FINGERPRINT"
+        ;;
+    *)
+        REASON=$(sed -n 's/.*"error" *: *"\([^"]*\)".*/\1/p' "$REPLY" | head -1)
+        echo "" >&2
+        echo "the node is installed and running, but registering failed (HTTP $CODE): ${REASON:-no reason given}" >&2
+        echo "fix what the reason says, then declare it on the Nodes page (url https://$SELF_URL_HOST:$PORT, certificate fingerprint $FINGERPRINT, the key is in $CONFIG), or run the command again with a new token" >&2
+        exit 1
+        ;;
+esac

@@ -53,6 +53,78 @@ pub struct DhtStats {
     pub routing_table_size: usize,
 }
 
+/// Incoming queries one source IP may make: a burst, then a steady rate. The
+/// replies are the node's own outgoing traffic, so a source that asks faster
+/// is answered with nothing.
+const QUERY_BURST: f64 = 30.0;
+const QUERY_PER_SECOND: f64 = 10.0;
+/// Sources remembered at once. A bucket idle long enough to be full again is
+/// the same as no bucket, so those are dropped first; past that, the source
+/// seen least recently makes room.
+const QUERY_SOURCES_MAX: usize = 4096;
+
+#[derive(Default)]
+struct QueryLimiter {
+    sources: std::collections::HashMap<std::net::IpAddr, (f64, Instant)>,
+}
+
+impl QueryLimiter {
+    fn allow(&mut self, ip: std::net::IpAddr, now: Instant) -> bool {
+        if !self.sources.contains_key(&ip) && self.sources.len() >= QUERY_SOURCES_MAX {
+            let idle = Duration::from_secs_f64(QUERY_BURST / QUERY_PER_SECOND);
+            self.sources.retain(|_, (_, at)| now.duration_since(*at) < idle);
+            if self.sources.len() >= QUERY_SOURCES_MAX {
+                if let Some(oldest) = self.sources.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k) {
+                    self.sources.remove(&oldest);
+                }
+            }
+        }
+        let (tokens, at) = self.sources.entry(ip).or_insert((QUERY_BURST, now));
+        let elapsed = now.saturating_duration_since(*at).as_secs_f64();
+        *tokens = (*tokens + elapsed * QUERY_PER_SECOND).min(QUERY_BURST);
+        *at = now;
+        if *tokens >= 1.0 {
+            *tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Whether an address another node lists (in `nodes` or `values`) may be
+/// queried or kept. Never: port 0, multicast, broadcast, "this network",
+/// the reserved 240/4. An address of the local machine or a private network
+/// only from a node that is on one itself (as the PEX filter does): a public
+/// node cannot name our neighbours, only point us at somewhere to knock.
+/// The BEP 42 tie between a node id and its IP is NOT required: too many
+/// working nodes do not follow it.
+fn listed_addr_is_usable(sender: std::net::IpAddr, listed: &std::net::SocketAddrV4) -> bool {
+    let ip = *listed.ip();
+    let o = ip.octets();
+    if listed.port() == 0
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || o[0] == 0
+        || o[0] >= 240
+    {
+        return false;
+    }
+    let internal = |ip: std::net::Ipv4Addr| {
+        let o = ip.octets();
+        ip.is_loopback()
+            || ip.is_private()
+            || ip.is_link_local()
+            || (o[0] == 100 && (o[1] & 0xc0) == 64)
+    };
+    let sender_internal = match sender.to_canonical() {
+        std::net::IpAddr::V4(v4) => internal(v4),
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+    };
+    sender_internal || !internal(ip)
+}
+
 struct OutstandingRequest {
     done: tokio::sync::oneshot::Sender<anyhow::Result<ResponseOrError>>,
 }
@@ -179,6 +251,10 @@ impl RecursiveRequestCallbacks for RecursiveRequestCallbacksGetPeers {
             Some(token) => token,
             None => return,
         };
+        if resp.id != target_node {
+            trace!("not announcing, {addr} answered as {:?}", resp.id);
+            return;
+        }
         if req.info_hash.distance(&target_node) > self.min_distance_to_announce {
             trace!(
                 "not announcing, {:?} is too far from {:?}",
@@ -221,10 +297,19 @@ impl RecursiveRequestCallbacks for RecursiveRequestCallbacksFindNodes {
         resp: &anyhow::Result<ResponseOrError>,
     ) {
         let mut table = req.dht.routing_table.write();
-        if resp.is_ok() {
-            table.mark_response(&target_node);
-        } else {
-            table.mark_error(&target_node);
+        match resp {
+            // The id it was listed under is the one it answers with, or it is
+            // not that node: one host cannot be many.
+            Ok(ResponseOrError::Response(r)) if r.id != target_node => {
+                trace!("{_addr} answered as {:?}, not {target_node:?}", r.id);
+                table.remove_node(&target_node);
+            }
+            Ok(_) => {
+                table.mark_response(&target_node);
+            }
+            Err(_) => {
+                table.mark_error(&target_node);
+            }
         }
     }
 }
@@ -525,7 +610,7 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
             self.callbacks.on_request_end(self, id, addr, &response);
         }
 
-        let response = match self.dht.request(self.request.clone(), addr).await {
+        let response = match response {
             Ok(ResponseOrError::Response(r)) => r,
             Ok(ResponseOrError::Error(e)) => bail!("error response: {:?}", e),
             Err(e) => {
@@ -536,12 +621,18 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
 
         if let Some(peers) = response.values {
             for peer in peers {
+                if !listed_addr_is_usable(addr.ip(), &peer.addr) {
+                    continue;
+                }
                 self.peer_tx.send(SocketAddr::V4(peer.addr))?;
             }
         }
 
         if let Some(nodes) = response.nodes {
             for node in nodes.nodes {
+                if !listed_addr_is_usable(addr.ip(), &node.addr) {
+                    continue;
+                }
                 let addr = SocketAddr::V4(node.addr);
                 let should_request = self.should_request_node(node.id, addr, depth);
                 trace!(
@@ -665,6 +756,9 @@ pub struct DhtState {
 
     /// Scrapes started in the current minute, for the whole node.
     scrape_budget: parking_lot::Mutex<ScrapeBudget>,
+
+    /// Per source IP, for the queries we are sent.
+    query_limiter: parking_lot::Mutex<QueryLimiter>,
 }
 
 impl DhtState {
@@ -690,6 +784,7 @@ impl DhtState {
             peer_store,
             cancellation_token,
             scrape_budget: Default::default(),
+            query_limiter: Default::default(),
         }
     }
 
@@ -849,6 +944,10 @@ impl DhtState {
             _ => {}
         };
 
+        if !self.query_limiter.lock().allow(addr.ip(), Instant::now()) {
+            trace!("query from {addr} over the per-source limit, not answered");
+            return Ok(());
+        }
         trace!("received query from {addr}: {msg:?}");
 
         match &msg.kind {
@@ -1128,6 +1227,9 @@ impl DhtWorker {
                     futs.push(async move {
                         self.dht.routing_table.write().mark_outgoing_request(&id);
                         match self.dht.request(Request::Ping, addr).await {
+                            Ok(ResponseOrError::Response(r)) if r.id != id => {
+                                self.dht.routing_table.write().remove_node(&id);
+                            },
                             Ok(_) => {
                                 self.dht.routing_table.write().mark_response(&id);
                             },
@@ -1723,6 +1825,278 @@ mod tests {
             })
         };
         (node, scrapes, open)
+    }
+
+    /// A UDP node with one id that answers every query with `listed` other
+    /// ids, all at its own address. Counts the queries it gets.
+    async fn fake_one_host_many_ids(
+        listed: u8,
+    ) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(me) = sock.local_addr().unwrap() else { unreachable!() };
+        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = queries.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, from)) = sock.recv_from(&mut buf).await else { return };
+                let Ok(msg) = bprotocol::deserialize_message::<ByteBufOwned>(&buf[..n]) else {
+                    continue;
+                };
+                counted.fetch_add(1, Ordering::Relaxed);
+                let nodes = (1..=listed)
+                    .map(|i| bprotocol::Node { id: Id20::new([i; 20]), addr: me })
+                    .collect();
+                let resp = bprotocol::Response::<ByteBufOwned> {
+                    id: Id20::new([0xee; 20]),
+                    nodes: Some(bprotocol::CompactNodeInfo { nodes }),
+                    ..Default::default()
+                };
+                let mut out = Vec::new();
+                bprotocol::serialize_message(
+                    &mut out,
+                    msg.transaction_id,
+                    None,
+                    None,
+                    MessageKind::Response(resp),
+                )
+                .unwrap();
+                let _ = sock.send_to(&out, from).await;
+            }
+        });
+        (SocketAddr::V4(me), queries)
+    }
+
+    // A host that lists many ids at its own address, and answers under none
+    // of them, ends up with no node in the routing table.
+    #[tokio::test]
+    async fn a_node_that_answers_under_another_id_is_not_kept() {
+        let (fake, _) = fake_one_host_many_ids(40).await;
+        let node = DhtState::with_config(DhtConfig {
+            listen_addr: Some("127.0.0.1:0".parse().unwrap()),
+            bootstrap_addrs: Some(vec![fake.to_string()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let (len, claimed) = node.with_routing_table(|t| {
+            (t.len(), t.iter().filter(|n| n.id() != Id20::new([0xee; 20])).count())
+        });
+        assert_eq!(claimed, 0, "{claimed} ids the host claimed are in the table (len {len})");
+        node.cancellation_token().cancel();
+    }
+
+    // Each node a reply names is asked once.
+    #[tokio::test]
+    async fn a_listed_node_is_queried_once() {
+        let (listed, hits) = fake_one_host_many_ids(0).await;
+        let (boot, _) = fake_one_host_many_ids(0).await;
+        // `boot` lists nothing; ask `listed` through the recursion directly.
+        let node = DhtState::with_config(DhtConfig {
+            listen_addr: Some("127.0.0.1:0".parse().unwrap()),
+            bootstrap_addrs: Some(vec![boot.to_string()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let (peer_tx, _peer_rx) = unbounded_channel();
+        let (node_tx, _node_rx) = channel(1);
+        let req = RecursiveRequest {
+            max_depth: 1,
+            info_hash: Id20::new([5u8; 20]),
+            useful_nodes_limit: 8,
+            request: Request::FindNode(Id20::new([5u8; 20])),
+            dht: node.clone(),
+            useful_nodes: RwLock::new(vec![]),
+            peer_tx,
+            node_tx,
+            callbacks: RecursiveRequestCallbacksFindNodes {},
+        };
+        let _ = req.request_one(None, listed, 0).await;
+        assert_eq!(hits.load(Ordering::Relaxed), 1, "the node was asked more than once");
+        node.cancellation_token().cancel();
+    }
+
+    /// A UDP node that answers every query with the given `nodes` and `values`.
+    async fn fake_lister(
+        nodes: Vec<(Id20, std::net::SocketAddrV4)>,
+        values: Vec<std::net::SocketAddrV4>,
+    ) -> SocketAddr {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let me = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, from)) = sock.recv_from(&mut buf).await else { return };
+                let Ok(msg) = bprotocol::deserialize_message::<ByteBufOwned>(&buf[..n]) else {
+                    continue;
+                };
+                let resp = bprotocol::Response::<ByteBufOwned> {
+                    id: Id20::new([0xee; 20]),
+                    nodes: Some(bprotocol::CompactNodeInfo {
+                        nodes: nodes.iter().map(|(id, addr)| bprotocol::Node { id: *id, addr: *addr }).collect(),
+                    }),
+                    values: Some(values.iter().map(|addr| bprotocol::CompactPeerInfo { addr: *addr }).collect()),
+                    ..Default::default()
+                };
+                let mut out = Vec::new();
+                bprotocol::serialize_message(
+                    &mut out,
+                    msg.transaction_id,
+                    None,
+                    None,
+                    MessageKind::Response(resp),
+                )
+                .unwrap();
+                let _ = sock.send_to(&out, from).await;
+            }
+        });
+        me
+    }
+
+    fn v4(a: [u8; 4], port: u16) -> std::net::SocketAddrV4 {
+        std::net::SocketAddrV4::new(a.into(), port)
+    }
+
+    // Addresses a node lists that are never a node or a peer: port 0,
+    // multicast, broadcast. They are neither queried nor reported; a usable
+    // one beside them is.
+    #[tokio::test]
+    async fn unusable_listed_addresses_are_neither_queried_nor_reported() {
+        let bad = [
+            v4([198, 51, 100, 1], 0),
+            v4([224, 0, 0, 1], 6881),
+            v4([255, 255, 255, 255], 6881),
+            v4([0, 0, 0, 0], 6881),
+        ];
+        let good = v4([198, 51, 100, 7], 6881);
+        let nodes = bad
+            .iter()
+            .chain([&good])
+            .enumerate()
+            .map(|(i, a)| (Id20::new([i as u8 + 1; 20]), *a))
+            .collect();
+        let values = bad.iter().chain([&good]).copied().collect();
+        let fake = fake_lister(nodes, values).await;
+        // Bootstrapped through the fake: a node with no answering bootstrap
+        // stops its worker at once.
+        let node = DhtState::with_config(DhtConfig {
+            listen_addr: Some("127.0.0.1:0".parse().unwrap()),
+            bootstrap_addrs: Some(vec![fake.to_string()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let (peer_tx, mut peer_rx) = unbounded_channel();
+        let (node_tx, mut node_rx) = channel(16);
+        let req = RecursiveRequest {
+            max_depth: 4,
+            info_hash: Id20::new([5u8; 20]),
+            useful_nodes_limit: 16,
+            request: Request::GetPeers(Id20::new([5u8; 20])),
+            dht: node.clone(),
+            useful_nodes: RwLock::new(vec![]),
+            peer_tx,
+            node_tx,
+            callbacks: RecursiveRequestCallbacksFindNodes {},
+        };
+        let _ = req.request_one(None, fake, 0).await;
+        let mut queued = vec![];
+        while let Ok((_, a, _)) = node_rx.try_recv() {
+            queued.push(a);
+        }
+        let mut peers = vec![];
+        while let Ok(a) = peer_rx.try_recv() {
+            peers.push(a);
+        }
+        assert_eq!(queued, vec![SocketAddr::V4(good)], "nodes queued");
+        assert_eq!(peers, vec![SocketAddr::V4(good)], "peers reported");
+        node.cancellation_token().cancel();
+    }
+
+    // The local machine and private networks are listed to us only by a node
+    // that is on one too.
+    #[test]
+    fn local_and_private_addresses_come_only_from_a_private_sender() {
+        let public: std::net::IpAddr = [198, 51, 100, 9].into();
+        let lan: std::net::IpAddr = [192, 168, 1, 20].into();
+        for a in [
+            [127, 0, 0, 1],
+            [10, 1, 2, 3],
+            [172, 16, 0, 1],
+            [192, 168, 1, 5],
+            [169, 254, 1, 1],
+            [100, 64, 0, 1],
+        ] {
+            assert!(!listed_addr_is_usable(public, &v4(a, 6881)), "{a:?} from a public node");
+            assert!(listed_addr_is_usable(lan, &v4(a, 6881)), "{a:?} from a private node");
+        }
+        assert!(listed_addr_is_usable(public, &v4([198, 51, 100, 7], 6881)));
+        // Whoever sends, these are refused.
+        for a in [[224, 0, 0, 5], [255, 255, 255, 255], [0, 0, 0, 0], [240, 0, 0, 1]] {
+            assert!(!listed_addr_is_usable(lan, &v4(a, 6881)), "{a:?}");
+        }
+        assert!(!listed_addr_is_usable(lan, &v4([198, 51, 100, 7], 0)));
+    }
+
+    fn get_peers_from(tid: u8) -> Message<ByteBufOwned> {
+        Message {
+            transaction_id: ByteBufOwned::from(&[0u8, tid][..]),
+            version: None,
+            ip: None,
+            kind: MessageKind::GetPeersRequest(GetPeersRequest {
+                id: Id20::new([3u8; 20]),
+                info_hash: Id20::new([4u8; 20]),
+                scrape: None,
+            }),
+        }
+    }
+
+    // One source asking in a flood is answered up to its burst, and a second
+    // source is not affected by it.
+    #[tokio::test]
+    async fn a_source_that_floods_queries_is_answered_up_to_its_burst() {
+        let (tx, mut rx) = unbounded_channel();
+        let id = Id20::new([1u8; 20]);
+        let node = Arc::new(DhtState::new_internal(
+            id,
+            tx,
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+            PeerStore::new(id),
+            CancellationToken::new(),
+        ));
+        let flood: SocketAddr = "198.51.100.1:6881".parse().unwrap();
+        for i in 0..200u8 {
+            node.on_received_message(get_peers_from(i), flood).unwrap();
+        }
+        let mut answered = 0;
+        while rx.try_recv().is_ok() {
+            answered += 1;
+        }
+        assert!(answered > 0 && answered <= 40, "answered {answered} of 200");
+
+        let other: SocketAddr = "198.51.100.2:6881".parse().unwrap();
+        node.on_received_message(get_peers_from(1), other).unwrap();
+        assert!(rx.try_recv().is_ok(), "another source was refused");
+    }
+
+    // The limiter forgets sources: it never holds more than its bound, and a
+    // source idle long enough has its full burst again.
+    #[test]
+    fn the_query_limiter_is_bounded_and_refills() {
+        let mut l = QueryLimiter::default();
+        let t0 = Instant::now();
+        for i in 0..(QUERY_SOURCES_MAX as u32 * 2) {
+            assert!(l.allow(std::net::IpAddr::from(i.to_be_bytes()), t0));
+        }
+        assert!(l.sources.len() <= QUERY_SOURCES_MAX, "{} sources", l.sources.len());
+        let ip: std::net::IpAddr = [198, 51, 100, 1].into();
+        let spent = (0..100).filter(|_| l.allow(ip, t0)).count();
+        assert_eq!(spent as f64, QUERY_BURST);
+        assert!(!l.allow(ip, t0));
+        assert!(l.allow(ip, t0 + Duration::from_secs(1)));
     }
 
     async fn settle() {

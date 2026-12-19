@@ -11,17 +11,20 @@ concurrency:
   cancel-in-progress: false
 jobs:
   sync:
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+      upstream: ${{ steps.merge.outputs.upstream }}
+      tree: ${{ steps.merge.outputs.tree }}
     if: github.repository == 'Aerya/Hydranos' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
       contents: write
-      actions: write
       pull-requests: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
       - name: Vérifier la cadence de trois jours
         id: cadence
@@ -37,17 +40,37 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           python3 .github/scripts/sync_upstream.py merge
+          echo "upstream=$(git rev-parse refs/remotes/upstream/main)" >> "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse HEAD^{tree})" >> "$GITHUB_OUTPUT"
+  validate:
+    needs: sync
+    if: needs.sync.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Reproduire la fusion et vérifier son contenu
+        env:
+          UPSTREAM: ${{ needs.sync.outputs.upstream }}
+          TREE: ${{ needs.sync.outputs.tree }}
+        run: |
+          git fetch --no-tags https://github.com/Kheopsian/Hydranos.git "$UPSTREAM"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git merge --no-ff --no-edit -m "Synchroniser les changements du dépôt d’origine" "$UPSTREAM"
+          test "$(git rev-parse HEAD^{tree})" = "$TREE"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, pinned compiler
-        if: steps.merge.outputs.changed == 'true'
         with:
           toolchain: 1.99.1
           components: rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: steps.merge.outputs.changed == 'true'
         with:
           workspaces: typhon-engine
       - name: Vérifier le résultat avant publication
-        if: steps.merge.outputs.changed == 'true'
         env:
           RUSTFLAGS: '--cfg tokio_unstable'
         run: |
@@ -58,8 +81,28 @@ jobs:
           cargo fmt --manifest-path typhon-engine/Cargo.toml -- --check
           cargo test --locked --manifest-path typhon-engine/Cargo.toml --workspace
           for test in web/tests/*.test.js; do node "$test"; done
+  publish:
+    needs: [sync, validate]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Reproduire la fusion et vérifier son contenu
+        env:
+          UPSTREAM: ${{ needs.sync.outputs.upstream }}
+          TREE: ${{ needs.sync.outputs.tree }}
+        run: |
+          git fetch --no-tags https://github.com/Kheopsian/Hydranos.git "$UPSTREAM"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git merge --no-ff --no-edit -m "Synchroniser les changements du dépôt d’origine" "$UPSTREAM"
+          test "$(git rev-parse HEAD^{tree})" = "$TREE"
       - name: Publier la fusion puis lancer la CI et l’image du fork
-        if: steps.merge.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

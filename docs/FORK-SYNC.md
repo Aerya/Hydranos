@@ -26,7 +26,9 @@ Le dépôt doit autoriser la création de PR par GitHub Actions dans "Settings"
 
 Avant de publier une fusion, le workflow exécute les tests Rust et JavaScript,
 le contrôle de formatage et les gardes de versions, de fuites et de références
-épinglées. Un échec laisse `main` intacte. Une mise à jour concurrente de `main`
+épinglées. Les tests disposent uniquement de droits de lecture. La publication
+reproduit la fusion des mêmes commits et vérifie que son contenu correspond
+à celui testé. Un échec laisse `main` intacte. Une mise à jour concurrente de `main`
 fait refuser le push normal, au lieu de l’écraser.
 
 Après publication, le workflow lance explicitement la CI et la construction de
