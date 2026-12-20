@@ -1,4 +1,9 @@
 {
+  "Name, tag, category, tracker…": "Nom, tag, catégorie, tracker…",
+  "Include files": "Inclure les fichiers",
+  "All trackers": "Tous les trackers",
+  "Connection alerts": "Connexion",
+  "Tracker health unavailable.": "État des trackers indisponible.",
   "Action needed": "À corriger",
   "Action needed: {n}": "À corriger : {n}",
   "Action: {n}": "À corriger : {n}",
