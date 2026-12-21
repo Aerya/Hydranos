@@ -1619,8 +1619,8 @@ async fn a_host_nobody_listed_is_refused_by_default() {
     let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
     let text = String::from_utf8_lossy(&body);
     assert!(
-        text.contains("allowed_hosts") && text.contains("rebind.example.com"),
-        "{text}"
+        text.contains(r#"allowed_hosts = [\"rebind.example.com\"]"#),
+        "the refusal gives the line to write, as a list: {text}"
     );
     // No Host at all: as before.
     let req = axum::http::Request::builder()
@@ -1631,6 +1631,35 @@ async fn a_host_nobody_listed_is_refused_by_default() {
         call(&s.state, "10.0.0.7", req).await.status(),
         StatusCode::OK
     );
+}
+
+/// One name written as a string, as the refusal's wording invited, is read
+/// as a list of one: the daemon starts and answers under it.
+#[tokio::test]
+async fn one_allowed_host_written_as_a_string_is_a_list_of_one() {
+    let cfg: Config = toml::from_str("[daemon]\nallowed_hosts = \"Hydra.Example.net\"\n")
+        .expect("a single string is accepted");
+    assert_eq!(
+        cfg.daemon.allowed_hosts,
+        vec!["Hydra.Example.net".to_string()]
+    );
+    let s = state_from(
+        "hosts-one-string",
+        &format!("[daemon]\napi_key = \"{KEY}\"\nallowed_hosts = \"hydra.example.net\"\n"),
+    );
+    assert_eq!(
+        host_status(&s.state, "hydra.example.net", "/health").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        host_status(&s.state, "rebind.example.com", "/health").await,
+        StatusCode::FORBIDDEN
+    );
+    let cfg: Config =
+        toml::from_str("[daemon]\nallowed_hosts = [\"a.example.net\", \"b.example.net\"]\n")
+            .unwrap();
+    assert_eq!(cfg.daemon.allowed_hosts.len(), 2);
+    assert!(toml::from_str::<Config>("[daemon]\nallowed_hosts = 3\n").is_err());
 }
 
 /// The startup screen and the rescue screen answer under the same rule.

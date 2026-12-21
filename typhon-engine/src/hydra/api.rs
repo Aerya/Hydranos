@@ -20146,7 +20146,7 @@ pub(crate) fn host_refused_response(host: &str) -> Response {
         StatusCode::FORBIDDEN,
         Json(serde_json::json!({
             "error": format!(
-                "host not allowed: add \"{host}\" to [daemon] allowed_hosts in the config file to reach the API under this name"
+                "host not allowed: to reach the API under this name, add it to the [daemon] section of the config file, as allowed_hosts = [\"{host}\"] (a list: [\"a\", \"b\"] for several), then restart"
             )
         })),
     )

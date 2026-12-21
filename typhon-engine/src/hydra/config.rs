@@ -95,8 +95,14 @@ pub struct Daemon {
     /// literal, not `localhost` and not the host of `public_url` is refused
     /// (403): a name an attacker controls that resolves to this machine is
     /// then not served. An entry is a host (`hydra.lan`) or a host and port
-    /// (`hydra.lan:8199`); case and a trailing dot do not matter.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// (`hydra.lan:8199`); case and a trailing dot do not matter. A single
+    /// name written as a string (`allowed_hosts = "hydra.lan"`) is read as a
+    /// list of one rather than stopping the daemon at startup.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "one_or_many"
+    )]
     pub allowed_hosts: Vec<String>,
     /// Serve the API over https: paths of a PEM certificate chain and a PEM
     /// private key. Both set and readable: the API answers https on its port.
@@ -907,6 +913,20 @@ pub struct Dedup {
     /// as every version before 4.4 did). See `pathclaim.rs`.
     #[serde(default)]
     pub path_collision: crate::pathclaim::Mode,
+}
+
+/// A list of strings, or one string read as a list of one.
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::One(s) => vec![s],
+        OneOrMany::Many(v) => v,
+    })
 }
 
 fn dedup_default_enabled() -> bool {
