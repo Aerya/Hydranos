@@ -140,7 +140,8 @@ create_torrent_folder = false
 # Host names the API answers to. A request whose Host is none of these gets a
 # 403 that names the host to add: an IP address, localhost, a name without a dot
 # (a container name such as hydra-go), a name ending in .local, .lan,
-# .home.arpa or .internal, the host of public_url, and the names listed here.
+# .home.arpa, .internal, .home, .localdomain or .ts.net (Tailscale),
+# the host of public_url, and the names listed here.
 # A public domain name you reach it by (a reverse proxy) goes here or in
 # public_url. Entries: "hydra.example.net" or "hydra.example.net:8199".
 # allowed_hosts = ["hydra.lan"]

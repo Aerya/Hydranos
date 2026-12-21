@@ -20076,8 +20076,18 @@ fn canon_host(authority: &str) -> String {
 
 /// Names that cannot be a public DNS name an attacker controls: the ones a
 /// container, a router or a home network gives out. A name without a dot
-/// (`hydra-go`, `seedbox`) is one too.
-const LOCAL_SUFFIXES: [&str; 4] = [".local", ".lan", ".home.arpa", ".internal"];
+/// (`hydra-go`, `seedbox`) is one too. `.home` and `.localdomain` are given
+/// to nobody; `.ts.net` is Tailscale's, and its users write no record there.
+/// A name under a zone anyone can register (`.box`, so `fritz.box`) is not one.
+const LOCAL_SUFFIXES: [&str; 7] = [
+    ".local",
+    ".lan",
+    ".home.arpa",
+    ".internal",
+    ".home",
+    ".localdomain",
+    ".ts.net",
+];
 
 /// `authority` as a name to judge: lower case, port and brackets removed, one
 /// trailing dot removed (`evil.example.` is still a public name, `hydra-go.`
@@ -20098,8 +20108,8 @@ fn judged_host(authority: &str) -> String {
 ///
 /// Served: an IP literal (v4, or v6 in brackets), `localhost`, the host of
 /// `public_url`, a name in `[daemon] allowed_hosts`, any name without a dot (a
-/// container name) and the suffixes `.local`, `.lan`, `.home.arpa` and
-/// `.internal`. A request that names no host at all is not a browser
+/// container name) and the suffixes `.local`, `.lan`, `.home.arpa`,
+/// `.internal`, `.home`, `.localdomain` and `.ts.net`. A request that names no host at all is not a browser
 /// following a rebound name, and passes. Refused: the host as judged, so the
 /// answer can say what to add to `allowed_hosts`.
 pub(crate) fn host_refusal(

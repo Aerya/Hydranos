@@ -1521,7 +1521,7 @@ async fn host_status(s: &AppState, host: &str, path: &str) -> StatusCode {
 
 /// A request is served only under a Host the daemon knows: by default an IP
 /// literal, `localhost`, a name without a dot, `.local` `.lan` `.home.arpa`
-/// `.internal`, the host of `public_url` and `[daemon] allowed_hosts`. The
+/// `.internal` `.home` `.localdomain` `.ts.net`, the host of `public_url` and `[daemon] allowed_hosts`. The
 /// open routes and the qBittorrent shim are judged like the rest, and the
 /// refusal says what to add.
 #[tokio::test]
@@ -1546,6 +1546,11 @@ async fn a_host_nobody_listed_is_refused_by_default() {
         "box.lan:8199",
         "BOX.Home.Arpa",
         "box.internal.:8199",
+        "nas.home",
+        "NAS.Home.:8199",
+        "box.localdomain",
+        "seedbox.tail1234.ts.net",
+        "Seedbox.Tail1234.TS.NET:8199",
         "hydra.example.net:9443",
         "seed.example.net",
         "SEED.example.net.:8199",
@@ -1568,6 +1573,17 @@ async fn a_host_nobody_listed_is_refused_by_default() {
         "hydra.lan.evil.example",
         "lan.example",
         "xhome.arpa",
+        "home.example.com",
+        "evil.myhome",
+        "evil.example.home.example.com",
+        "ts.net.example.com",
+        "evilts.net",
+        "fritz.box.example.com",
+        "xfritz.box",
+        "nas.fritz.box",
+        "nas.fritz.box.:8199",
+        "evil.box",
+        "localdomain.example.com",
     ] {
         for path in ["/health", "/metrics", "/api/status", "/api/setup"] {
             assert_eq!(
