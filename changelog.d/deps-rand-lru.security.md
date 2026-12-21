@@ -1,0 +1,1 @@
+- `rand` is updated to 0.8.8 and `lru` to 0.16.3, versions that fix two upstream soundness advisories (GHSA-cq8v-f236-94qc, GHSA-rhfx-m35p-ff5j). Hydranos did not use the affected paths.
