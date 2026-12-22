@@ -2040,9 +2040,10 @@ fn finish_interrupted_move(
         }
     }
     // The originals of the files that had been copied: the torrent reads the
-    // new ones now.
+    // new ones now. Not a file reached by two paths (a linked folder, a
+    // second mount): there is no copy, and removing one removes the file.
     for (from, to) in &files {
-        if from != to && from.exists() && to.exists() {
+        if from != to && from.exists() && to.exists() && !same_file(from, to) {
             let _ = std::fs::remove_file(from);
         }
     }

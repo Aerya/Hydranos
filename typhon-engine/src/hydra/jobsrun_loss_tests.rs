@@ -395,3 +395,24 @@ fn a_piece_fetched_behind_the_copy_is_not_lost() {
     assert!(!w.dst.join("pair/a").exists(), "the copy was removed");
     assert!(is(w.src.join("pair/b"), 2));
 }
+
+/// ⭐ A move to another spelling of the folder the torrent is in, picked up
+/// after a crash, does not delete the only file there is.
+#[cfg(unix)]
+#[test]
+fn a_resumed_move_to_the_same_folder_by_another_name_keeps_the_files() {
+    each(|kind| {
+        let s = state_from(&format!("loss-alias-{kind}"), "");
+        let alias = s.dir.join("alias");
+        std::os::unix::fs::symlink(s.dir.join("race-data"), &alias).unwrap();
+        let mut w = world_to(s, kind, true, &[], alias);
+        w.crash();
+
+        let said = w.run();
+
+        assert!(
+            is(w.src.join("pair/a"), 1) && is(w.src.join("pair/b"), 2),
+            "{kind}: the only files were deleted: {said:?}"
+        );
+    });
+}
