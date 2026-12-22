@@ -1440,6 +1440,10 @@ enum Fate {
 
 /// Why a torrent can leave the volume neither by deletion nor by moving.
 enum Why {
+    /// Its files cannot be reached now, most likely a disk that is not
+    /// mounted: removing it frees nothing here, and loses it for when they
+    /// are back.
+    OutOfReach(String),
     NoTarget,
     PointsHere(String),
     DestTaken(String),
@@ -1461,6 +1465,7 @@ enum Why {
 /// when a tracker has a minimum: under high churn the oldest race on the disk
 /// can still be six hours old.
 ///
+///   files not there    -> neither, whatever is owed (`Why::OutOfReach`)
 ///   obligation met     -> delete, the ratio is earned
 ///   obligation not met -> graduate, it has to keep seeding elsewhere
 ///
@@ -1477,6 +1482,10 @@ fn fate_of(
     now: i64,
 ) -> (Fate, String) {
     let (met, host, _hours) = seed_obligation_met(torrent, cfg, now);
+    if torrent.files_out_of_reach() {
+        let category = crate::api::category_of_hash(state, hash, engine_id);
+        return (Fate::Stuck(Why::OutOfReach(category)), host);
+    }
     if met {
         return (Fate::Delete, host);
     }
@@ -1571,8 +1580,7 @@ pub fn drain_once(
     let wanted = volume.allocated() as f64 - leaving.bytes as f64 - target;
     // The value that fired this pass, taken before anything moves.
     let alloc_pct = volume.alloc_pct();
-    let mut to_free = wanted;
-    if to_free <= 0.0 {
+    if wanted <= 0.0 {
         return DrainOutcome::default();
     }
     // `basis` says what the percentages are of. On a shared seedbox slot a
@@ -1637,6 +1645,9 @@ pub fn drain_once(
         std::collections::BTreeMap::new();
     let mut stuck_different_network: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();
+    // Torrents whose files are out of reach, by category.
+    let mut stuck_out_of_reach: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
     // ⭐ Decided for every candidate BEFORE anything is removed: a drain that
     // cannot reach its target must not start. Emptying the volume and still
     // overflowing is the worst outcome there is -- the data is lost and
@@ -1649,6 +1660,24 @@ pub fn drain_once(
             (torrent, hash, host, fate)
         })
         .collect();
+    // The volume's figures count what those torrents hold and still have to
+    // write, on a disk that is not this one: not to be made up for with the
+    // torrents that are here.
+    let elsewhere: f64 = planned
+        .iter()
+        .filter(|(_, _, _, fate)| matches!(fate, Fate::Stuck(Why::OutOfReach(_))))
+        .map(|(t, _, _, _)| {
+            let size = t.meta.total_size;
+            if volume.quota.is_some() {
+                size as f64
+            } else {
+                let done = typhon_engine::rpc::dispatch::torrent_core(t).total_done;
+                size.saturating_sub(done) as f64
+            }
+        })
+        .sum();
+    let wanted = wanted - elsewhere;
+    let mut to_free = wanted;
     let reclaimable: f64 = planned
         .iter()
         .filter(|(_, _, _, fate)| !matches!(fate, Fate::Stuck(_)))
@@ -1677,14 +1706,17 @@ pub fn drain_once(
         );
     }
     for (torrent, hash, host, fate) in planned {
-        if to_free <= 0.0 {
-            break;
+        // Those out of reach are still counted: they may be all that keeps the
+        // volume over its mark, and then nothing else would say so.
+        if to_free <= 0.0 && !matches!(fate, Fate::Stuck(Why::OutOfReach(_))) {
+            continue;
         }
         let size = torrent.meta.total_size as f64;
         match fate {
             Fate::Stuck(why) => {
                 stuck += 1;
                 match why {
+                    Why::OutOfReach(cat) => *stuck_out_of_reach.entry(cat).or_insert(0usize) += 1,
                     // Nowhere to put it and no right to delete it. Said out
                     // loud, with the category, because a silent counter here
                     // is exactly how this drain spent a day doing nothing.
@@ -1796,6 +1828,13 @@ pub fn drain_once(
             volume = %volume.id,
             categories = %detail,
             "graduate_to points back at this engine, so these torrents can never leave the volume:              set graduate_to to a category that files under a DIFFERENT engine"
+        );
+    }
+    if !stuck_out_of_reach.is_empty() {
+        tracing::warn!(
+            volume = %volume.id,
+            categories = ?stuck_out_of_reach,
+            "not drained: the files of these torrents cannot be reached, their disk is probably not mounted; mount it, or remove the torrents by hand"
         );
     }
     if !stuck_different_network.is_empty() {
@@ -5503,6 +5542,103 @@ mod decision_tests {
         let out = drain_once(&s.state, &mgr, &v, &s.cfg(), "race");
         assert_eq!((out.deleted, out.graduated), (0, 0));
         assert!(file.exists() && in_store(&s, &paid));
+    }
+
+    /// The disk of a race is not mounted: its folder is gone, so the torrent
+    /// counts on the disk below. Removing it would free nothing there and
+    /// lose it for when its disk is back.
+    #[test]
+    fn a_torrent_whose_folder_is_gone_is_stuck_not_deleted() {
+        let s = st(
+            "dec-drain-unmounted",
+            "\n[announce_min_seed_hours]\n\"tracker.example\" = \"0\"\n",
+        );
+        let mgr = engine_manager(&s, "race");
+        let (hash, _, _) = put(&s, "race", "ya", "", TRACKER, 100);
+        std::fs::remove_dir_all(s.dir.join("data")).unwrap();
+        let v = volume_on(&s, NO_SUCH_MOUNT, 100_000, 90_000, 80);
+        let out = drain_once(&s.state, &mgr, &v, &s.cfg(), "race");
+        assert_eq!((out.deleted, out.graduated, out.stuck), (0, 0, 1));
+        assert_eq!(mgr.all().len(), 1, "still in the engine");
+        assert!(in_store(&s, &hash), "and in the store");
+    }
+
+    /// An empty mount point is a folder of the disk below: absent files whose
+    /// recorded filesystem is another one are not there to be freed.
+    #[cfg(unix)]
+    #[test]
+    fn a_torrent_behind_an_empty_mount_point_is_stuck_not_deleted() {
+        let s = st(
+            "dec-drain-mountpoint",
+            "\n[announce_min_seed_hours]\n\"tracker.example\" = \"0\"\n",
+        );
+        let mgr = engine_manager(&s, "race");
+        let (hash, t, file) = put(&s, "race", "yb", "", TRACKER, 100);
+        std::fs::remove_file(&file).unwrap();
+        let here = typhon_engine::torrent::volume::volume_id(&s.dir).unwrap();
+        t.data_vol.store(here.wrapping_add(1), Ordering::Relaxed);
+        let v = volume_on(&s, NO_SUCH_MOUNT, 100_000, 90_000, 80);
+        let out = drain_once(&s.state, &mgr, &v, &s.cfg(), "race");
+        assert_eq!((out.deleted, out.graduated, out.stuck), (0, 0, 1));
+        assert!(in_store(&s, &hash) && mgr.all().len() == 1);
+    }
+
+    /// Files deleted from the very disk they were on are gone for good: that
+    /// torrent is still the drain's to remove.
+    #[cfg(unix)]
+    #[test]
+    fn a_torrent_whose_files_were_deleted_is_still_drained() {
+        let s = st(
+            "dec-drain-ghost",
+            "\n[announce_min_seed_hours]\n\"tracker.example\" = \"0\"\n",
+        );
+        let mgr = engine_manager(&s, "race");
+        let (hash, t, file) = put(&s, "race", "yc", "", TRACKER, 100);
+        std::fs::remove_file(&file).unwrap();
+        let here = typhon_engine::torrent::volume::volume_id(&s.dir).unwrap();
+        t.data_vol.store(here, Ordering::Relaxed);
+        let v = volume_on(&s, NO_SUCH_MOUNT, 100_000, 90_000, 80);
+        let out = drain_once(&s.state, &mgr, &v, &s.cfg(), "race");
+        assert_eq!((out.deleted, out.stuck), (1, 0));
+        assert!(!in_store(&s, &hash));
+    }
+
+    /// Under a quota the volume counts what the torrents hold, those of an
+    /// absent disk included: what is not there is not to be made up for with
+    /// the torrents that are.
+    #[cfg(unix)]
+    #[test]
+    fn the_torrents_of_an_absent_disk_do_not_cost_the_others_theirs() {
+        let s = st(
+            "dec-drain-phantom",
+            "\n[announce_min_seed_hours]\n\"tracker.example\" = \"0\"\n",
+        );
+        let mgr = engine_manager(&s, "race");
+        let (away, t, gone) = put(&s, "race", "yd", "", TRACKER, 100);
+        let (here, _, file) = put(&s, "race", "ye", "", TRACKER, 100);
+        std::fs::remove_file(&gone).unwrap();
+        let vol = typhon_engine::torrent::volume::volume_id(&s.dir).unwrap();
+        t.data_vol.store(vol.wrapping_add(1), Ordering::Relaxed);
+        // Two torrents counted on a quota of two, down to half: one to free,
+        // and the absent one already accounts for it.
+        let v = crate::volumes::Volume::measure(
+            NO_SUCH_MOUNT.into(),
+            crate::volumes::device_of_nearest(&s.dir).unwrap(),
+            (SIZE, 1 << 40, (1 << 40) - SIZE),
+            Some(2 * SIZE),
+            2 * SIZE,
+            0,
+            2,
+            crate::volumes::Policy {
+                enabled: true,
+                high: 90,
+                low: 50,
+                inherited: true,
+            },
+        );
+        let out = drain_once(&s.state, &mgr, &v, &s.cfg(), "race");
+        assert_eq!((out.deleted, out.stuck), (0, 1));
+        assert!(file.exists() && in_store(&s, &here) && in_store(&s, &away));
     }
 
     #[test]

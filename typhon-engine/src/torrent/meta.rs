@@ -2807,6 +2807,25 @@ impl TorrentState {
         }
     }
 
+    /// The torrent holds data and its files cannot be reached now: absent as
+    /// a whole with their disk (judged as a start judges it), or a disk that
+    /// refuses to answer. Files deleted from the disk they were on do not
+    /// count: those are gone for good.
+    ///
+    /// Touches the disk (one `stat` per file): never on the async runtime.
+    pub fn files_out_of_reach(&self) -> bool {
+        let holds = self
+            .picker
+            .get()
+            .is_none_or(|p| p.lock().unwrap().num_have() > 0);
+        holds
+            && (self.files_absent.load(Ordering::Relaxed)
+                || matches!(
+                    self.assess_files(),
+                    FilesVerdict::Offline(_) | FilesVerdict::Unreadable(_)
+                ))
+    }
+
     /// Act on what `assess_files` found. Returns whether the torrent is left
     /// with no park of its own making (the files back the state).
     fn apply_files_verdict(&self, verdict: FilesVerdict) -> bool {
