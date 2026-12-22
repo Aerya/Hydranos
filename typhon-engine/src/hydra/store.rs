@@ -4535,6 +4535,51 @@ impl Store {
         Ok(())
     }
 
+    /// Edit the tags of every copy of a torrent, each from what IT wears. A tag
+    /// can be on one copy only (the list sets it on the row that was clicked):
+    /// writing one copy's list over the others took it off. The dates are per
+    /// torrent: a tag is new when no copy wore it, and gone when none does.
+    pub fn edit_tags_each(
+        &self,
+        info_hash: &str,
+        edit: impl Fn(&mut Vec<String>),
+    ) -> anyhow::Result<()> {
+        // Its own transaction, unless the caller holds one (`in_one_commit`).
+        let own = match self.conn.is_autocommit() {
+            true => Some(self.conn.unchecked_transaction()?),
+            false => None,
+        };
+        let copies: Vec<(String, String)> = {
+            let mut st = self
+                .conn
+                .prepare_cached("SELECT session, tags FROM torrents WHERE info_hash = ?1")?;
+            let rows = st.query_map([info_hash], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        for (session, raw) in &copies {
+            let mut list = split_tags(raw);
+            before.extend(list.iter().cloned());
+            edit(&mut list);
+            let joined = list.join(",");
+            if joined != *raw {
+                self.conn
+                    .prepare_cached(
+                        "UPDATE torrents SET tags = ?3 WHERE info_hash = ?1 AND session = ?2",
+                    )?
+                    .execute(rusqlite::params![info_hash, session, joined])?;
+            }
+            after.extend(list);
+        }
+        if !copies.is_empty() {
+            retag_since(&self.conn, info_hash, &before, &after, &[], now_secs())?;
+        }
+        if let Some(own) = own {
+            own.commit()?;
+        }
+        Ok(())
+    }
+
     /// Tags of one torrent, read the way every other reader reads them.
     ///
     /// ⚠ Through `split_tags`, never a bare comma split: rows written by the
@@ -4542,6 +4587,9 @@ impl Store {
     /// comma split returned that whole string as ONE tag, and every add or
     /// remove wrote it back -- the workflow tagging noHL on 01/10/2026 turned
     /// 479 cross-seeds into a tag named `["cross-seed"]`.
+    ///
+    /// Of ONE of its copies: an edit goes through `edit_tags_each`.
+    #[cfg(test)]
     pub fn tags_of(&self, info_hash: &str) -> Vec<String> {
         let raw: String = self
             .conn

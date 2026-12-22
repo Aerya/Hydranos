@@ -2083,18 +2083,18 @@ pub fn apply(
                 // million rows, ~2.9 s under the writer -- for one torrent's
                 // tags, once per torrent: a 500-torrent pass held the store
                 // for twenty-odd minutes.
-                let mut current = store.tags_of(&m.info_hash);
-                for t in tags {
-                    current.retain(|x| x != t);
-                    if adding {
-                        current.push(t.clone());
-                    }
-                }
-                // Torrent-wide, like every other tag write: a tag identifies
-                // the content, so all copies carry it. Only execution state
-                // (pause, pin) is per copy.
+                //
+                // Torrent-wide: a tag identifies the content, so all copies
+                // get it. Each keeps what else it wears.
                 store
-                    .set_tags(&m.info_hash, &current)
+                    .edit_tags_each(&m.info_hash, |current| {
+                        for t in tags {
+                            current.retain(|x| x != t);
+                            if adding {
+                                current.push(t.clone());
+                            }
+                        }
+                    })
                     .map_err(|e| e.to_string())?;
             }
             Action::SetCategory { to } => {

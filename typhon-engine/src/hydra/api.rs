@@ -9543,16 +9543,16 @@ fn retag(state: &AppState, form: &Fields, add: bool) -> anyhow::Result<()> {
             let Some(hash) = store.resolve_hash(&prefix) else {
                 continue;
             };
-            let mut current = store.tags_of(&hash);
-            for tag in &tags {
-                current.retain(|t| t != tag);
-                if add {
-                    current.push(tag.clone());
+            store.edit_tags_each(&hash, |current| {
+                for tag in &tags {
+                    current.retain(|t| t != tag);
+                    if add {
+                        current.push(tag.clone());
+                    }
                 }
-            }
-            current.sort();
-            current.dedup();
-            store.set_tags(&hash, &current)?;
+                current.sort();
+                current.dedup();
+            })?;
         }
         Ok(())
     })

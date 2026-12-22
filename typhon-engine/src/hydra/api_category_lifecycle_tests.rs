@@ -187,8 +187,11 @@ async fn a_write_the_store_refused_is_not_acknowledged() {
     assert_eq!(r.status(), StatusCode::CREATED);
 
     let broken = "RAISE(ABORT, 'database disk image is malformed')";
-    // A tag that exists, so that deleting it has a row to delete.
-    let mut sql = String::from("INSERT INTO tag_registry (name) VALUES ('x');");
+    // A tag that exists and is worn, so that deleting it or taking it off has a
+    // row to write.
+    let mut sql = String::from(
+        "INSERT INTO tag_registry (name) VALUES ('x'); UPDATE torrents SET tags = 'x';",
+    );
     for (table, events) in [
         ("meta", ["INSERT", "UPDATE", "DELETE"]),
         ("tag_registry", ["INSERT", "UPDATE", "DELETE"]),
