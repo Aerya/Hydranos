@@ -645,6 +645,18 @@ impl Qbit {
         } else {
             format!("http://{base}")
         };
+        // An address that cannot be read is left to the request, which says so.
+        let parsed = reqwest::Url::parse(&base).ok();
+        // The API paths are added to it: after a `?` or a `#` they would not be
+        // part of the path, and another page would be asked for.
+        if parsed
+            .as_ref()
+            .is_some_and(|u| u.query().is_some() || u.fragment().is_some())
+        {
+            return Err(
+                "the qBittorrent URL must be the address of its WebUI alone, without ? or #".into(),
+            );
+        }
         let mut builder = reqwest::Client::builder().timeout(timeout);
         if creds.insecure {
             // The user said to trust this WebUI's certificate (a self-signed
@@ -4762,5 +4774,17 @@ mod body_cap_tests {
         let (addr, _) = canned(answer("200 OK", "", "Fails.")).await;
         let err = Qbit::login(&at(format!("http://{addr}"))).await.err();
         assert!(err.is_some_and(|e| e.contains("Fails.")));
+    }
+
+    /// The address is a base the API paths are added to: one with a query or a
+    /// fragment would swallow them and ask for another page.
+    #[tokio::test]
+    async fn an_address_with_a_query_or_a_fragment_is_refused_unasked() {
+        let (addr, hits) = canned(answer("200 OK", "", "Ok.")).await;
+        for tail in ["/page#", "/page?", "/page?a=1", "/#/"] {
+            let r = Qbit::login(&at(format!("http://{addr}{tail}"))).await;
+            assert!(r.is_err(), "{tail} was accepted");
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 0, "nothing was asked");
     }
 }
