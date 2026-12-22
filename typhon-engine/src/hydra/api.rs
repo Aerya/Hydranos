@@ -869,7 +869,17 @@ fn node_pin_decision(url: &str, given: Option<&str>, kept: &str) -> Result<Strin
 }
 
 /// The host part of a URL, however it was written.
+///
+/// Read by the parser of the HTTP client, so that the host judged is the one
+/// called: credentials before it, or a missing slash, are not part of it. Only
+/// what that parser takes for no URL with a host (`nas:8199`) is cut by hand.
 fn url_host(url: &str) -> String {
+    if let Some(host) = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+    {
+        return host.trim_matches(|c| c == '[' || c == ']').to_string();
+    }
     let authority = url
         .split("//")
         .nth(1)
