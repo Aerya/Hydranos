@@ -12602,23 +12602,27 @@ async fn bulk_action(state: &AppState, engine: &str, body: &str) -> Response {
     let applied = {
         let state = state.clone();
         let hashes = selected.clone();
+        let engine = engine.to_string();
         match tokio::task::spawn_blocking(move || {
             let store = state.store.lock().unwrap();
-            store.set_paused_everywhere_batch(&hashes, stop)
+            // This engine's copy alone, the one started or stopped below.
+            store.set_paused_batch(&hashes, &engine, stop)
         })
         .await
         {
             Ok(Ok(n)) => n,
             // The store row may not exist -- see the count gap above. A failed
             // write is reported, not swallowed: `let _ =` on this path is what
-            // let a half-applied bulk look like a clean one.
+            // let a half-applied bulk look like a clean one. The engine is
+            // left alone then: it would do one thing and the store say
+            // another until the next restart.
             Ok(Err(e)) => {
                 tracing::error!("[api] bulk {} failed to write: {e}", req.action);
-                0
+                return bulk_not_written();
             }
             Err(e) => {
                 tracing::error!("[api] bulk {} panicked: {e}", req.action);
-                0
+                return bulk_not_written();
             }
         }
     };
@@ -12635,9 +12639,18 @@ async fn bulk_action(state: &AppState, engine: &str, body: &str) -> Response {
         "action": req.action,
         "matched": matched,
         "applied": applied,
-        "failed": matched - applied,
+        "failed": matched.saturating_sub(applied),
     }))
     .into_response()
+}
+
+/// A bulk start or stop the store refused: nothing was changed.
+fn bulk_not_written() -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({"error": "the store refused the change: nothing was started or stopped"})),
+    )
+        .into_response()
 }
 
 async fn hoard_bulk(
