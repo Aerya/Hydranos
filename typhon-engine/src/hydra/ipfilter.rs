@@ -12,8 +12,11 @@
 //!
 //! A source that fails to load keeps its last good copy rather than dropping
 //! out: a block list server being down for an hour must not open the filter
-//! for an hour.
+//! for an hour. That copy is kept on disk for a downloaded list, so a restart
+//! does not open it either, and a source that failed is tried again within
+//! minutes.
 
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -78,13 +81,20 @@ struct Loaded {
 static LOADED: Mutex<Option<Loaded>> = Mutex::new(None);
 
 pub fn settings(state: &AppState) -> Settings {
-    state
+    read_settings(state).unwrap_or_default()
+}
+
+/// The settings, or why they could not be read: that is not a filter turned
+/// off. None saved is.
+fn read_settings(state: &AppState) -> anyhow::Result<Settings> {
+    let store = state
         .store
         .lock()
-        .ok()
-        .and_then(|s| s.setting(SETTINGS_KEY).ok().flatten())
-        .and_then(|v| serde_json::from_str(&v).ok())
-        .unwrap_or_default()
+        .map_err(|_| anyhow::anyhow!("the store is unavailable"))?;
+    Ok(match store.setting(SETTINGS_KEY)? {
+        Some(v) => serde_json::from_str(&v)?,
+        None => Settings::default(),
+    })
 }
 
 /// Bytes of a list, decompressed if they are gzip or zip. The cap is on the
@@ -300,21 +310,137 @@ fn read_list(bytes: Vec<u8>, remote: bool) -> Result<(IpFilter, ParseStats), Str
     Ok((list, st))
 }
 
+/// The folder, under the data folder, of the last good copy of each list
+/// downloaded: what the filter holds from a restart to the first download.
+const COPIES_DIR: &str = "ipfilter-cache";
+
+/// Where a URL's last copy is kept, named by a digest: the URL can hold an
+/// account. `None` for a local source, which is already a file on this node.
+fn copy_path(state: &AppState, src: &str) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let data = &state.boot_roots.data_dir;
+    if !is_url(src) || data.as_os_str().is_empty() {
+        return None;
+    }
+    let name = typhon_engine::torrent::hex_encode_bytes(&Sha256::digest(src.as_bytes()));
+    Some(data.join(COPIES_DIR).join(format!("{name}.list")))
+}
+
+/// `read_list` for what was just fetched, kept at `copy` when it is a list.
+fn read_and_keep(
+    bytes: Vec<u8>,
+    remote: bool,
+    copy: Option<PathBuf>,
+) -> Result<(IpFilter, ParseStats), String> {
+    let written = copy.and_then(|to| {
+        let tmp = to.with_extension("new");
+        let r = std::fs::create_dir_all(to.parent()?)
+            .and_then(|()| crate::privfiles::write_secret(&tmp, &bytes));
+        if let Err(e) = &r {
+            tracing::warn!(error = %e, "ip filter: this list cannot be kept for the next start");
+        }
+        r.is_ok().then_some((tmp, to))
+    });
+    let read = read_list(bytes, remote);
+    if let Some((tmp, to)) = written {
+        let kept = if read.is_ok() {
+            std::fs::rename(&tmp, &to)
+        } else {
+            std::fs::remove_file(&tmp)
+        };
+        if let Err(e) = kept {
+            tracing::warn!(error = %e, "ip filter: this list cannot be kept for the next start");
+        }
+    }
+    read
+}
+
+/// The sources named by `s`, trimmed.
+fn sources(s: &Settings) -> impl Iterator<Item = &str> {
+    s.sources.iter().map(|x| x.trim()).filter(|x| !x.is_empty())
+}
+
+/// Nothing loaded yet in this process: start from the copies kept on disk.
+/// Blocking.
+fn restore(state: &AppState) {
+    if LOADED.lock().map_or(true, |g| g.is_some()) {
+        return;
+    }
+    let s = settings(state);
+    if !s.enabled {
+        return;
+    }
+    let lists: Vec<(String, IpFilter)> = sources(&s)
+        .filter_map(|src| {
+            let bytes = std::fs::read(copy_path(state, src)?).ok()?;
+            let (list, _) = read_list(bytes, true).ok()?;
+            Some((src.to_string(), list))
+        })
+        .collect();
+    if lists.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = LOADED.lock() {
+        // No `settings`: the sources themselves are still to be read.
+        g.get_or_insert_with(|| Loaded {
+            lists,
+            ..Default::default()
+        });
+    }
+}
+
+/// Drop the copies of the lists the settings no longer name. Blocking.
+fn prune_copies(state: &AppState, s: &Settings) {
+    let wanted: Vec<PathBuf> = sources(s).filter_map(|x| copy_path(state, x)).collect();
+    let dir = state.boot_roots.data_dir.join(COPIES_DIR);
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = f.path();
+        if p.extension().is_some_and(|e| e == "list") && !wanted.contains(&p) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
 /// Load every source again, keeping the last good copy of any that fails.
 pub async fn reload(state: &AppState) {
-    let s = settings(state);
-    let previous: Vec<(String, IpFilter)> = LOADED
+    reload_sources(state, false).await
+}
+
+/// [`reload`], or with `only_failed` the sources that did not load last time,
+/// the others staying as they are.
+async fn reload_sources(state: &AppState, only_failed: bool) {
+    let s = match read_settings(state) {
+        Ok(s) => s,
+        Err(e) => {
+            // What is in force stays, and so do the copies on disk.
+            tracing::warn!(error = %e, "ip filter: its settings cannot be read, nothing is changed");
+            return;
+        }
+    };
+    {
+        let state = state.clone();
+        let _ = tokio::task::spawn_blocking(move || restore(&state)).await;
+    }
+    let (previous, before) = LOADED
         .lock()
         .ok()
-        .and_then(|g| g.as_ref().map(|l| l.lists.clone()))
+        .and_then(|g| g.as_ref().map(|l| (l.lists.clone(), l.status.clone())))
         .unwrap_or_default();
     let mut lists = Vec::new();
     let mut status = Vec::new();
     if s.enabled {
-        for src in &s.sources {
-            let src = src.trim().to_string();
-            if src.is_empty() {
-                continue;
+        let all: Vec<String> = sources(&s).map(str::to_string).collect();
+        for src in all {
+            let held = previous.iter().find(|(p, _)| *p == src);
+            if only_failed {
+                let fine = before
+                    .iter()
+                    .find(|r| r.source == src && r.error.is_empty());
+                if let (Some(row), Some(list)) = (fine, held) {
+                    status.push(row.clone());
+                    lists.push(list.clone());
+                    continue;
+                }
             }
             let fetched = match confine_source(state, &src).await {
                 Ok(target) => fetch(&target).await,
@@ -322,8 +448,8 @@ pub async fn reload(state: &AppState) {
             };
             let parsed = match fetched {
                 Ok(bytes) => {
-                    let remote = is_url(&src);
-                    tokio::task::spawn_blocking(move || read_list(bytes, remote))
+                    let (remote, copy) = (is_url(&src), copy_path(state, &src));
+                    tokio::task::spawn_blocking(move || read_and_keep(bytes, remote, copy))
                         .await
                         .unwrap_or_else(|e| Err(e.to_string()))
                 }
@@ -342,10 +468,7 @@ pub async fn reload(state: &AppState) {
                 }
                 Err(e) => {
                     tracing::warn!(source = %shown(&src), error = %e, "ip filter source failed to load");
-                    let kept = previous
-                        .iter()
-                        .find(|(p, _)| *p == src)
-                        .map(|(_, f)| f.clone());
+                    let kept = held.map(|(_, f)| f.clone());
                     status.push(SourceStatus {
                         source: src.clone(),
                         ranges: kept.as_ref().map_or(0, |f| f.len()),
@@ -362,6 +485,10 @@ pub async fn reload(state: &AppState) {
                 }
             }
         }
+    }
+    {
+        let (state, s) = (state.clone(), s.clone());
+        let _ = tokio::task::spawn_blocking(move || prune_copies(&state, &s)).await;
     }
     if let Ok(mut g) = LOADED.lock() {
         *g = Some(Loaded {
@@ -416,29 +543,71 @@ pub fn rebuild(state: &AppState) {
 pub fn spawn(state: AppState) {
     // The bans at once, before a list download that can take a minute. A
     // peer that connected in between is dropped when the full list lands:
-    // every install moves the generation the sessions watch.
+    // every install moves the generation the sessions watch. The lists kept
+    // from the last download too.
+    restore(&state);
     rebuild(&state);
     tokio::spawn(async move {
         reload(&state).await;
-        let mut last = crate::store::now_secs();
+        let mut timer = Timer {
+            last: crate::store::now_secs(),
+            ..Default::default()
+        };
         loop {
             if !crate::shutdown::sleep(Duration::from_secs(60)).await {
                 return;
             }
-            let s = settings(&state);
-            let changed = LOADED
-                .lock()
-                .ok()
-                .map(|g| g.as_ref().and_then(|l| l.settings.clone()) != Some(s.clone()))
-                .unwrap_or(true);
-            let due = s.enabled
-                && crate::store::now_secs() - last >= s.refresh_hours.max(1) as i64 * 3600;
-            if changed || due {
-                reload(&state).await;
-                last = crate::store::now_secs();
-            }
+            tick(&state, &mut timer, crate::store::now_secs()).await;
         }
     });
+}
+
+/// The longest wait before a source that failed is tried again.
+const MAX_RETRY_SECS: i64 = 3600;
+
+/// When the sources were last read, and when those that failed are due again.
+#[derive(Default)]
+struct Timer {
+    last: i64,
+    /// Turns in a row that ended with a source not loaded.
+    failures: u32,
+    retry_at: i64,
+}
+
+/// Whether a source of the last load did not load.
+fn some_failed() -> bool {
+    LOADED.lock().is_ok_and(|g| {
+        g.as_ref()
+            .is_some_and(|l| l.status.iter().any(|r| !r.error.is_empty()))
+    })
+}
+
+/// One turn of the loop of [`spawn`], `now` being the time it is.
+async fn tick(state: &AppState, timer: &mut Timer, now: i64) {
+    let s = settings(state);
+    let changed = LOADED
+        .lock()
+        .ok()
+        .map(|g| g.as_ref().and_then(|l| l.settings.clone()) != Some(s.clone()))
+        .unwrap_or(true);
+    let due = s.enabled && now - timer.last >= s.refresh_hours.max(1) as i64 * 3600;
+    if changed || due {
+        reload(state).await;
+        timer.last = now;
+        timer.failures = 0;
+    } else if s.enabled && some_failed() && now >= timer.retry_at {
+        // After 1 minute, then 2, 4... up to an hour: soon enough after a
+        // start before the network, without hammering a server that is down.
+        reload_sources(state, true).await;
+    } else {
+        return;
+    }
+    if some_failed() {
+        timer.retry_at = now + (60i64 << timer.failures.min(6)).min(MAX_RETRY_SECS);
+        timer.failures += 1;
+    } else {
+        timer.failures = 0;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1022,6 +1191,10 @@ mod source_tests {
         )
     }
 
+    fn down() -> String {
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+    }
+
     async fn off(s: &crate::api::testing::TestState) {
         put(s, serde_json::json!({"enabled": false, "sources": []})).await;
     }
@@ -1074,6 +1247,134 @@ mod source_tests {
         std::fs::write(&f, "not a list\n").unwrap();
         reload(&s.state).await;
         assert!(blocked("198.51.100.21"), "a page is not an emptied list");
+        off(&s).await;
+    }
+
+    /// A first load that fails is tried again within minutes, not after
+    /// `refresh_hours`, and a source that loaded is not asked again with it.
+    #[tokio::test]
+    async fn a_failed_load_is_tried_again_soon() {
+        let _one = SERIAL.lock().await;
+        let s = st("ipf-retry");
+        let good = Server::start("127.0.0.1", ok("203.0.113.40\n"));
+        let late = Server::start("127.0.0.1", down());
+        put(
+            &s,
+            serde_json::json!({"enabled": true, "sources": [good.url(), late.url()]}),
+        )
+        .await;
+        assert!(blocked("203.0.113.40") && !blocked("203.0.113.50"));
+        let t0 = crate::store::now_secs();
+        let mut timer = Timer {
+            last: t0,
+            ..Default::default()
+        };
+        // Still down: asked again, less and less often.
+        for minute in 1..=30 {
+            tick(&s.state, &mut timer, t0 + minute * 60).await;
+        }
+        let asked = late.hits();
+        assert!(
+            (3..=8).contains(&asked),
+            "asked {asked} times in half an hour"
+        );
+        late.answer(ok("203.0.113.50\n"));
+        for minute in 31..=95 {
+            tick(&s.state, &mut timer, t0 + minute * 60).await;
+        }
+        assert!(blocked("203.0.113.50"), "not loaded an hour after it is up");
+        assert_eq!(status_json(&s.state)["sources"][1]["error"], "");
+        assert_eq!(good.hits(), 1, "a source that loaded is left alone");
+        let asked = late.hits();
+        for minute in 96..=200 {
+            tick(&s.state, &mut timer, t0 + minute * 60).await;
+        }
+        assert_eq!(late.hits(), asked, "nothing failed: nothing to retry");
+        off(&s).await;
+    }
+
+    /// Settings that cannot be read are not a filter turned off: the lists in
+    /// force stay, and so do their copies on disk.
+    #[tokio::test]
+    async fn settings_that_cannot_be_read_change_nothing() {
+        let _one = SERIAL.lock().await;
+        let s = st("ipf-unreadable");
+        let srv = Server::start("127.0.0.1", ok("203.0.113.70\n"));
+        put(
+            &s,
+            serde_json::json!({"enabled": true, "sources": [srv.url()]}),
+        )
+        .await;
+        let copy = copy_path(&s.state, &srv.url()).unwrap();
+        assert!(blocked("203.0.113.70") && copy.is_file(), "loaded and kept");
+        for unreadable in ["x'00'", "'{'"] {
+            s.state
+                .store
+                .lock()
+                .unwrap()
+                .execute_batch_for_tests(&format!(
+                    "UPDATE app_settings SET value = {unreadable} WHERE key = '{SETTINGS_KEY}'"
+                ));
+            tick(&s.state, &mut Timer::default(), crate::store::now_secs()).await;
+            assert!(blocked("203.0.113.70"), "{unreadable} opened the filter");
+            assert!(copy.is_file(), "{unreadable} deleted the copy");
+        }
+        off(&s).await;
+    }
+
+    /// The last good copy of a downloaded list outlives a restart.
+    #[tokio::test]
+    async fn the_last_copy_is_still_applied_after_a_restart() {
+        let _one = SERIAL.lock().await;
+        let s = st("ipf-restart");
+        let srv = Server::start("127.0.0.1", ok("203.0.113.60\n"));
+        put(
+            &s,
+            serde_json::json!({"enabled": true, "sources": [srv.url()]}),
+        )
+        .await;
+        assert!(blocked("203.0.113.60"));
+        // What a restart forgets.
+        *LOADED.lock().unwrap() = None;
+        typhon_engine::ipfilter::install(None);
+        srv.answer(down());
+        spawn(s.state.clone());
+        assert!(
+            blocked("203.0.113.60"),
+            "in force before the download is tried"
+        );
+        let tried = || {
+            LOADED
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|l| l.settings.is_some())
+        };
+        for _ in 0..500 {
+            if tried() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(tried() && srv.hits() == 2, "the download was tried");
+        assert!(blocked("203.0.113.60"), "and after it failed");
+        let v = status_json(&s.state);
+        assert!(
+            v["sources"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("kept the last copy"),
+            "{v}"
+        );
+        // A source taken out of the settings leaves nothing behind.
+        off(&s).await;
+        *LOADED.lock().unwrap() = None;
+        put(
+            &s,
+            serde_json::json!({"enabled": true, "sources": [srv.url()]}),
+        )
+        .await;
+        assert!(!blocked("203.0.113.60"), "a removed source's copy is gone");
         off(&s).await;
     }
 
