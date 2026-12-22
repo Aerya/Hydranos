@@ -610,7 +610,7 @@ fn read_cache_families(x: &mut Exposition) {
     x.family(
         "hydra_read_cache_requests_total",
         "counter",
-        "Peer requests by how the read cache answered: hit (from memory), read (its slice read from disk), joined (waited on a read already under way), bypass (across two slices, read alone).",
+        "Peer requests by how the read cache answered: hit (from memory), read (its slice read from disk), joined (waited on a read already under way), bypass (across two slices, or outside the held pieces kept of its slice, read alone).",
         &requests,
     );
     x.family(

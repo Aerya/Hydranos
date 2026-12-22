@@ -1,6 +1,7 @@
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::fs::File;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -949,7 +950,7 @@ use crate::torrent::meta::TorrentState;
 
 pub mod readcache;
 pub use readcache::ReadCache;
-use readcache::SLICE;
+use readcache::{Part, SLICE};
 
 /// Evict cached File handles for these paths so the underlying `Arc<File>` is
 /// dropped and the kernel reclaims the blocks of a just-unlinked file.
@@ -1222,6 +1223,11 @@ impl DiskManager {
     /// next seven 16 KiB requests of that slice come out of memory. Requests
     /// for a slice that is being read wait on that read rather than start
     /// their own. The answer shares the slice's memory: no copy.
+    ///
+    /// Of the slice, only the held pieces around the request are read
+    /// (`held_span`), and nothing outside the request is ever blamed on the
+    /// torrent: when the slice cannot be read, or does not cover the request,
+    /// the request is read alone and that read alone is judged.
     pub async fn read_block(
         &self,
         torrent: &TorrentState,
@@ -1246,19 +1252,22 @@ impl DiskManager {
             copy: torrent.read_copy(),
             start: slice_start,
         };
-        let cut = |slice: &Bytes| {
-            if end > slice.len() {
-                return Err(format!(
-                    "short slice: need {}..{} got {}",
-                    at,
-                    end,
-                    slice.len()
-                ));
+        let want = abs_start..abs_start + length as u64;
+        if want.end > torrent.meta.total_size {
+            return Err(format!(
+                "request {}..{} past the end {}",
+                want.start, want.end, torrent.meta.total_size
+            ));
+        }
+        if let Some(part) = self.cache.get(&key) {
+            if let Some(block) = part.cut(at, end) {
+                readcache::HIT.fetch_add(1, Ordering::Relaxed);
+                return Ok(block);
             }
-            Ok(slice.slice(at..end))
-        };
-        if let Some(slice) = self.cache.get(&key) {
-            return cut(&slice);
+            // Read around other held pieces, a gap away. Not read over: two
+            // runs of one slice would push each other out at every request.
+            readcache::BYPASS.fetch_add(1, Ordering::Relaxed);
+            return read_block_direct(torrent, piece, offset, length).await;
         }
 
         let guard = self.cache.flight(key);
@@ -1268,7 +1277,7 @@ impl DiskManager {
             .get_or_init(|| {
                 ran = true;
                 readcache::MISS.fetch_add(1, Ordering::Relaxed);
-                read_slice(&self.cache, torrent, key, false)
+                read_slice(&self.cache, torrent, key, want.clone(), false)
             })
             .await
             .clone();
@@ -1277,17 +1286,14 @@ impl DiskManager {
             readcache::JOINED.fetch_add(1, Ordering::Relaxed);
             self.cache.used(&key);
         }
-        match read {
-            Ok(slice) => cut(&slice),
-            // The slice reaches into sectors this request may not need: ask
+        match read.ok().and_then(|part| part.cut(at, end)) {
+            Some(block) => Ok(block),
+            // The slice reaches into sectors, or files, this request may not
+            // need (or, joined, was read around another run of pieces): ask
             // for the request alone before blaming anything, and blame only
             // what it spans. Every request waiting on the slice does this for
             // its own part -- there is no slice to share them out of.
-            Err(f) if f.unreadable => match read_range(torrent, piece, offset, length).await {
-                Ok(b) => Ok(b),
-                Err(e) => Err(give_up_on(torrent, piece, offset, length, e)),
-            },
-            Err(f) => Err(give_up_on(torrent, piece, offset, length, f)),
+            None => read_block_direct(torrent, piece, offset, length).await,
         }
     }
 
@@ -1339,7 +1345,7 @@ impl DiskManager {
                 .flight
                 .get_or_init(|| {
                     readcache::PREFETCH_ISSUED.fetch_add(1, Ordering::Relaxed);
-                    read_slice(&cache, &torrent, key, true)
+                    read_slice(&cache, &torrent, key, start..start + 1, true)
                 })
                 .await;
         }))
@@ -2066,35 +2072,66 @@ impl Drop for PrefetchSlot {
     }
 }
 
-/// One slice from disk, kept unless a write went by while it was read.
+/// The part of `slice` to read for a request of the bytes `want`: the pieces
+/// `want` touches, and the held ones on either side up to the first piece not
+/// held. What the disk has where a piece is not held is nobody's data yet: its
+/// file may not exist, and its bytes must not wait in the read cache for the
+/// piece to become held. No picker is a torrent held whole.
+fn held_span(torrent: &TorrentState, slice: Range<u64>, want: Range<u64>) -> Range<u64> {
+    let Some(picker) = torrent.picker.get() else {
+        return slice;
+    };
+    let plen = torrent.meta.piece_length as u64;
+    let mut first = want.start / plen;
+    let mut last = want.end.saturating_sub(1).max(want.start) / plen;
+    let p = picker.lock().unwrap();
+    // Lossless casts: pieces inside the torrent, numbered by a u32.
+    while first * plen > slice.start && p.has_piece((first - 1) as u32) {
+        first -= 1;
+    }
+    while (last + 1) * plen < slice.end && p.has_piece((last + 1) as u32) {
+        last += 1;
+    }
+    (first * plen).max(slice.start)..((last + 1) * plen).min(slice.end)
+}
+
+/// One slice from disk, or the part of it held around `want` (`held_span`),
+/// kept unless a write went by while it was read.
 /// `prefetched`: read ahead, not asked for (see `prefetch_next`).
 async fn read_slice(
     cache: &ReadCache,
     torrent: &TorrentState,
     key: readcache::Key,
+    want: Range<u64>,
     prefetched: bool,
-) -> Result<Bytes, ReadFailure> {
+) -> Result<Part, ReadFailure> {
+    // Before the look at what is held: a piece becomes held after its write
+    // is over, so a slice read here with it holds what was written.
     let seen = cache.generation(&key);
     let piece_size = torrent.meta.piece_length as u64;
     let slice_end = (key.start + SLICE).min(torrent.meta.total_size);
+    let span = held_span(torrent, key.start..slice_end, want);
     // A slice past the end must not wrap the subtraction into a huge read.
-    let Some(len) = slice_end.checked_sub(key.start) else {
+    let Some(len) = span.end.checked_sub(span.start) else {
         return Err(ReadFailure {
             missing: false,
             unreadable: false,
             msg: format!("slice start {} past end {}", key.start, slice_end),
         });
     };
-    // Lossless: `start` is inside the torrent, so its piece is one of the
+    // Lossless: the span is inside the torrent, so its piece is one of the
     // torrent's (a u32 on the wire), its offset is below a piece length
     // (a u32 in the metainfo) and `len` is at most SLICE.
-    let piece = (key.start / piece_size) as u32;
-    let in_piece = (key.start % piece_size) as u32;
-    let slice = read_range(torrent, piece, in_piece, len as u32).await?;
-    if !cache.keep(key, slice.clone(), seen, prefetched) && prefetched {
+    let piece = (span.start / piece_size) as u32;
+    let in_piece = (span.start % piece_size) as u32;
+    let part = Part {
+        from: (span.start - key.start) as usize,
+        data: read_range(torrent, piece, in_piece, len as u32).await?,
+    };
+    if !cache.keep(key, part.clone(), seen, prefetched) && prefetched {
         readcache::PREFETCH_WASTED.fetch_add(1, Ordering::Relaxed);
     }
-    Ok(slice)
+    Ok(part)
 }
 
 async fn read_block_direct(
@@ -3674,6 +3711,9 @@ pub(crate) mod disk_tests {
                 .write_piece(&f.torrent, 0, content[..PIECE].to_vec())
                 .await
                 .unwrap());
+            // Counted held already: a slice only reaches into held pieces, and
+            // the race below is about one that does reach into piece 1.
+            f.torrent.picker.get().unwrap().lock().unwrap().set_have(1);
             // Full length on disk, so piece 1 reads back as zeros until written.
             std::fs::OpenOptions::new()
                 .write(true)
@@ -4186,6 +4226,145 @@ pub(crate) mod disk_tests {
 
         f._mgr.save_all_resume();
         assert_eq!(saved_bitfield(&f), "b0", "nor saved as held");
+    }
+
+    /// Two files of one 16 KiB piece each, both in the first 128 KiB slice.
+    fn two_file_fixture(tag: &str) -> (Fixture, Vec<u8>, Vec<u8>) {
+        let (a, b) = (pattern(3, 16384), pattern(90, 16384));
+        let f = fixture_from(
+            tag,
+            multi_torrent_bytes(&[("a.bin", &a), ("b.bin", &b)], 16384),
+        );
+        f.torrent.status.store(
+            crate::torrent::meta::TorrentStatus::Downloading as u8,
+            Ordering::Relaxed,
+        );
+        (f, a, b)
+    }
+
+    /// Delete a file under the torrent, and what is cached of it.
+    fn lose_file(f: &Fixture, name: &str) {
+        let path = f.root.join("data").join("multi").join(name);
+        std::fs::remove_file(&path).unwrap();
+        evict_fds(&[path]);
+        f.torrent.forget_cached_reads();
+    }
+
+    fn status_of(f: &Fixture) -> u8 {
+        f.torrent.status.load(Ordering::Relaxed)
+    }
+
+    /// ⭐ A download holds piece 0, and the file of piece 1 is not created
+    /// yet. A request for piece 0 is answered and the torrent goes on: that
+    /// its slice reaches into the other file is not the request's business.
+    #[tokio::test]
+    async fn a_held_piece_is_served_while_the_next_file_does_not_exist_yet() {
+        // Preallocation, on in another test, would create the other file.
+        let _l = prealloc_lock().await;
+        let (f, a, _) = two_file_fixture("nextfile");
+        download(&f, 0, &a).await;
+        assert!(!f.root.join("data").join("multi").join("b.bin").exists());
+
+        let got = f.disk.read_block(&f.torrent, 0, 0, 16384).await;
+
+        assert_eq!(
+            status_of(&f),
+            crate::torrent::meta::TorrentStatus::Downloading as u8,
+            "not in error for a file nobody asked for"
+        );
+        assert!(!f.torrent.serving_suspended.load(Ordering::Relaxed));
+        assert_eq!(&got.expect("piece 0 is held")[..], &a[..]);
+    }
+
+    /// The same when the neighbour was held and its file has gone: the pieces
+    /// still there are served, and the torrent is parked by the first request
+    /// for the one that is not.
+    #[tokio::test]
+    async fn a_lost_file_parks_the_torrent_only_when_a_request_needs_it() {
+        let (f, a, b) = two_file_fixture("lostnext");
+        download(&f, 0, &a).await;
+        download(&f, 1, &b).await;
+        lose_file(&f, "b.bin");
+
+        let got = f.disk.read_block(&f.torrent, 0, 0, 16384).await;
+        assert_eq!(
+            status_of(&f),
+            crate::torrent::meta::TorrentStatus::Downloading as u8,
+            "piece 0 does not need the lost file"
+        );
+        assert_eq!(&got.expect("piece 0 is there")[..], &a[..]);
+
+        assert!(f.disk.read_block(&f.torrent, 1, 0, 16384).await.is_err());
+        assert_eq!(
+            status_of(&f),
+            crate::torrent::meta::TorrentStatus::Error as u8,
+            "piece 1 does"
+        );
+        assert!(f.torrent.serving_suspended.load(Ordering::Relaxed));
+    }
+
+    /// ⭐ What the disk holds where a piece is not held is not kept in the
+    /// read cache: once the piece is held (a check found it good, nothing
+    /// written by us), it is served from the disk, not from what was there
+    /// before.
+    #[tokio::test]
+    async fn bytes_of_a_piece_not_held_are_never_served_from_the_cache() {
+        let mut content = vec![1u8; 16384];
+        content.extend_from_slice(&[2u8; 16384]);
+        let f = fixture_in_pieces("unheld", &content, 16384);
+        download(&f, 0, &content[..16384]).await;
+        let path = f.root.join("data").join("payload.bin");
+        // Full length: piece 1 reads as zeros.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(content.len() as u64)
+            .unwrap();
+        f.disk.read_block(&f.torrent, 0, 0, 16384).await.unwrap();
+        let kept = f.disk.read_cache().holds(&slice_key(&f, 0));
+        assert_eq!(
+            kept.expect("piece 0 is kept").len(),
+            16384,
+            "piece 0 alone: piece 1 is not held"
+        );
+
+        std::fs::write(&path, &content).unwrap();
+        f.torrent.picker.get().unwrap().lock().unwrap().set_have(1);
+        let got = f.disk.read_block(&f.torrent, 1, 0, 16384).await.unwrap();
+        assert_eq!(&got[..], &content[16384..], "as the disk holds it now");
+    }
+
+    /// Small pieces still cost one disk read per slice: every held piece
+    /// around the one asked for comes with it, up to the first gap.
+    #[tokio::test]
+    async fn held_small_pieces_of_one_slice_cost_one_disk_read() {
+        const PIECE: usize = 16384;
+        let content = pattern(5, 8 * PIECE);
+        for gap in [None, Some(2u32)] {
+            let f = fixture_in_pieces(&format!("small-{gap:?}"), &content, PIECE);
+            for (i, c) in content.chunks(PIECE).enumerate() {
+                if Some(i as u32) != gap {
+                    download(&f, i as u32, c).await;
+                }
+            }
+            let path = f.root.join("data").join("payload.bin");
+            served_reads().lock().remove(&path);
+            let first = gap.map_or(0, |g| g + 1);
+            // From the middle: the run is read both ways.
+            for i in (first..8).rev() {
+                let at = i as usize * PIECE;
+                let got = f.disk.read_block(&f.torrent, i, 0, 16384).await.unwrap();
+                assert_eq!(&got[..], &content[at..at + PIECE], "piece {i}");
+            }
+            assert_eq!(served_reads().lock().get(&path), Some(&1), "gap {gap:?}");
+            // Before the gap: right, whatever the slice kept.
+            for i in 0..first.saturating_sub(1) {
+                let at = i as usize * PIECE;
+                let got = f.disk.read_block(&f.torrent, i, 0, 16384).await.unwrap();
+                assert_eq!(&got[..], &content[at..at + PIECE], "piece {i}");
+            }
+        }
     }
 
     /// The saved bitfield, if a record has been written at all.
