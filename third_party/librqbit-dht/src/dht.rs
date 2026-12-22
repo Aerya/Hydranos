@@ -1314,6 +1314,9 @@ impl DhtWorker {
                     // Hydra/Typhon patch (Windows): WSAECONNRESET (10054) following an ICMP
                     // port-unreachable is not fatal here — skip it and keep reading.
                     Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                    // Same there for a datagram longer than `buf` (WSAEMSGSIZE, 10040),
+                    // which other systems cut: it is dropped, the reader goes on.
+                    Err(e) if cfg!(windows) && e.raw_os_error() == Some(10040) => continue,
                     Err(e) => return Err(e).context("error reading from UDP socket"),
                 };
                 match bprotocol::deserialize_message::<ByteBufOwned>(&buf[..size]) {

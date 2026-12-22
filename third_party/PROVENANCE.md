@@ -15,6 +15,7 @@ below; anything a diff shows beyond this list is not ours.
 - `src/dht.rs`: at most 256 `get_peers` requests in flight.
 - `src/dht.rs`: per-request tracing spans at debug level instead of error.
 - `src/dht.rs`: the UDP reader skips `ConnectionReset` instead of stopping (Windows, error 10054).
+- `src/dht.rs`: the UDP reader skips a datagram longer than its buffer instead of stopping (Windows, error 10040).
 - `src/dht.rs`: `SIO_UDP_CONNRESET` off on the DHT socket (Windows).
 - `src/dht.rs`: `DhtConfig::bind_device` pins the socket with `SO_BINDTODEVICE`, and fails where that is not supported.
 - `src/dht.rs`: the node id is 20 random bytes (no client prefix), and the transaction id counter starts at a random value instead of 0.
@@ -34,6 +35,7 @@ below; anything a diff shows beyond this list is not ours.
 - sha256 of the .crate: `f7189f1ff66ca75055137a38b062ba7df9691d071b7172e5090997c62eb4b4de`
 - `Cargo.toml`: `windows-sys` 0.59 under `cfg(windows)`, `Win32_System_IO` included.
 - `src/socket.rs`: `SIO_UDP_CONNRESET` off on new UDP sockets (Windows).
+- `src/socket.rs`: `recv_from` skips a datagram longer than the buffer instead of failing (Windows, error 10040).
 
 ## Checking it
 
