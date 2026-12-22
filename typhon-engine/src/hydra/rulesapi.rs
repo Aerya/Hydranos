@@ -561,7 +561,7 @@ pub async fn preview(
 /// and the convergence check exactly as the event will run them, minus the
 /// cap, which an event of one torrent never reaches.
 fn preview_completion(state: &AppState, w: &Workflow) -> Result<serde_json::Value, String> {
-    let mut facts = gather_all(state, rulesrun::Want::of(w));
+    let mut facts = gather_all(state, rulesrun::Want::of(w))?;
     facts.retain(|f| f.progress < 100.0);
     let unbounded = Workflow {
         cap: usize::MAX,
@@ -593,7 +593,7 @@ fn preview_completion(state: &AppState, w: &Workflow) -> Result<serde_json::Valu
 /// the closest stand-in for what keeps arriving, judged by the filter and the
 /// convergence check exactly as the event will judge each new one.
 fn preview_added(state: &AppState, w: &Workflow) -> Result<serde_json::Value, String> {
-    let mut facts = gather_all(state, rulesrun::Want::of(w));
+    let mut facts = gather_all(state, rulesrun::Want::of(w))?;
     facts.retain(|f| f.added_age < RECENT_ADD_SECS);
     let unbounded = Workflow {
         cap: usize::MAX,
@@ -622,8 +622,8 @@ fn preview_added(state: &AppState, w: &Workflow) -> Result<serde_json::Value, St
 /// The window `preview_added` samples: a day of arrivals.
 const RECENT_ADD_SECS: f64 = 86400.0;
 
-/// Facts for every engine this node runs.
-fn gather_all(state: &AppState, want: rulesrun::Want) -> Vec<rules::Facts> {
+/// Facts for every engine this node runs, or why they cannot be read.
+fn gather_all(state: &AppState, want: rulesrun::Want) -> Result<Vec<rules::Facts>, String> {
     gather_all_with(state, &std::collections::HashMap::new(), want)
 }
 
@@ -666,7 +666,7 @@ const PENDING_SAMPLE: usize = 200;
 fn decide(state: &AppState, w: &Workflow, persist: bool) -> Result<Decision, String> {
     let now = crate::store::now_secs();
     if !rules::needs_link_scan(&w.when) {
-        let mut facts = gather_all(state, rulesrun::Want::of(w));
+        let mut facts = gather_all(state, rulesrun::Want::of(w))?;
         rulesrun::fill_tag_ages(&state.store, &w.when, &mut facts, now)?;
         let timed = rulesrun::track_since(&state.store, w, &facts, now, persist)?;
         let (matches, report) = rulesrun::evaluate_with(w, &facts, timed.as_ref())?;
@@ -696,7 +696,7 @@ fn decide(state: &AppState, w: &Workflow, persist: bool) -> Result<Decision, Str
         mut measured_at,
         links,
     } = rulesrun::links_from_measured(&cat, measured);
-    let mut facts = gather_all_with(state, &links, rulesrun::Want::of(w));
+    let mut facts = gather_all_with(state, &links, rulesrun::Want::of(w))?;
     rulesrun::fill_tag_ages(&state.store, &w.when, &mut facts, now)?;
     let timed = rulesrun::track_since(&state.store, w, &facts, now, persist)?;
     let (first, _) = rulesrun::evaluate_with(w, &facts, timed.as_ref())?;
@@ -766,11 +766,17 @@ fn pending_of(
     }
 }
 
+/// `gather_all`, with the link facts of a pass that has them.
+///
+/// ⭐ What the store could not say is not "no tag, no category, not paused",
+/// which a condition such as "does not have the tag keep" would take: a read
+/// that fails is an error, and a torrent the store has no readable row for is
+/// left out. It is judged again at the next pass.
 fn gather_all_with(
     state: &AppState,
     links: &std::collections::HashMap<String, crate::linkindex::LinkFacts>,
     want: rulesrun::Want,
-) -> Vec<rules::Facts> {
+) -> Result<Vec<rules::Facts>, String> {
     let ids: Vec<String> = state
         .engines
         .engines()
@@ -784,10 +790,17 @@ fn gather_all_with(
     // `gather` takes no connection: nothing after the rows needs one.
     let mut out = Vec::new();
     for id in ids {
-        let stored = state.store.workflow_facts(&id).unwrap_or_default();
-        out.extend(rulesrun::gather(&state.engines, &stored, &id, links, want));
+        let stored = state
+            .store
+            .workflow_facts(&id)
+            .map_err(|e| format!("the torrents of {id} cannot be read: {e}"))?;
+        out.extend(
+            rulesrun::gather(&state.engines, &stored, &id, links, want)
+                .into_iter()
+                .filter(|f| stored.contains_key(&f.info_hash)),
+        );
     }
-    out
+    Ok(out)
 }
 
 /// Whether the query asks for a dry run.
@@ -970,8 +983,9 @@ fn apply_matches(
 /// Is this torrent still one the rule deletes, judged on its facts as they are
 /// NOW and on the pass's own record of its `for` conditions? The decision may
 /// be minutes old when the action comes; a torrent that no longer matches is
-/// left alone. `None` when its facts cannot be read (it is gone from its
-/// engine): the action goes the way it always did.
+/// left alone. `None` when its facts cannot be read (the store does not
+/// answer, or the torrent is gone from its engine): nothing says it still
+/// matches, so it is left alone too.
 fn still_deletes(
     state: &AppState,
     w: &Workflow,
@@ -1108,21 +1122,21 @@ fn apply_matches_inner(
 
         // The last look: a delete is acted on only if the torrent still
         // matches on facts read now, not on those of the scan.
-        if m.actions.iter().any(rules::Action::is_delete)
-            && still_deletes(state, w, m, timed) == Some(false)
-        {
-            report.skipped += 1;
-            report.stale += 1;
-            let store = state.store.lock().unwrap();
-            rulesrun::log(
-                &store,
-                w,
-                m,
-                &action_name,
-                "skipped",
-                "no longer matches the rule: its facts changed since the decision",
-            );
-            continue;
+        if m.actions.iter().any(rules::Action::is_delete) {
+            let why = match still_deletes(state, w, m, timed) {
+                Some(true) => None,
+                Some(false) => {
+                    report.stale += 1;
+                    Some("no longer matches the rule: its facts changed since the decision")
+                }
+                None => Some("not deleted: its facts cannot be read now"),
+            };
+            if let Some(why) = why {
+                report.skipped += 1;
+                let store = state.store.lock().unwrap();
+                rulesrun::log(&store, w, m, &action_name, "skipped", why);
+                continue;
+            }
         }
 
         match rulesrun::apply(
@@ -3501,7 +3515,7 @@ mod one_number_tests {
         assert_eq!(order, vec![xseed.as_str(), two.as_str(), one.as_str()]);
 
         // The workflow facts.
-        let facts = gather_all(&s.state, Default::default());
+        let facts = gather_all(&s.state, Default::default()).unwrap();
         let ratio_of = |h: &str| {
             facts
                 .iter()
@@ -3851,3 +3865,7 @@ mod graduate_cap_tests;
 #[cfg(test)]
 #[path = "rulesapi_delete_files_tests.rs"]
 mod delete_files_tests;
+
+#[cfg(test)]
+#[path = "rulesapi_unreadable_tests.rs"]
+mod unreadable_tests;

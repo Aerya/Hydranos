@@ -1258,7 +1258,8 @@ impl StoreLock {
     /// Everything the store knows about one session's torrents, for a pass,
     /// keyed by info hash so the caller can join it to the engine's own view
     /// without a second query per torrent. Read page by page; the map is built
-    /// with the connection let go.
+    /// with the connection let go. A torrent whose row could not be read is
+    /// not in it: nothing is known of it.
     pub fn workflow_facts(
         &self,
         session: &str,
@@ -1272,7 +1273,15 @@ impl StoreLock {
                 .workflow_facts_page(session, &after, PAGE)?;
             let full = page.len() as i64 >= PAGE;
             let last = page.last().map(|(h, _)| h.clone());
-            out.extend(page);
+            for (hash, facts) in page {
+                match facts {
+                    Some(f) => {
+                        out.insert(hash, f);
+                    }
+                    None => tracing::warn!(session, info_hash = %hash,
+                        "a torrent's row cannot be read: no workflow acts on it"),
+                }
+            }
             match last {
                 Some(k) if full => after = k,
                 _ => return Ok(out),
@@ -2630,12 +2639,16 @@ impl Store {
     /// index-only scan and never opens the 4.7 GB table -- the same reason the
     /// listing is half a second instead of twenty-one. See
     /// `StoreLock::workflow_facts`, which walks the pages.
+    ///
+    /// `None` for a row whose values could not be read: it still counts in the
+    /// page, whose size says whether there is another. A read that fails is
+    /// an error, never a shorter page.
     fn workflow_facts_page(
         &self,
         session: &str,
         after: &str,
         limit: i64,
-    ) -> anyhow::Result<Vec<(String, WorkflowFacts)>> {
+    ) -> anyhow::Result<Vec<(String, Option<WorkflowFacts>)>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT info_hash, category, save_path, added_time, completed_time,
                     seeding_time, tags, paused
@@ -2643,9 +2656,8 @@ impl Store {
              ORDER BY info_hash LIMIT ?3",
         )?;
         let rows = stmt.query_map(rusqlite::params![session, after, limit], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                WorkflowFacts {
+            let facts = || -> rusqlite::Result<WorkflowFacts> {
+                Ok(WorkflowFacts {
                     category: r.get(1)?,
                     save_path: r.get(2)?,
                     added_time: r.get(3)?,
@@ -2653,10 +2665,11 @@ impl Store {
                     seeding_time: r.get(5)?,
                     tags: split_tags(&r.get::<_, String>(6)?),
                     paused: r.get::<_, i64>(7)? != 0,
-                },
-            ))
+                })
+            };
+            Ok((r.get::<_, String>(0)?, facts().ok()))
         })?;
-        Ok(rows.filter_map(Result::ok).collect())
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn workflows(&self) -> anyhow::Result<Vec<StoredWorkflow>> {
