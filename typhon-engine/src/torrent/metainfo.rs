@@ -509,12 +509,17 @@ pub const MAX_PIECE_LENGTH: u32 = 128 * 1024 * 1024;
 /// host this client would send ranged GETs to.
 pub const MAX_WEBSEEDS: usize = 8;
 
-/// A `url-list` as the client will use it: no empty entry, no repeat, and at
-/// most `MAX_WEBSEEDS`, in the order given.
+/// Longest web seed address, in bytes. The address of every file is built from
+/// it, and no server takes a longer one.
+const MAX_WEBSEED_URL: usize = 4096;
+
+/// A `url-list` as the client will use it: no empty entry, none past
+/// `MAX_WEBSEED_URL`, no repeat, and at most `MAX_WEBSEEDS`, in the order
+/// given.
 fn clean_url_list(raw: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for u in raw {
-        if u.is_empty() || out.contains(&u) {
+        if u.is_empty() || u.len() > MAX_WEBSEED_URL || out.contains(&u) {
             continue;
         }
         out.push(u);
@@ -2283,6 +2288,27 @@ mod tests {
                 assert_eq!(renamed.count(), 0, "accepted under other names");
             }
             Err(e) => assert!(e.contains("too long"), "{e}"),
+        }
+    }
+
+    /// ⭐ A web seed address is repeated for every file it serves: one longer
+    /// than any server takes is dropped, the torrent and its other mirrors stay.
+    #[test]
+    fn an_oversized_web_seed_address_is_dropped() {
+        let (mut bytes, _) = torrent_bytes(1);
+        bytes.pop();
+        bytes.extend_from_slice(b"8:url-listl");
+        bytes.extend(bstr(
+            format!("http://203.0.113.1/{}", "a".repeat(64 * 1024)).as_bytes(),
+        ));
+        bytes.extend(bstr(b"http://203.0.113.2/f/"));
+        bytes.extend_from_slice(b"ee");
+        for m in [
+            parse_torrent_bytes(&bytes).expect("a held torrent loads"),
+            parse_new_torrent_bytes(&bytes).expect("and it can be added"),
+        ] {
+            let sizes: Vec<usize> = m.url_list.iter().map(|u| u.len()).collect();
+            assert_eq!(sizes, ["http://203.0.113.2/f/".len()]);
         }
     }
 }
