@@ -1748,6 +1748,54 @@ mod tests {
         );
     }
 
+    /// `expect` is compared with what is left once the exceptions are taken out,
+    /// and the 409 gives that same number. So a row that comes in is seen even
+    /// when an excluded one went out of the filter at the same time.
+    #[tokio::test]
+    async fn expect_is_compared_with_what_the_exceptions_leave() {
+        let (s, h) = library("sel-expect-excluded");
+        let picked = |filter: &str, expect: usize| {
+            sel(json!({"filter": filter, "exclude": [{"hash": h[0]}], "expect": expect}))
+        };
+        // Three match, one is taken out: two are confirmed.
+        let got = resolve(&s.state, &picked("", 2)).await.unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|t| t.hash != h[0]));
+        let r = resolve(&s.state, &picked("", 1)).await.unwrap_err();
+        assert_eq!(r.status, StatusCode::CONFLICT);
+        assert_eq!(r.body["reason"], "grew");
+        assert_eq!(r.body["count"], 2, "the exception is not counted");
+        assert_eq!(r.body["expected"], 1);
+
+        // In `movies`, m1 is taken out and m2 confirmed; then m1 leaves the
+        // category and another torrent comes in.
+        let movies = picked("category=movies", 1);
+        assert_eq!(resolve(&s.state, &movies).await.unwrap().len(), 1);
+        s.state
+            .store
+            .lock()
+            .unwrap()
+            .bulk_edit(
+                &[(h[0].clone(), "hoard".to_string())],
+                crate::store::BulkEdit::Category("series"),
+            )
+            .unwrap();
+        crate::api::add_torrent_bytes(
+            &s.state,
+            &torrent("m3"),
+            "movies",
+            "/tmp",
+            "",
+            false,
+            true,
+            "hoard",
+        )
+        .expect("added");
+        let r = resolve(&s.state, &movies).await.unwrap_err();
+        assert_eq!(r.status, StatusCode::CONFLICT);
+        assert_eq!(r.body["count"], 2);
+    }
+
     async fn wait(s: &TestState, id: &str) -> Value {
         for _ in 0..200 {
             let r = get_job_route(
