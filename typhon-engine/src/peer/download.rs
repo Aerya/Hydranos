@@ -346,6 +346,7 @@ impl DownloadState {
     /// `PIECE_STALL_TIMEOUT`, so an unchoke soon after loses nothing.
     pub fn on_choke(&mut self) {
         self.peer_choking = true;
+        self.unbook(|_| true);
         while let Some(r) = self.inflight.pop_back() {
             self.pending_block_queue.push_front(r);
         }
@@ -370,8 +371,24 @@ impl DownloadState {
         else {
             return;
         };
+        self.unbook(|r| r.0 == index);
         self.inflight.remove(i);
         self.release(&[index]);
+    }
+
+    /// The requests on the wire that `gone` names will not be answered: their
+    /// bytes, booked when they were sent, go back to the download caps. To be
+    /// called before they leave `inflight`.
+    fn unbook(&self, gone: impl Fn(&(u32, u32, u32)) -> bool) {
+        let bytes: u64 = self
+            .inflight
+            .iter()
+            .filter(|&r| gone(r))
+            .map(|r| r.2 as u64)
+            .sum();
+        self.torrent
+            .rate_chain(crate::torrent::ratelimit::Dir::Down)
+            .give_back(bytes);
     }
 
     /// Is this peer holding any piece? Lets the session skip the clock read
@@ -403,6 +420,7 @@ impl DownloadState {
             .filter(|r| stalled.contains(&r.0))
             .copied()
             .collect();
+        self.unbook(|r| stalled.contains(&r.0));
         self.release(&stalled);
         let until = now + STALL_COOLDOWN;
         self.cooling.extend(stalled.into_iter().map(|p| (p, until)));
@@ -848,6 +866,7 @@ impl DownloadState {
     /// Called explicitly at the end of a session, and again by `Drop` for every
     /// other way out. Draining `started` makes the second call a no-op.
     pub fn on_disconnect(&mut self) {
+        self.unbook(|_| true);
         let pieces: Vec<u32> = self.started.keys().copied().collect();
         self.release(&pieces);
         self.pending_block_queue.clear();
@@ -2636,6 +2655,59 @@ mod release_tests {
         a.on_choke();
         a.on_reject(q, BLOCK_SIZE, BLOCK_SIZE);
         assert!(holds(&t, q, &a));
+    }
+
+    /// Under a download cap, a peer is asked for blocks and lets them go by
+    /// `lose`: the next block another peer is asked for does not pay for them.
+    /// 64 KiB/s: a burst of two blocks, then one every quarter of a second.
+    fn lost_requests_cost_nobody(lose: impl FnOnce(&mut DownloadState, &[(u32, u32, u32)])) {
+        use crate::torrent::ratelimit::{Admit, Dir, EngineRates, Gate};
+        let t = torrent(64, PIECE);
+        let rates = Arc::new(EngineRates::default());
+        rates.engine.down.set_rate(64 * 1024);
+        assert!(t.rates.set(rates).is_ok());
+
+        let mut a = peer(&t);
+        let mut gate = Gate::default();
+        let asked = a.get_requests_gated(|len| {
+            gate.admit(len as u64, &t.rate_chain(Dir::Down)) == Admit::Now
+        });
+        assert!(asked.len() >= 2, "the burst went out: {asked:?}");
+        lose(&mut a, &asked);
+
+        assert_eq!(
+            Gate::default().admit(BLOCK_SIZE as u64, &t.rate_chain(Dir::Down)),
+            Admit::Now,
+            "another peer waits for bytes that will never come"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_choke_gives_its_bytes_back_to_the_cap() {
+        lost_requests_cost_nobody(|a, _| a.on_choke());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reject_gives_its_bytes_back_to_the_cap() {
+        lost_requests_cost_nobody(|a, asked| {
+            for r in asked {
+                a.on_reject(r.0, r.1, r.2);
+            }
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_disconnect_gives_its_bytes_back_to_the_cap() {
+        lost_requests_cost_nobody(|a, _| a.on_disconnect());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stall_gives_its_bytes_back_to_the_cap() {
+        lost_requests_cost_nobody(|a, _| {
+            assert!(!a
+                .release_stalled(Instant::now() + PIECE_STALL_TIMEOUT)
+                .is_empty());
+        });
     }
 
     /// ⭐ Endgame: two peers on the same last piece. Each block is stored once,

@@ -1434,6 +1434,8 @@ pub async fn run_noting_seed(
         ul_total
     );
     dl.on_disconnect();
+    dl_gate.close(&torrent.rate_chain(Dir::Down));
+    ul_gate.close(&torrent.rate_chain(Dir::Up));
     // guard drops here -> peers.remove + peers_connected/interested decrement
     drop(guard);
 }

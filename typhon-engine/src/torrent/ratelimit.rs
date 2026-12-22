@@ -158,6 +158,35 @@ impl RateBucket {
             });
         send
     }
+
+    /// Put back `n` bytes that were booked and will not move. No more than an
+    /// idle bucket ever comes of it: a TAT in the past is worth one burst.
+    fn give_back(&self, n: u64) {
+        let rate = self.rate() as u128;
+        if rate == 0 {
+            return;
+        }
+        let cost = u64::try_from(n as u128 * 1_000_000_000 / rate).unwrap_or(u64::MAX);
+        let _ = self
+            .tat
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |tat| {
+                Some(tat.saturating_sub(cost))
+            });
+    }
+
+    /// How long after `now` a block booked now would go, in ns.
+    fn behind(&self, now: u64) -> u64 {
+        let rate = self.rate() as u128;
+        if rate == 0 {
+            return 0;
+        }
+        let burst = (rate * BURST_WINDOW_NS / 1_000_000_000).max(MIN_BURST_BYTES);
+        let tau = (burst * 1_000_000_000 / rate) as u64;
+        self.tat
+            .load(Ordering::Relaxed)
+            .saturating_sub(tau)
+            .saturating_sub(now)
+    }
 }
 
 /// An upload bucket and a download bucket.
@@ -247,6 +276,23 @@ impl<'a> Chain<'a> {
         }
         at
     }
+
+    /// Put back `n` booked bytes that will not move, on every limited level:
+    /// requests a peer refused or let go would otherwise be paid by the others.
+    pub fn give_back(&self, n: u64) {
+        if n > 0 {
+            for b in self.buckets() {
+                b.give_back(n);
+            }
+        }
+    }
+
+    /// How long a block booked now would wait.
+    pub fn behind(&self) -> Duration {
+        let now = now_ns();
+        let ns = self.buckets().map(|b| b.behind(now)).max().unwrap_or(0);
+        Duration::from_nanos(ns)
+    }
 }
 
 /// What a gate says about the next block.
@@ -304,6 +350,15 @@ impl Gate {
         }
         self.credit -= n;
         Admit::Now
+    }
+
+    /// The session is over: put back what it booked and never spent.
+    pub fn close(&mut self, chain: &Chain<'_>) {
+        // Booked under a rate that no longer holds: the bucket forgot it.
+        if self.generation == chain.generation() {
+            chain.give_back(self.credit);
+        }
+        *self = Gate::default();
     }
 }
 
@@ -509,6 +564,19 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+    }
+
+    /// A session that ends while it waits for a slot leaves the slot.
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_gate_leaves_its_slot() {
+        let engine = EngineRates::default();
+        engine.engine.down.set_rate(1024);
+        let chain = Chain::new(None, &engine, Dir::Down);
+        let mut gate = Gate::default();
+        while gate.admit(16384, &chain) == Admit::Now {}
+        let before = chain.behind();
+        gate.close(&chain);
+        assert_eq!(before - chain.behind(), Duration::from_secs(16));
     }
 
     #[test]
