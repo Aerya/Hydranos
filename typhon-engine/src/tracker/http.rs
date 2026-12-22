@@ -178,6 +178,11 @@ fn escape_controls(text: &str) -> String {
     out
 }
 
+/// Longest `tracker id` kept, in bytes. It is held per torrent and tracker and
+/// sent back in the URL of every later announce, so one that would not fit
+/// there is ignored: cut, it would be another id.
+const MAX_TRACKER_ID: usize = 1024;
+
 /// The retry hint carried by an announce error, if any.
 ///
 /// Errors cross the crate boundary as strings -- the runner classifies them,
@@ -539,7 +544,7 @@ pub(crate) fn parse_announce_response(data: &[u8]) -> Result<AnnounceResponse, S
     let tracker_id = dict
         .get("tracker id")
         .and_then(text_of)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty() && s.len() <= MAX_TRACKER_ID);
     let warning = dict
         .get("warning message")
         .and_then(text_of)
@@ -1880,5 +1885,22 @@ mod refusal_text_tests {
             assert!(err.len() < 1000, "{} bytes", err.len());
             assert!(!err.chars().any(char::is_control), "{err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tracker_id_tests {
+    use super::*;
+
+    /// ⭐ A `tracker id` is kept per tracker and sent back in the URL: one no
+    /// URL could carry is ignored, an ordinary one is kept whole.
+    #[test]
+    fn an_oversized_tracker_id_is_ignored() {
+        let id = |n: usize| {
+            let body = format!("d8:intervali1800e10:tracker id{n}:{}e", "i".repeat(n));
+            parse_announce_response(body.as_bytes()).unwrap().tracker_id
+        };
+        assert_eq!(id(500_000).map(|s| s.len()), None);
+        assert_eq!(id(1024).map(|s| s.len()), Some(1024));
     }
 }
