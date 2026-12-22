@@ -4162,10 +4162,11 @@ function _isKeySelected(key, row) {
     return _selected.has(key);
 }
 // What every selection action sends: the rows, or the filter and its exceptions
-// with the count the operator saw (the daemon refuses a filter that grew).
+// with the count the operator saw (the daemon refuses a filter that grew). That
+// is the count without the exceptions, which the daemon leaves out of its own.
 function _selectionPayload() {
     if (_selAll) {
-        return { filter: _selAll.filter, view: _selAll.view, exclude: [..._selAll.exclude.values()], expect: _selAll.count };
+        return { filter: _selAll.filter, view: _selAll.view, exclude: [..._selAll.exclude.values()], expect: _selCount() };
     }
     return { items: [..._selected.values()].map(v => ({ hash: _selHash(v), agent: _selAgent(v), mode: _selMode(v) || "" })) };
 }
@@ -4637,8 +4638,13 @@ async function _runSelection(action, params, label, selection) {
             const ok = await hydraConfirm(t("The filter now matches {n} torrents, not {m}. Apply to all {n}?",
                 { n: fmtInt(j.count), m: fmtInt(j.expected) }));
             if (!ok) return null;
-            body.selection.expect = j.count;
-            if (_selAll && !selection) _selAll.count = j.count;
+            const sel = body.selection;
+            sel.expect = j.count;
+            // The filter's own count holds the rows taken out as well.
+            if (_selAll && _selAll.filter === sel.filter && _selAll.view === sel.view) {
+                _selAll.count = j.count + (sel.exclude || []).length;
+                _syncSelectAllButtons();
+            }
             continue;
         }
         if (!r.ok || !j || !j.job) {
