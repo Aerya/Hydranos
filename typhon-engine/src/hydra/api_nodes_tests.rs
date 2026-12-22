@@ -888,3 +888,34 @@ async fn a_slow_node_does_not_hold_up_the_moves_to_the_others() {
     assert_eq!(state_of(&late), "failed", "its deadline was looked at");
     assert!(held_locally(&s, &stuck));
 }
+
+/// A torrent whose files are being moved on this node is not dropped, and its
+/// handoff not ended, until that move is over.
+#[tokio::test]
+async fn a_handoff_waits_for_a_local_move_of_the_same_torrent() {
+    for kind in ["graduate", "move_data"] {
+        let s = st(&format!("handoff-local-{kind}"));
+        let name = format!("handoff-local-{kind}-alpha");
+        let hash = add_with_data(&s, &name);
+        let honest = Prover::Honest(content_of(&name));
+        let node = node_with_vpn1_proving(hash.clone(), 1.0, honest).await;
+        declare(&s, "seedbox", &node.url, NODE_KEY);
+        let id = wait_job(&s, &hash, "seedbox", "vpn1", far_future());
+        let local = s
+            .store
+            .lock()
+            .unwrap()
+            .create_job(kind, &hash, "{}", 16384)
+            .unwrap();
+        let state_of = |id: &str| s.store.lock().unwrap().job(id).unwrap().state;
+
+        assert_eq!(handoff_watch_once(&s.state).await, 0, "{kind}");
+        assert_eq!(state_of(&id), "waiting", "{kind}: neither done nor failed");
+        assert!(held_locally(&s, &hash), "{kind}: still here");
+
+        s.store.lock().unwrap().cancel_job(&local);
+        assert_eq!(handoff_watch_once(&s.state).await, 1, "{kind}");
+        assert_eq!(state_of(&id), "done", "{kind}");
+        assert!(!held_locally(&s, &hash), "{kind}: dropped once proven");
+    }
+}

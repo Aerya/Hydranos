@@ -1477,6 +1477,13 @@ async fn handoff_watch_node(
             fail_if_past_deadline(state, &job, &node_name, deadline);
             continue;
         }
+        // Its files are on their way to another folder: no engine may hold it to
+        // check the node's proof against, and the store refuses to let go of
+        // it. Asked again once that has ended.
+        if local_move_pending(&state.store.lock().unwrap(), &job.info_hash) {
+            fail_if_past_deadline(state, &job, &node_name, deadline);
+            continue;
+        }
         match crate::nodes::remote_progress(&node.url, &node.api_key, &job.info_hash, &engine).await
         {
             Ok(Some(progress)) if progress >= 1.0 => {
@@ -1526,11 +1533,12 @@ async fn handoff_watch_node(
                         continue;
                     }
                 }
-                let settled = state
-                    .store
-                    .lock()
-                    .unwrap()
-                    .settle_waiting_job(&job.id, "done", "");
+                let settled = {
+                    let store = state.store.lock().unwrap();
+                    // One queued while the node was answering.
+                    !local_move_pending(&store, &job.info_hash)
+                        && store.settle_waiting_job(&job.id, "done", "")
+                };
                 if settled {
                     tracing::info!(hash = %job.info_hash, node = %node_name, "handoff complete, dropping the local copy");
                     crate::store::log_store(
@@ -1558,6 +1566,13 @@ async fn handoff_watch_node(
         fail_if_past_deadline(state, &job, &node_name, deadline);
     }
     dropped
+}
+
+/// Whether a move or a graduation of this torrent's files on this node is
+/// queued, running or being cancelled.
+fn local_move_pending(store: &crate::store::Store, info_hash: &str) -> bool {
+    let hash = info_hash.to_lowercase();
+    store.job_pending_for("graduate", &hash) || store.job_pending_for("move_data", &hash)
 }
 
 /// Keep with a waiting handoff the pieces its node has yet to prove, so that a
