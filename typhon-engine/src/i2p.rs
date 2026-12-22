@@ -32,7 +32,11 @@ pub struct Session {
     password: String,
     peers: Mutex<lru::LruCache<SocketAddr, String>>,
     cancel: CancellationToken,
-    lookup: tokio::sync::mpsc::Sender<Lookup>,
+    /// Names to resolve, for the trackers and for the peers. One name at a time
+    /// goes to the router, and the trackers' go first: a tracker can list as
+    /// many peers that do not exist as it likes.
+    tracker_lookup: tokio::sync::mpsc::Sender<Lookup>,
+    peer_lookup: tokio::sync::mpsc::Sender<Lookup>,
     names: Mutex<lru::LruCache<String, String>>,
 }
 impl std::fmt::Debug for Session {
@@ -259,7 +263,9 @@ impl Session {
             .to_string();
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let peer_listener = TcpListener::bind("127.0.0.1:0").await?;
-        let (lookup, mut queries) = tokio::sync::mpsc::channel::<Lookup>(128);
+        let (tracker_lookup, mut tracker_queries) =
+            tokio::sync::mpsc::channel::<Lookup>(TRACKER_SLOTS);
+        let (peer_lookup, mut peer_queries) = tokio::sync::mpsc::channel::<Lookup>(PEER_SLOTS);
         let session = Arc::new(Self {
             sam: at,
             id,
@@ -271,7 +277,8 @@ impl Session {
                 std::num::NonZeroUsize::new(MAX_DESTINATIONS).unwrap(),
             )),
             cancel: CancellationToken::new(),
-            lookup,
+            tracker_lookup,
+            peer_lookup,
             names: Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_DESTINATIONS).unwrap(),
             )),
@@ -288,9 +295,11 @@ impl Session {
             loop {
                 let mut byte = [0];
                 let request = tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => break,
                     _ = control.read(&mut byte) => break,
-                    request = queries.recv() => request,
+                    request = tracker_queries.recv() => request,
+                    request = peer_queries.recv() => request,
                 };
                 let Some((name, reply)) = request else { break };
                 // Resolve on the control connection which owns the tunnels.
@@ -325,7 +334,10 @@ impl Session {
         });
         // Distinct loopback endpoints keep tracker admission independent of
         // pending peer handshakes. Both use the same SAM identity and password.
-        for (listener, limit) in [(listener, TRACKER_SLOTS), (peer_listener, PEER_SLOTS)] {
+        for (listener, limit, lookup) in [
+            (listener, TRACKER_SLOTS, session.tracker_lookup.clone()),
+            (peer_listener, PEER_SLOTS, session.peer_lookup.clone()),
+        ] {
             let weak = Arc::downgrade(&session);
             let slots = Arc::new(tokio::sync::Semaphore::new(limit));
             let cancel = session.cancel.clone();
@@ -343,9 +355,10 @@ impl Session {
                             Err(_) => break,
                         },
                     };
+                    let lookup = lookup.clone();
                     tokio::spawn(async move {
                         let cancel = session.cancel.clone();
-                        tokio::select! { _ = cancel.cancelled() => {}, _ = session.serve(stream, permit) => {} }
+                        tokio::select! { _ = cancel.cancelled() => {}, _ = session.serve(stream, permit, &lookup) => {} }
                     });
                 }
             });
@@ -408,7 +421,11 @@ impl Session {
         peers.put(addr, canonical);
         Ok(addr)
     }
-    async fn connect(&self, destination: &str) -> std::io::Result<TcpStream> {
+    async fn connect(
+        &self,
+        destination: &str,
+        lookup: &tokio::sync::mpsc::Sender<Lookup>,
+    ) -> std::io::Result<TcpStream> {
         if self.stopped() {
             return Err(invalid("I2P session disconnected; restart the daemon"));
         }
@@ -432,7 +449,7 @@ impl Session {
             } else {
                 let (reply, result) = tokio::sync::oneshot::channel();
                 let value = tokio::time::timeout(TIMEOUT, async {
-                    self.lookup
+                    lookup
                         .send((destination.to_string(), reply))
                         .await
                         .map_err(|_| invalid("SAM control disconnected"))?;
@@ -465,6 +482,7 @@ impl Session {
         &self,
         mut local: TcpStream,
         permit: tokio::sync::OwnedSemaphorePermit,
+        lookup: &tokio::sync::mpsc::Sender<Lookup>,
     ) -> std::io::Result<()> {
         // A random RFC1929 password prevents other local processes from using
         // this adapter as an unauthenticated I2P proxy.
@@ -530,7 +548,9 @@ impl Session {
         .await
         .map_err(|_| invalid("SOCKS handshake timeout"))??;
         let mut remote =
-            match tokio::time::timeout(Duration::from_secs(180), self.connect(&target)).await {
+            match tokio::time::timeout(Duration::from_secs(180), self.connect(&target, lookup))
+                .await
+            {
                 Ok(Ok(s)) => s,
                 _ => {
                     local.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await?;

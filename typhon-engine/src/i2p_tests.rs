@@ -33,7 +33,11 @@ async fn router(body: Vec<u8>) -> Router {
                         while let Ok(query) = line(&mut socket).await {
                             events.lock().unwrap().push(query.clone());
                             assert!(query.starts_with("NAMING LOOKUP "));
-                            if query == "NAMING LOOKUP NAME=slow.i2p" {
+                            if query.starts_with("NAMING LOOKUP NAME=gone") {
+                                // A name nobody publishes: found out slowly.
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                                socket.write_all(b"NAMING REPLY RESULT=KEY_NOT_FOUND\n").await.unwrap();
+                            } else if query == "NAMING LOOKUP NAME=slow.i2p" {
                                 // Split a late reply across the caller deadline.
                                 socket.write_all(b"NAMING REPLY RESULT=OK VALUE=").await.unwrap();
                                 tokio::time::sleep(TIMEOUT + Duration::from_secs(1)).await;
@@ -398,10 +402,13 @@ async fn i2p_lookup_timeout_preserves_session_and_drains_a_partial_late_reply() 
     let router = router(Vec::new()).await;
     let session = Session::start(&router.at.to_string()).await.unwrap();
     // Keep an established stream open across the failed lookup.
-    let mut existing = session.connect(&"C".repeat(516)).await.unwrap();
+    let mut existing = session
+        .connect(&"C".repeat(516), &session.peer_lookup)
+        .await
+        .unwrap();
     tokio::time::pause();
     let s = session.clone();
-    let slow = tokio::spawn(async move { s.connect("slow.i2p").await });
+    let slow = tokio::spawn(async move { s.connect("slow.i2p", &s.peer_lookup).await });
     while !router
         .log
         .lock()
@@ -428,7 +435,10 @@ async fn i2p_lookup_timeout_preserves_session_and_drains_a_partial_late_reply() 
     assert_eq!(&echoed, b"ping");
     tokio::time::advance(Duration::from_secs(2)).await;
     tokio::time::resume();
-    let mut next = session.connect("next.i2p").await.unwrap();
+    let mut next = session
+        .connect("next.i2p", &session.peer_lookup)
+        .await
+        .unwrap();
     next.write_all(b"pong").await.unwrap();
     next.read_exact(&mut echoed).await.unwrap();
     assert_eq!(&echoed, b"pong");
@@ -614,6 +624,50 @@ async fn i2p_another_spelling_of_a_destination_does_not_replace_it() {
         assert_eq!(field(dialled, "DESTINATION="), Some(full.as_str()));
     }
     session.close();
+}
+
+/// Looking up peers that do not exist does not hold a tracker's name back.
+#[tokio::test]
+async fn i2p_a_tracker_is_looked_up_before_the_peers_waiting() {
+    let router = router(b"d8:intervali1800e5:peers0:e".to_vec()).await;
+    let session = Session::start(&router.at.to_string()).await.unwrap();
+    let mut pending = tokio::task::JoinSet::new();
+    for i in 0..PEER_SLOTS {
+        let name = format!("gone{}.b32.i2p", base32(&Sha256::digest(i.to_be_bytes())));
+        let peer = session.register(&name).unwrap();
+        let s = session.clone();
+        pending.spawn(async move { connect_handle(&s, peer).await });
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        router
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|q| q.starts_with("NAMING LOOKUP NAME=gone")),
+        "the peers are being looked up"
+    );
+    let answer = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::tracker::http::announce_on(
+            "http://tracker.i2p/announce",
+            &[7; 20],
+            b"-HY0001-abcdefghijkl",
+            6881,
+            0,
+            0,
+            1,
+            "started",
+            "",
+            &session.proxy_url(),
+        ),
+    )
+    .await
+    .expect("the tracker waited behind the peers");
+    assert!(answer.is_ok(), "{answer:?}");
+    session.close();
+    pending.abort_all();
 }
 
 #[tokio::test]
