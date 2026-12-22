@@ -116,6 +116,10 @@ pub struct DownloadState {
     /// is O(pieces) under the torrent's picker mutex, and a peer sets how
     /// often it is asked by how often it sends a message.
     empty_pick_epoch: Option<u64>,
+    /// The picker's `epoch` when a piece found for this peer could not be
+    /// started for want of memory, and that piece's size: not looked for again
+    /// until the epoch has moved or a piece of that size may be started.
+    refused_pick: Option<(u64, u32)>,
     /// How many pieces we held, and when, at the last look at whether this
     /// peer still has one we lack (see `nothing_left_to_want`).
     interest_checked: Option<(u32, Instant)>,
@@ -142,6 +146,7 @@ impl DownloadState {
             addr_told: false,
             peer_has_any: false,
             empty_pick_epoch: None,
+            refused_pick: None,
         }
     }
 
@@ -460,17 +465,53 @@ impl DownloadState {
     }
 
     /// Check if we should send Interested to this peer.
-    pub fn should_be_interested(&self) -> bool {
+    ///
+    /// Asked at every message while we are not interested, so it walks the
+    /// pieces no more often than `get_requests` does.
+    pub fn should_be_interested(&mut self) -> bool {
         if !self.is_downloading() {
             return false;
         }
-        if let Some(picker) = self.torrent.picker.get() {
-            let p = picker.lock().unwrap();
-            p.pick_piece_for(&self.peer_bitfield, Some(self.owner))
-                .is_some()
-        } else {
-            false
+        let Some(picker) = self.torrent.picker.get() else {
+            return false;
+        };
+        let p = picker.lock().unwrap();
+        if self.nothing_to_pick(&p) {
+            return false;
         }
+        let found = p
+            .pick_piece_for(&self.peer_bitfield, Some(self.owner))
+            .is_some();
+        if !found {
+            self.empty_pick_epoch = Some(p.epoch());
+        }
+        found
+    }
+
+    /// Would `pick_piece_for` find nothing for this peer, as far as can be told
+    /// without walking the pieces? So for a peer that has announced nothing,
+    /// and while nothing that could change an empty answer has changed since.
+    fn nothing_to_pick(&self, picker: &piece_picker::PiecePicker) -> bool {
+        !self.peer_has_any
+            || (self.empty_pick_epoch == Some(picker.epoch())
+                // This one comes free with the clock, which moves no epoch.
+                && !picker.parole_takeover_for(&self.peer_bitfield, self.owner))
+    }
+
+    /// Would one more piece of `size` take this session past what it may hold?
+    fn over_share(&self, picker: &piece_picker::PiecePicker, size: u32) -> bool {
+        if self.started.is_empty() {
+            return false;
+        }
+        let held: u64 = self
+            .started
+            .keys()
+            .map(|&p| self.torrent.meta.piece_size(p) as u64)
+            .sum();
+        self.started.len() >= MAX_STARTED_PIECES
+            || picker
+                .mem_budget()
+                .is_some_and(|b| b > 0 && held + size as u64 > b / SESSION_BUDGET_SHARE)
     }
 
     /// Generate Request messages to send. Returns vec of (piece, offset, length).
@@ -553,16 +594,21 @@ impl DownloadState {
                 self.inflight.push_back(req);
                 continue;
             }
-            // Queue empty — pick the next piece. Not for a peer that has
-            // announced nothing, and not again while nothing it could
-            // change has changed since a pick that found nothing.
-            if !self.peer_has_any {
+            // Queue empty — pick the next piece, unless it is known that
+            // there is none, or none that could be started.
+            if self.nothing_to_pick(&picker) {
                 break;
             }
-            // A piece on parole comes free with the clock, which moves no
-            // epoch: the cache cannot vouch for an empty answer then.
-            if self.empty_pick_epoch == Some(picker.epoch()) && !picker.has_parole() {
-                break;
+            if let Some((epoch, size)) = self.refused_pick {
+                if epoch == picker.epoch() {
+                    if self.over_share(&picker, size) {
+                        break;
+                    }
+                    if !picker.may_start(size) {
+                        self.held_back = true;
+                        break;
+                    }
+                }
             }
             // In the endgame (no free piece left) the picker hands out pieces
             // already reserved by others: the same piece is meant to be asked
@@ -593,18 +639,9 @@ impl DownloadState {
             // Not more than a fair share of what this session may hold: the
             // pieces it already has started stay its own, and no new one
             // is reserved for it past the cap.
-            if !self.started.is_empty() {
-                let held: u64 = self
-                    .started
-                    .keys()
-                    .map(|&p| self.torrent.meta.piece_size(p) as u64)
-                    .sum();
-                let over_share = picker
-                    .mem_budget()
-                    .is_some_and(|b| b > 0 && held + piece_size as u64 > b / SESSION_BUDGET_SHARE);
-                if self.started.len() >= MAX_STARTED_PIECES || over_share {
-                    break;
-                }
+            if self.over_share(&picker, piece_size) {
+                self.refused_pick = Some((picker.epoch(), piece_size));
+                break;
             }
             // The engine's download memory is spent: start nothing new until
             // pieces in flight finish and their writes return. Joining one
@@ -615,6 +652,7 @@ impl DownloadState {
                 picker.start_piece_within_budget(piece, piece_size, BLOCK_SIZE, self.owner)
             else {
                 self.held_back = true;
+                self.refused_pick = Some((picker.epoch(), piece_size));
                 break;
             };
             self.pending_block_queue.extend(piece_requests);
@@ -1459,6 +1497,47 @@ mod tests {
         assert!(!dl.get_requests().is_empty(), "a new Have is not held back");
     }
 
+    /// ⭐ The same for the question asked while we are not interested, which is
+    /// put again at every message, keep-alives included.
+    #[test]
+    fn asking_whether_a_peer_is_interesting_does_not_walk_at_each_message() {
+        let walks = |t: &TorrentState| {
+            let p = t.picker.get().unwrap().lock().unwrap();
+            p.scans.load(Ordering::Relaxed)
+        };
+        let t = downloading(4096, 16384);
+        let mut dl = state(t.clone());
+        dl.on_have_none();
+        for _ in 0..1000 {
+            assert!(!dl.should_be_interested());
+        }
+        assert!(walks(&t) <= 1, "{} walks, peer with nothing", walks(&t));
+
+        // A peer whose only piece another session is fetching, with or
+        // without a piece on parole somewhere in the torrent.
+        for parole in [false, true] {
+            let t = downloading(4096, 16384);
+            {
+                let mut p = t.picker.get().unwrap().lock().unwrap();
+                p.start_piece(0, 16384, BLOCK_SIZE, piece_picker::new_owner());
+                if parole {
+                    p.put_on_parole(9);
+                    p.start_piece(9, 16384, BLOCK_SIZE, piece_picker::new_owner());
+                }
+            }
+            let mut dl = state(t.clone());
+            assert!(dl.on_have(0));
+            dl.on_unchoke();
+            for _ in 0..1000 {
+                assert!(!dl.should_be_interested());
+                assert!(dl.get_requests().is_empty());
+            }
+            assert!(walks(&t) <= 2, "{} walks, parole {parole}", walks(&t));
+            assert!(dl.on_have(5));
+            assert!(dl.should_be_interested(), "a new Have is seen at once");
+        }
+    }
+
     #[test]
     fn a_choked_peer_is_asked_for_nothing() {
         let mut dl = state(downloading(64, 2 * 1024 * 1024));
@@ -2227,6 +2306,29 @@ mod release_tests {
             mem.committed(),
             mem.budget()
         );
+    }
+
+    /// A message from a peer the budget holds back does not walk the pieces
+    /// again while nothing has changed; memory given back is seen at once.
+    #[test]
+    fn a_session_held_back_by_the_budget_does_not_walk_at_each_message() {
+        let mem = Arc::new(piece_picker::PieceMem::default());
+        mem.set_budget(PIECE as u64);
+        let t = torrent(4096, PIECE);
+        budgeted(&t, &mem);
+        let spent = mem.hold_write(PIECE as u64);
+        let mut a = peer(&t);
+        for _ in 0..1000 {
+            assert!(a.get_requests().is_empty());
+            assert!(a.held_back_by().is_some(), "it waits for memory");
+        }
+        let scans = {
+            let p = t.picker.get().unwrap().lock().unwrap();
+            p.scans.load(Ordering::Relaxed)
+        };
+        assert!(scans <= 2, "{scans} walks for 1000 messages");
+        drop(spent);
+        assert!(!a.get_requests().is_empty(), "memory came back");
     }
 
     /// A paused torrent asks for nothing new; the stall delay is what lets

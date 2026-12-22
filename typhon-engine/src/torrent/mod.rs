@@ -10042,7 +10042,7 @@ mod manager_tests {
     /// A started download of the stopped, seed-only kind: what the peer path
     /// and the tracker see of it.
     fn assert_barred_and_honest(mgr: &Arc<TorrentManager>, t: &Arc<TorrentState>) {
-        let dl = crate::peer::download::DownloadState::new(t.clone(), mgr.disk().clone());
+        let mut dl = crate::peer::download::DownloadState::new(t.clone(), mgr.disk().clone());
         assert!(!dl.is_downloading(), "it must not request");
         assert!(!dl.should_be_interested());
         assert_eq!(

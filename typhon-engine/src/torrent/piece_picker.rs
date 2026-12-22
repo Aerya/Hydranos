@@ -1281,10 +1281,15 @@ impl PiecePicker {
         self.convicted.remove(&owner);
     }
 
-    /// Is any piece on parole? Such a piece comes free again with the clock
-    /// (`PAROLE_IDLE`), which moves no `epoch`.
-    pub fn has_parole(&self) -> bool {
-        !self.parole.is_empty()
+    /// Has a piece on parole that this peer holds come free for `owner` to take
+    /// over? It does so with the clock (`PAROLE_IDLE`), which moves no `epoch`.
+    /// Walks the pieces on parole, not the torrent.
+    pub fn parole_takeover_for(&self, peer_has: &[u8], owner: Owner) -> bool {
+        self.parole.iter().any(|&piece| {
+            self.pending.contains_key(&piece)
+                && peer_has_piece(peer_has, piece)
+                && !self.held_back_from_pick(piece, Some(owner))
+        })
     }
 
     /// Test hook: make the fetcher of `piece` look idle for longer than
