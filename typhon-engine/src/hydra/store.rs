@@ -2341,8 +2341,11 @@ impl Store {
         Ok(())
     }
 
-    /// Every torrent's own share limits, by hash. A store without the table
-    /// (a read-only bench copy) answers an error the callers read as "none".
+    /// Every torrent's own share limits, by hash. An error when the table
+    /// could not be read to its end: part of it is not the table, and a caller
+    /// that acts on it would treat an exempted torrent as one that follows its
+    /// engine. A row whose values cannot be read exempts its own torrent, so
+    /// that one bad row does not switch off every other torrent's limits.
     pub fn share_limits_all(
         &self,
     ) -> anyhow::Result<std::collections::HashMap<String, crate::sharelimits::TorrentShareLimits>>
@@ -2351,16 +2354,23 @@ impl Store {
             "SELECT info_hash, ratio, seeding_minutes, inactive_minutes FROM share_limits",
         )?;
         let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                crate::sharelimits::TorrentShareLimits {
+            let limits = || -> rusqlite::Result<_> {
+                Ok(crate::sharelimits::TorrentShareLimits {
                     ratio: r.get(1)?,
                     seeding_minutes: r.get(2)?,
                     inactive_minutes: r.get(3)?,
-                },
+                })
+            };
+            Ok((
+                r.get::<_, String>(0)?,
+                limits().unwrap_or(crate::sharelimits::TorrentShareLimits {
+                    ratio: -1.0,
+                    seeding_minutes: -1,
+                    inactive_minutes: -1,
+                }),
             ))
         })?;
-        Ok(rows.filter_map(Result::ok).collect())
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// One torrent's own share limits; all -2 when it has none.
@@ -4724,11 +4734,12 @@ impl Store {
     /// Read by the download slot manager on every pass. The intent lives here
     /// and nowhere else, so a scheduler that does not ask cannot tell "the
     /// human stopped this" from "I parked this myself" -- and will happily
-    /// restart the first, which is the bug this exists to prevent.
+    /// restart the first, which is the bug this exists to prevent. The whole
+    /// list or an error, for the same reason.
     pub fn paused_hashes(&self, session: &str) -> anyhow::Result<Vec<String>> {
         let mut stmt = self.conn.prepare(PAUSED_HASHES_SQL)?;
         let rows = stmt.query_map(rusqlite::params![session], |r| r.get::<_, String>(0))?;
-        Ok(rows.filter_map(Result::ok).collect())
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Whether any torrent is stored, in any session. `Ok(false)` only when

@@ -273,14 +273,19 @@ pub fn engine_limits_in(cfg: &crate::config::Config, engine_id: &str) -> EngineS
         .unwrap_or_default()
 }
 
-/// Every torrent's own limits, or none when the store cannot say.
+/// Every torrent's own limits, or none when the store cannot say. To show
+/// them; what acts on them reads `read_overrides`.
 pub fn overrides(state: &AppState) -> HashMap<String, TorrentShareLimits> {
+    read_overrides(state).unwrap_or_default()
+}
+
+/// Every torrent's own limits, or why the store cannot say.
+pub fn read_overrides(state: &AppState) -> anyhow::Result<HashMap<String, TorrentShareLimits>> {
     state
         .store
         .read()
-        .ok()
-        .and_then(|s| s.share_limits_all().ok())
-        .unwrap_or_default()
+        .map_err(|_| anyhow::anyhow!("store lock"))?
+        .share_limits_all()
 }
 
 /// The six fields qBittorrent's `torrents/info` and `properties` carry: the
@@ -1332,5 +1337,102 @@ mod worker_tests {
             (own.ratio, own.seeding_minutes, own.inactive_minutes),
             (1.5, 4320, -2)
         );
+    }
+
+    const REMOVE_AT_ONE: &str = "max_ratio = 1.0\nshare_limit_action = \"remove_with_files\"";
+
+    /// A seed exempted from every limit, and one the operator stopped, both
+    /// far past the engine's ratio, with their files.
+    fn exempt_and_stopped(
+        s: &TestState,
+    ) -> [(String, std::sync::Arc<TorrentState>, std::path::PathBuf); 2] {
+        let exempt = seed(s, "exempt", 5, 0);
+        super::set_torrent_limits(
+            &s.state,
+            std::slice::from_ref(&exempt.0),
+            Some(-1.0),
+            None,
+            None,
+        )
+        .unwrap();
+        let stopped = seed(s, "stopped", 5, 0);
+        s.store
+            .lock()
+            .unwrap()
+            .set_paused(&stopped.0, "race", true)
+            .unwrap();
+        [exempt, stopped]
+    }
+
+    /// The store answers nothing: no torrent is known to be free of an
+    /// exemption or of the operator's stop, so none is removed.
+    #[test]
+    fn a_store_that_cannot_be_read_removes_nothing() {
+        let s = state("sl-unreadable", REMOVE_AT_ONE, Some("0"));
+        let kept = exempt_and_stopped(&s);
+        assert_eq!(
+            pass(&s, &mut ShareLimitBook::default(), NOW).removed,
+            0,
+            "witness: both are spared while the store answers"
+        );
+        s.store.break_connections_for_tests();
+        let out = pass(&s, &mut ShareLimitBook::default(), NOW);
+        assert_eq!((out.removed, out.stopped), (0, 0));
+        for (hash, _, file) in &kept {
+            assert!(file.exists(), "its file is still there");
+            assert!(crate::api::find_torrent(&s.state, hash).is_some());
+        }
+    }
+
+    /// The table of limits fails part of the way: what was read before the
+    /// failure is not the whole of it, and nothing is removed on it.
+    #[test]
+    fn a_table_of_limits_read_in_part_removes_nothing() {
+        let s = state("sl-partial", REMOVE_AT_ONE, Some("0"));
+        let (hash, _, file) = seed(&s, "exempt", 5, 0);
+        super::set_torrent_limits(
+            &s.state,
+            std::slice::from_ref(&hash),
+            Some(-1.0),
+            None,
+            None,
+        )
+        .unwrap();
+        s.store.lock().unwrap().execute_batch_for_tests(
+            "ALTER TABLE share_limits RENAME TO share_limits_data;
+             CREATE VIEW share_limits AS SELECT info_hash,
+                 abs(-9223372036854775807 - 1) AS ratio, seeding_minutes, inactive_minutes
+             FROM share_limits_data;",
+        );
+        let out = pass(&s, &mut ShareLimitBook::default(), NOW);
+        assert_eq!((out.removed, out.stopped), (0, 0));
+        assert!(file.exists(), "its file is still there");
+        assert!(crate::api::find_torrent(&s.state, &hash).is_some());
+    }
+
+    /// One torrent's limits cannot be read: that one is left alone, and the
+    /// others keep the limits they had.
+    #[test]
+    fn one_unreadable_row_of_limits_holds_its_own_torrent_only() {
+        let s = state("sl-one-row", REMOVE_AT_ONE, Some("0"));
+        let (exempt, _, kept) = seed(&s, "exempt", 5, 0);
+        let (plain, _, _) = seed(&s, "plain", 5, 0);
+        super::set_torrent_limits(
+            &s.state,
+            std::slice::from_ref(&exempt),
+            Some(-1.0),
+            None,
+            None,
+        )
+        .unwrap();
+        s.store
+            .lock()
+            .unwrap()
+            .execute_batch_for_tests("UPDATE share_limits SET ratio = 'junk';");
+        let out = pass(&s, &mut ShareLimitBook::default(), NOW);
+        assert_eq!(out.removed, 1);
+        assert!(kept.exists(), "its file is still there");
+        assert!(crate::api::find_torrent(&s.state, &exempt).is_some());
+        assert!(crate::api::find_torrent(&s.state, &plain).is_none());
     }
 }

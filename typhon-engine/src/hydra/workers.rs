@@ -124,21 +124,24 @@ pub fn spawn_download_slots(
             }
             // Read once per pass, not once per torrent: this is a ceiling of a
             // few dozen slots against a catalogue of hundreds of thousands.
-            let paused: std::collections::HashSet<String> = match store.read() {
-                Ok(store) => store
-                    .paused_hashes(&engine_id)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect(),
-                Err(_) => Default::default(),
+            //
+            // A store that does not answer is not one where nobody paused or
+            // pinned anything: the pass is skipped, or it would start what the
+            // operator stopped.
+            let read = || -> anyhow::Result<(Vec<String>, Vec<String>)> {
+                let s = store.read().map_err(|_| anyhow::anyhow!("store lock"))?;
+                Ok((s.paused_hashes(&engine_id)?, s.pinned(&engine_id)?))
             };
-            let forced: std::collections::HashSet<String> = match store.read() {
-                Ok(store) => store
-                    .pinned(&engine_id)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect(),
-                Err(_) => Default::default(),
+            let (paused, forced) = match read() {
+                Ok((p, f)) => (
+                    p.into_iter().collect::<std::collections::HashSet<String>>(),
+                    f.into_iter().collect::<std::collections::HashSet<String>>(),
+                ),
+                Err(e) => {
+                    tracing::warn!(engine = %engine_id, error = %e,
+                        "queue: the store cannot be read, pass skipped");
+                    continue;
+                }
             };
             enforce_queue(
                 &manager,
@@ -548,6 +551,9 @@ pub fn spawn_share_limits(
 /// declaration is held the same way, as the drain holds it: an unknown rule
 /// is not "no rule". The operator opts a tracker in by declaring its hours,
 /// 0 included.
+///
+/// And nothing at all when the store cannot say which torrents have limits of
+/// their own or which ones the operator stopped: the next pass asks again.
 pub fn share_limits_pass(
     state: &crate::api::AppState,
     manager: &Arc<TorrentManager>,
@@ -558,8 +564,17 @@ pub fn share_limits_pass(
 ) -> ShareLimitOutcome {
     use crate::sharelimits::{effective, reached, Action};
     let engine = crate::sharelimits::engine_limits_in(cfg, engine_id);
-    let overrides = crate::sharelimits::overrides(state);
     let mut out = ShareLimitOutcome::default();
+    let unread = |what: &str, e: &anyhow::Error| {
+        tracing::warn!(engine = %engine_id, error = %e, "share limits: {what} cannot be read, pass skipped");
+    };
+    let overrides = match crate::sharelimits::read_overrides(state) {
+        Ok(o) => o,
+        Err(e) => {
+            unread("the torrents' own limits", &e);
+            return out;
+        }
+    };
     let candidates: Vec<Arc<typhon_engine::torrent::meta::TorrentState>> = if engine.any() {
         manager.all()
     } else {
@@ -575,14 +590,18 @@ pub fn share_limits_pass(
         book.held.clear();
         return out;
     }
-    let paused: std::collections::HashSet<String> = state
+    let paused = state
         .store
         .read()
-        .ok()
-        .and_then(|s| s.paused_hashes(engine_id).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+        .map_err(|_| anyhow::anyhow!("store lock"))
+        .and_then(|s| s.paused_hashes(engine_id));
+    let paused: std::collections::HashSet<String> = match paused {
+        Ok(p) => p.into_iter().collect(),
+        Err(e) => {
+            unread("the torrents the operator stopped", &e);
+            return out;
+        }
+    };
     let follow = crate::sharelimits::TorrentShareLimits::default();
     book.pass = book.pass.wrapping_add(1);
     let stamp = book.pass;
