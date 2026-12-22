@@ -1470,7 +1470,7 @@ async fn add_torrent(state: &AppState, args: &Value) -> Result<Value, String> {
     .map_err(|e| format!("add panicked: {e}"))?;
     let (hash, name) = res?;
     let engine = api::find_torrent(state, &hash).map(|(e, _)| e);
-    Ok(json!({"info_hash": hash, "name": name, "engine": engine}))
+    Ok(json!({"info_hash": hash, "name": untrusted(&name, NAME_CHARS), "engine": engine}))
 }
 
 async fn delete_torrents(state: &AppState, args: &Value) -> Result<Value, String> {
