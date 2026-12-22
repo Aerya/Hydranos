@@ -669,6 +669,7 @@ fn look(io: &dyn Io, progress: &Progress, ids: &[Id], tally: Option<&mut Tally>)
         .map(|(&c, (_, fs))| {
             let stats: Vec<_> = fs.iter().map(|(_, st)| *st).collect();
             files += stats.len();
+            c.note_volume(&stats);
             rulesrun::link_row(c, &stats, now)
         })
         .collect();

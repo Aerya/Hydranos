@@ -477,6 +477,33 @@ impl CatalogueEntry {
     }
 }
 
+impl CatalogueEntry {
+    /// The scan found every file of this copy whole: when the engine never
+    /// recorded the filesystem they are on (a seed that never had a peer, one
+    /// that was moved), record it now. It is what tells, once they are gone,
+    /// files deleted from a disk that is not mounted (`proven_deleted`).
+    pub fn note_volume(&self, stats: &[Option<crate::platform::FileId>]) {
+        let t = match &self.source {
+            CatalogueFiles::Torrent(t) => t.upgrade(),
+            #[cfg(test)]
+            CatalogueFiles::Fixed(_) => None,
+        };
+        let Some(t) = t else { return };
+        if t.data_vol.load(Ordering::Relaxed) != 0 || stats.len() != t.meta.files.len() {
+            return;
+        }
+        let whole = t
+            .meta
+            .files
+            .iter()
+            .zip(stats)
+            .all(|(f, st)| f.length == 0 || st.is_some_and(|s| s.size >= f.length));
+        if whole {
+            t.note_data_vol_of_files();
+        }
+    }
+}
+
 /// The store's half of the catalogue, per engine: which copies it knows.
 /// The only part that needs a store connection, taken a page at a time (see
 /// `StoreLock::session_hashes`) so that no request waits for the whole read.
@@ -1847,24 +1874,83 @@ pub fn is_due(w: &crate::store::StoredWorkflow, now: i64) -> bool {
 /// ⚠️ Deliberately not a re-evaluation of the whole rule. The condition may
 /// have stopped holding for a dozen reasons between the pass and the action;
 /// this guards the one whose cost is irreversible.
+///
+/// ⭐ When the scan found no file at all, the files have to be PROVEN deleted
+/// (`proven_deleted`): a disk that is not mounted leaves an empty folder that
+/// looks the same.
 pub fn link_guard(host: &EngineHost, m: &Match, cached: &LinkFacts) -> Result<(), String> {
-    let (files, base) = guard_files(host, m)?;
-    linkindex::guard(&files, &base, cached)
+    let (t, files, base) = guard_files(host, m)?;
+    linkindex::guard(&files, &base, cached)?;
+    if cached.data_missing {
+        proven_deleted(&t, &files)?;
+    }
+    Ok(())
+}
+
+/// Are these files, which the scan could not read, gone from the very
+/// filesystem they were on? Anything else is a doubt, and refuses: a file that
+/// is back, one that cannot be looked at, a folder that belongs to another
+/// filesystem than the one recorded when the data was last known good, a FUSE
+/// pool (one of its disks may be out), no filesystem recorded.
+///
+/// The same reading as the engine's own "files gone or disk offline", except
+/// that with nothing recorded the engine goes by the folders, and a removal
+/// does not. Where the system names no filesystem (Windows) an unmounted
+/// disk's save path is gone, which `linkindex::guard` has refused already.
+fn proven_deleted(
+    t: &typhon_engine::torrent::meta::TorrentState,
+    files: &[std::path::PathBuf],
+) -> Result<(), String> {
+    use std::io::ErrorKind;
+    use typhon_engine::torrent::volume;
+    for f in files {
+        match std::fs::symlink_metadata(f) {
+            Ok(_) => return Err("refused: files the scan did not find are there now".into()),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(_) => return Err("refused: the files cannot be looked at".into()),
+        }
+    }
+    let Some(first) = files.first() else {
+        return Ok(());
+    };
+    if volume::is_pooled(first) {
+        return Err("refused: the files are on a pool, one of whose disks may be missing".into());
+    }
+    match (t.data_vol.load(Ordering::Relaxed), volume::volume_id(first)) {
+        (_, None) => Ok(()),
+        (0, _) => Err(
+            "refused: the disk the files were on was never recorded, so it may not be mounted"
+                .into(),
+        ),
+        (was, Some(now)) if was != now => {
+            Err("refused: the disk the files were on is not mounted here".into())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The guard of a deletion decided on `shared_blocks`: the files are measured
 /// again, now, and anything but "no file shares blocks" refuses -- a clone made
 /// since the scan, or a filesystem that cannot say.
 pub fn shared_blocks_guard(host: &EngineHost, m: &Match) -> Result<(), String> {
-    let (files, _) = guard_files(host, m)?;
+    let (_, files, _) = guard_files(host, m)?;
     linkindex::guard_shared_blocks(&files)
 }
 
-/// The torrent's files on disk, and its save path, for the guards.
+/// The torrent, its files on disk, and its save path, for the guards.
+// A one-off shape; naming it would add an alias that nothing else uses.
+#[allow(clippy::type_complexity)]
 fn guard_files(
     host: &EngineHost,
     m: &Match,
-) -> Result<(Vec<std::path::PathBuf>, std::path::PathBuf), String> {
+) -> Result<
+    (
+        Arc<typhon_engine::torrent::meta::TorrentState>,
+        Vec<std::path::PathBuf>,
+        std::path::PathBuf,
+    ),
+    String,
+> {
     let Some(engine) = host.engines().iter().find(|e| e.id == m.engine) else {
         return Err(format!("engine {} is not running here", m.engine));
     };
@@ -1887,7 +1973,8 @@ fn guard_files(
         .filter(|&i| t.meta.files[i].length > 0)
         .map(|i| t.meta.disk_path(base, i))
         .collect();
-    Ok((files, base.to_path_buf()))
+    let base = base.to_path_buf();
+    Ok((t, files, base))
 }
 
 /// Record what happened, including what did not.
@@ -3151,6 +3238,101 @@ mod tests {
             link_guard(&s.state.engines, &guard_match(&h, "hoard"), &measured(1, 0)),
             Ok(())
         );
+    }
+
+    /// A torrent whose one file is not there, under a folder that is: its hash
+    /// after its recorded filesystem was set by `recorded` from the folder's.
+    #[cfg(unix)]
+    fn absent_file(tag: &str, recorded: impl Fn(u64) -> u64) -> (TestState, String) {
+        let s = guard_state(tag);
+        let h = guard_add(&s, "hoard", &guard_torrent("one.bin", 16384, &[]));
+        let here = typhon_engine::torrent::volume::volume_id(&s.dir.join("data")).unwrap();
+        let t = s
+            .state
+            .engines
+            .get("hoard")
+            .unwrap()
+            .manager
+            .get(&crate::store::hex20(&h).unwrap())
+            .unwrap();
+        t.data_vol.store(recorded(here), Relaxed);
+        (s, h)
+    }
+
+    /// What the scan says of a torrent with no readable file.
+    fn nothing_read() -> LinkFacts {
+        LinkFacts {
+            data_missing: true,
+            ..Default::default()
+        }
+    }
+
+    /// The folder is there and empty, but it is not the filesystem the files
+    /// were on: a disk that is not mounted, not files that were deleted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_guard_refuses_files_absent_from_a_mount_point_with_no_disk() {
+        let (s, h) = absent_file("guard-unmounted", |here| here.wrapping_add(1));
+        let m = guard_match(&h, "hoard");
+        assert!(link_guard(&s.state.engines, &m, &nothing_read()).is_err());
+        let calls = std::cell::Cell::new(0);
+        assert!(run_delete(&s, &m, Some(&nothing_read()), &calls).is_err());
+        assert_eq!(calls.get(), 0, "the delete was never asked for");
+        assert!(in_engine(&s, "hoard", &h));
+    }
+
+    /// No filesystem was ever recorded: deleted or not mounted, nobody knows.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_guard_refuses_absent_files_whose_filesystem_is_not_known() {
+        let (s, h) = absent_file("guard-unknown-vol", |_| 0);
+        let m = guard_match(&h, "hoard");
+        assert!(link_guard(&s.state.engines, &m, &nothing_read()).is_err());
+    }
+
+    /// A seed that never had a peer has no recorded filesystem: the link scan
+    /// that finds its files records it, and a later deletion is recognised.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_link_scan_records_the_filesystem_of_the_files_it_finds() {
+        let s = guard_state("guard-scan-vol");
+        let h = guard_add(&s, "hoard", &guard_torrent("one.bin", 16384, &[]));
+        let t = s
+            .state
+            .engines
+            .get("hoard")
+            .unwrap()
+            .manager
+            .get(&crate::store::hex20(&h).unwrap())
+            .unwrap();
+        let file = s.dir.join("data/one.bin");
+        put_file(&file, 16384);
+        t.data_vol.store(0, Relaxed);
+        assert_eq!(
+            crate::linkscan::walk_once(&s.state.engines, &s.state.store),
+            1
+        );
+        assert_ne!(t.data_vol.load(Relaxed), 0, "recorded by the scan");
+        std::fs::remove_file(&file).unwrap();
+        let m = guard_match(&h, "hoard");
+        assert_eq!(link_guard(&s.state.engines, &m, &nothing_read()), Ok(()));
+    }
+
+    /// Absent from the very filesystem they were on: deleted, and a rule on
+    /// `data_missing` takes the torrent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_guard_allows_files_deleted_from_the_disk_they_were_on() {
+        let (s, h) = absent_file("guard-deleted", |here| here);
+        let m = guard_match(&h, "hoard");
+        let calls = std::cell::Cell::new(0);
+        assert_eq!(
+            run_delete(&s, &m, Some(&nothing_read()), &calls),
+            Ok(()),
+            "the disk is there and the files are not"
+        );
+        assert_eq!(calls.get(), 1);
+        assert!(!in_engine(&s, "hoard", &h));
     }
 
     /// The delete runs through the API's own route: the torrent leaves its
