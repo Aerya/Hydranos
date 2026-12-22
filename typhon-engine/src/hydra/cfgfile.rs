@@ -62,7 +62,9 @@ pub const ROOTS_REFUSED: &str =
 /// and the folders a path named through the API must lie under; they are set
 /// in the config file by hand only: no route may write them, whatever section
 /// and key a request names. Every route that edits the file writes
-/// through here, so this is the one place that holds the rule.
+/// through here, so this is the one place that holds the rule. The one
+/// exception is the settings reset over a file that does not parse: it has no
+/// list to compare with, and writes the lists of the running configuration.
 ///
 /// Refused too (with `InvalidData` and the reason) when the daemon would not
 /// start on the new text (`Config::check`), unless that was already so of the

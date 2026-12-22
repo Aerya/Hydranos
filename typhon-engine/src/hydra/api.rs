@@ -17151,8 +17151,26 @@ async fn post_settings_reset(
         )
             .into_response();
     };
-    let live: toml::Value =
-        toml::from_str(&current).unwrap_or(toml::Value::Table(Default::default()));
+    let empty = || toml::Value::Table(Default::default());
+    let parsed: Option<toml::Value> = toml::from_str(&current).ok();
+    // What is carried over is read from the file, or, when it does not parse,
+    // from the configuration that is running: taken from nothing, the reset
+    // would drop the key, the login and the folders of the operator it is
+    // meant to help.
+    let live = match &parsed {
+        Some(v) => v.clone(),
+        None => match toml::Value::try_from(&*state.cfg()) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!("[api] settings reset: cannot read the running configuration: {e}");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": "cannot read what the reset must keep: nothing was changed"})),
+                )
+                    .into_response();
+            }
+        },
+    };
 
     // Marked like the file written at first start: the template chooses no
     // network mode (`config::Network::mode_unconfirmed`).
@@ -17283,7 +17301,15 @@ async fn post_settings_reset(
         )
             .into_response();
     }
-    if crate::cfgfile::write_edit(&state.config_path, &doc).is_err() {
+    // `write_edit` compares the folder lists with the file's, and an unreadable
+    // file has none. They come from the running configuration then, which no
+    // route changes either: the rule holds.
+    let written = if parsed.is_some() {
+        crate::cfgfile::write_edit(&state.config_path, &doc)
+    } else {
+        crate::cfgfile::write_atomic(&state.config_path, &doc)
+    };
+    if written.is_err() {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": "cannot write the config"})),
@@ -17302,7 +17328,8 @@ async fn post_settings_reset(
     let mut answer = serde_json::json!({
         "backup": backup,
         "preserved": kept,
-        "reset": settings_not_kept(&live, &written),
+        // An unreadable file: what it set besides is not known.
+        "reset": settings_not_kept(&parsed.unwrap_or_else(empty), &written),
         "status": "ok",
     });
     if was_armed {

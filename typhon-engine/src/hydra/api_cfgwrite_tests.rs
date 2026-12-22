@@ -354,3 +354,43 @@ async fn a_settings_reset_writes_a_file_that_loads() {
     assert_eq!(c.daemon.tls_cert, "");
     assert_eq!(c.race.trusted_proxies, None);
 }
+
+/// The file does not parse any more: the reset takes what it always keeps from
+/// the configuration that is running, not from a file it cannot read.
+#[tokio::test]
+async fn a_reset_over_an_unreadable_file_keeps_what_is_running() {
+    let hash = "$2b$12$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234";
+    let s = state_from(
+        "cfgw-reset-unreadable",
+        &format!(
+            "[daemon]\napi_key = \"{KEY}\"\ndata_dir = \"/srv/state\"\n\
+             download_roots = [\"/srv/downloads\"]\nprivate_files = true\n\
+             [auth]\nusername = \"admin\"\npassword_hash = \"{hash}\"\n\
+             [mcp]\ntorrent_roots = [\"/srv/watch\"]\n"
+        ),
+    );
+    std::fs::write(&s.config_path, "[daemon").unwrap();
+    let r = post_settings_reset(State(s.state.clone()), RawQuery(None), keyed(KEY)).await;
+    let status = r.status();
+    let answer = body_json(r).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+
+    assert!(
+        key_authorised(&s.state, &keyed(KEY), ""),
+        "the API key still opens: {answer}"
+    );
+    let c = Config::load(&s.config_path).expect("loads");
+    assert_eq!(c.daemon.api_key, KEY);
+    assert_eq!(c.daemon.data_dir, "/srv/state");
+    assert_eq!(c.daemon.download_roots, ["/srv/downloads"]);
+    assert!(c.daemon.private_files);
+    assert_eq!(c.auth.username, "admin");
+    assert_eq!(c.auth.password_hash, hash);
+    assert_eq!(c.mcp.torrent_roots, ["/srv/watch"]);
+    assert_eq!(c.race.trusted_proxies, None, "absent stays absent");
+    assert_eq!(
+        std::fs::read_to_string(answer["backup"].as_str().unwrap()).unwrap(),
+        "[daemon",
+        "the file as it was is still backed up"
+    );
+}
