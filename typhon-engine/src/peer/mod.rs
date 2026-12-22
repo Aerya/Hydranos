@@ -1007,7 +1007,8 @@ pub fn accepts_inbound(t: &crate::torrent::meta::TorrentState) -> bool {
     !t.is_paused.load(Ordering::Relaxed) && !t.is_removed.load(Ordering::Relaxed)
 }
 
-/// Inbound connections still in their handshake, all listeners together.
+/// Inbound connections still in their handshake, all listeners together, TCP
+/// and uTP each on their own.
 /// A handshake takes a round trip or two; these bound what silent sockets can
 /// hold for the 30 s the handshake is given, before any torrent is named.
 const MAX_HANDSHAKING: usize = 4096;
@@ -1028,6 +1029,9 @@ struct HandshakeBudget {
 }
 
 static HANDSHAKE_BUDGET: HandshakeBudget = HandshakeBudget::new(MAX_HANDSHAKING);
+/// uTP's own: a uTP connection exists from its first datagram, whose source
+/// address proves nothing, so what fills this one leaves TCP its places.
+static UTP_HANDSHAKE_BUDGET: HandshakeBudget = HandshakeBudget::new(MAX_HANDSHAKING);
 
 /// Inbound connections closed unread because too many were already in their
 /// handshake, from that source or overall.
@@ -1233,7 +1237,15 @@ impl HandshakeBudget {
         }
     }
 
+    #[cfg(test)]
     fn take(&'static self, ip: std::net::IpAddr) -> Option<HandshakeSlot> {
+        self.take_as(ip, source_is_shared(ip))
+    }
+
+    /// `shared`: every peer behind a proxy or a container's port mapping comes
+    /// from this one address (`source_is_shared`). It may hold half the budget,
+    /// where a single host has its few places.
+    fn take_as(&'static self, ip: std::net::IpAddr, shared: bool) -> Option<HandshakeSlot> {
         use std::sync::atomic::Ordering;
         let before = self.total.fetch_add(1, Ordering::Relaxed);
         if before >= self.max {
@@ -1242,7 +1254,9 @@ impl HandshakeBudget {
         }
         // More than three quarters of the budget in use: the per-source
         // allowance shrinks.
-        let cap = if (before + 1) * 4 > self.max * 3 {
+        let cap = if shared {
+            (self.max / 2) as u32
+        } else if (before + 1) * 4 > self.max * 3 {
             MAX_HANDSHAKING_PER_SOURCE_BUSY
         } else {
             MAX_HANDSHAKING_PER_SOURCE
@@ -1263,9 +1277,21 @@ impl HandshakeBudget {
     }
 }
 
+/// The budget a connection draws on, by its transport.
+fn handshake_budget(utp: bool) -> &'static HandshakeBudget {
+    if utp {
+        &UTP_HANDSHAKE_BUDGET
+    } else {
+        &HANDSHAKE_BUDGET
+    }
+}
+
 impl HandshakeSlot {
-    fn take(ip: std::net::IpAddr) -> Option<HandshakeSlot> {
-        HANDSHAKE_BUDGET.take(ip)
+    /// `i2p`: the address stands for one destination, never for several peers.
+    fn take(ip: std::net::IpAddr, utp: bool, i2p: bool) -> Option<HandshakeSlot> {
+        // Not the loopback: what connects from there is this host.
+        let shared = source_is_shared(ip) && !handshake_source(ip).is_loopback();
+        handshake_budget(utp).take_as(ip, !i2p && shared)
     }
 }
 
@@ -1407,6 +1433,7 @@ pub(crate) async fn handle_incoming(
     use tokio_util::codec::Framed;
 
     let i2p_transport = matches!(&stream, PeerTransport::I2p(_));
+    let utp_transport = matches!(&stream, PeerTransport::Utp(_));
     // Before anything costs: no handshake, no MSE, no log line per attempt
     // from a range somebody filtered precisely because it knocks a lot.
     if crate::ipfilter::blocked(addr.ip()) {
@@ -1422,7 +1449,7 @@ pub(crate) async fn handle_incoming(
         INBOUND_REFUSED_IGNORED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return;
     }
-    let Some(slot) = HandshakeSlot::take(addr.ip()) else {
+    let Some(slot) = HandshakeSlot::take(addr.ip(), utp_transport, i2p_transport) else {
         INBOUND_REFUSED_BUSY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return;
     };
@@ -2082,6 +2109,33 @@ mod n4_handshake_budget_tests {
         for _ in 0..32 {
             again.push(b.take(ip("192.0.2.200")).expect("quiet again"));
         }
+    }
+
+    /// Every remote peer behind a port mapping or a relay comes from its one
+    /// private address: that address may hold more than one host would, but
+    /// never the whole budget.
+    #[test]
+    fn a_shared_address_holds_more_than_one_host_and_less_than_all() {
+        let b = budget(100);
+        let mut held = Vec::new();
+        for i in 0..50 {
+            held.push(
+                b.take(ip("172.17.0.1"))
+                    .unwrap_or_else(|| panic!("refused at {i}")),
+            );
+        }
+        assert!(b.take(ip("172.17.0.1")).is_none(), "half is its share");
+        assert!(b.take(ip("192.0.2.1")).is_some(), "others still get in");
+    }
+
+    /// A uTP connection exists from its first datagram, whose source proves
+    /// nothing: what those fill must not close the door to TCP.
+    #[test]
+    fn utp_and_tcp_handshakes_do_not_share_a_budget() {
+        assert!(!std::ptr::eq(
+            handshake_budget(true),
+            handshake_budget(false)
+        ));
     }
 
     /// The global cap itself is unchanged.
