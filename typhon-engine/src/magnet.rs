@@ -602,7 +602,48 @@ impl Drop for Departure {
 /// keeps such a torrent off the DHT. The `private` flag that says so is in the
 /// info dict, which is what we do not have yet.
 fn may_ask_dht(trackers: &[String]) -> bool {
-    !trackers.iter().any(|t| crate::tracker::carries_key(t))
+    !trackers
+        .iter()
+        .any(|t| crate::tracker::carries_key(t) || may_carry_key(t))
+}
+
+/// Whether a tracker URL may hold a key `carries_key` does not recognise: a
+/// parameter named like one, whatever its value, or a path segment or value
+/// that is 16 digits or hex letters, or 32 letters. Asked before the DHT only:
+/// there a doubt costs a public magnet one source of peers, and the other way
+/// round it publishes a private torrent's hash with our address.
+fn may_carry_key(tracker_url: &str) -> bool {
+    const NAMES: [&str; 13] = [
+        "passkey",
+        "pass_key",
+        "torrent_pass",
+        "authkey",
+        "auth_key",
+        "auth",
+        "apikey",
+        "api_key",
+        "key",
+        "secret",
+        "token",
+        "pid",
+        "uk",
+    ];
+    let shaped = |s: &str| {
+        (s.len() >= 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            || (s.len() >= 32 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+    };
+    let Some((_, rest)) = tracker_url.split_once("://") else {
+        return false;
+    };
+    let rest = rest.split('#').next().unwrap_or("");
+    let (base, query) = rest.split_once('?').unwrap_or((rest, ""));
+    base.split('/').skip(1).any(shaped)
+        || query
+            .split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .any(|(name, v)| {
+                shaped(v) || (!v.is_empty() && NAMES.iter().any(|n| name.eq_ignore_ascii_case(n)))
+            })
 }
 
 /// Ask the DHT for peers, bounded by the discovery budget.
@@ -681,6 +722,33 @@ mod tests {
                 !may_ask_dht(&[public.clone(), private.to_string()]),
                 "{private}"
             );
+        }
+    }
+
+    /// A key is not always letters and digits mixed: digits alone, hex or a
+    /// long run of letters alone, or a short one under a parameter that names
+    /// it keep the hash off the DHT too. What public trackers write does not.
+    #[test]
+    fn a_magnet_key_of_any_shape_keeps_it_off_the_dht() {
+        for private in [
+            "https://t.example/announce?passkey=12345678901234567890", // leak-ok: made up
+            "https://t.example/12345678901234567890/announce",
+            "https://t.example/abcdefabcdefabcdef/announce",
+            "https://t.example/QwErTyUiOpAsDfGhJkLzXcVbNmQwErTy/announce",
+            "https://t.example/announce.php?pid=a1b2c3",
+            "udp://t.example:1337/announce?authkey=short",
+        ] {
+            assert!(!may_ask_dht(&[private.to_string()]), "{private}");
+        }
+        for public in [
+            "udp://t.example:1337/announce",
+            "http://t.example/announce.php",
+            "http://t.example:80/public-tracker-announce",
+            "http://t.example/publictrackerannounce",
+            "https://t.example/tracker2/announce?compact=1&passkey=",
+            "wss://t.example",
+        ] {
+            assert!(may_ask_dht(&[public.to_string()]), "{public}");
         }
     }
 
