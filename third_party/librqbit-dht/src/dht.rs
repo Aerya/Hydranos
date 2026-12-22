@@ -283,7 +283,7 @@ impl RecursiveRequestCallbacks for RecursiveRequestCallbacksFindNodes {
         let mut rt = req.dht.routing_table.write();
         match rt.add_node(target_node, addr) {
             InsertResult::WasExisting | InsertResult::ReplacedBad(_) | InsertResult::Added => {
-                rt.mark_outgoing_request(&target_node);
+                rt.mark_outgoing_request(&target_node, addr);
             }
             InsertResult::Ignored => {}
         }
@@ -293,7 +293,7 @@ impl RecursiveRequestCallbacks for RecursiveRequestCallbacksFindNodes {
         &self,
         req: &RecursiveRequest<Self>,
         target_node: Id20,
-        _addr: SocketAddr,
+        addr: SocketAddr,
         resp: &anyhow::Result<ResponseOrError>,
     ) {
         let mut table = req.dht.routing_table.write();
@@ -301,14 +301,14 @@ impl RecursiveRequestCallbacks for RecursiveRequestCallbacksFindNodes {
             // The id it was listed under is the one it answers with, or it is
             // not that node: one host cannot be many.
             Ok(ResponseOrError::Response(r)) if r.id != target_node => {
-                trace!("{_addr} answered as {:?}, not {target_node:?}", r.id);
-                table.remove_node(&target_node);
+                trace!("{addr} answered as {:?}, not {target_node:?}", r.id);
+                table.remove_node(&target_node, addr);
             }
             Ok(_) => {
-                table.mark_response(&target_node);
+                table.mark_response(&target_node, addr);
             }
             Err(_) => {
-                table.mark_error(&target_node);
+                table.mark_error(&target_node, addr);
             }
         }
     }
@@ -1249,16 +1249,16 @@ impl DhtWorker {
                 r = rx.recv() => {
                     let (id, addr) = r.unwrap();
                     futs.push(async move {
-                        self.dht.routing_table.write().mark_outgoing_request(&id);
+                        self.dht.routing_table.write().mark_outgoing_request(&id, addr);
                         match self.dht.request(Request::Ping, addr).await {
                             Ok(ResponseOrError::Response(r)) if r.id != id => {
-                                self.dht.routing_table.write().remove_node(&id);
+                                self.dht.routing_table.write().remove_node(&id, addr);
                             },
                             Ok(_) => {
-                                self.dht.routing_table.write().mark_response(&id);
+                                self.dht.routing_table.write().mark_response(&id, addr);
                             },
                             Err(e) => {
-                                self.dht.routing_table.write().mark_error(&id);
+                                self.dht.routing_table.write().mark_error(&id, addr);
                                 debug!("error: {e:#}");
                             }
                         }
@@ -2194,6 +2194,18 @@ mod tests {
         (node, rx)
     }
 
+    /// A DHT node over loopback whose only bootstrap node names nobody.
+    async fn quiet_node() -> Arc<DhtState> {
+        let (boot, _) = fake_one_host_many_ids(0).await;
+        DhtState::with_config(DhtConfig {
+            listen_addr: Some("127.0.0.1:0".parse().unwrap()),
+            bootstrap_addrs: Some(vec![boot.to_string()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+    }
+
     fn find_node_request(
         dht: Arc<DhtState>,
         node_tx: Sender<(Option<Id20>, SocketAddr, usize)>,
@@ -2209,6 +2221,60 @@ mod tests {
             node_tx,
             callbacks: RecursiveRequestCallbacksFindNodes {},
         }
+    }
+
+    /// The address and the failures in a row of a node of the table.
+    fn held(node: &DhtState, id: Id20) -> Option<(SocketAddr, bool)> {
+        node.with_routing_table(|t| {
+            t.iter()
+                .find(|n| n.id() == id)
+                .map(|n| (n.addr(), matches!(n.status(Instant::now()), NodeStatus::Bad)))
+        })
+    }
+
+    // A node of the table is judged by its own address: another host listed
+    // under its id, answering as somebody else, does not remove it.
+    #[tokio::test]
+    async fn a_node_listed_at_another_address_keeps_its_place() {
+        let node = quiet_node().await;
+        let id = Id20::new([0x0a; 20]);
+        let own: SocketAddr = "198.51.100.7:6881".parse().unwrap();
+        node.routing_table.write().add_node(id, own);
+        node.routing_table.write().mark_response(&id, own);
+        // This one answers every query as 0xee.
+        let (other, hits) = fake_one_host_many_ids(0).await;
+        let (node_tx, _node_rx) = channel(16);
+        let req = find_node_request(node.clone(), node_tx);
+        req.request_one(Some(id), other, 1).await.unwrap();
+        assert_eq!(hits.load(Ordering::Relaxed), 1, "the other host was asked");
+        assert_eq!(held(&node, id), Some((own, false)), "the node left the table");
+        node.cancellation_token().cancel();
+    }
+
+    // Nor do failures at another address make it bad.
+    #[tokio::test]
+    async fn failures_at_another_address_do_not_make_a_node_bad() {
+        let (node, _sent) = node_without_network();
+        let id = Id20::new([0x0a; 20]);
+        let own: SocketAddr = "198.51.100.7:6881".parse().unwrap();
+        let other: SocketAddr = "203.0.113.9:6881".parse().unwrap();
+        node.routing_table.write().add_node(id, own);
+        node.routing_table.write().mark_response(&id, own);
+        let (node_tx, _node_rx) = channel(16);
+        let req = find_node_request(node.clone(), node_tx);
+        for _ in 0..3 {
+            req.callbacks.on_request_start(&req, id, other);
+            req.callbacks
+                .on_request_end(&req, id, other, &Err(anyhow::anyhow!("timeout")));
+        }
+        assert_eq!(held(&node, id), Some((own, false)), "the node became bad");
+        // Its own address still counts.
+        for _ in 0..2 {
+            req.callbacks.on_request_start(&req, id, own);
+            req.callbacks
+                .on_request_end(&req, id, own, &Err(anyhow::anyhow!("timeout")));
+        }
+        assert_eq!(held(&node, id), Some((own, true)));
     }
 
     /// Answers every find_node of `node` with `listed` nodes, each closer to the
