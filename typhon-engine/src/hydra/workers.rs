@@ -877,6 +877,18 @@ mod seed_obligation_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A declaration too large to count in seconds is one never served.
+    #[test]
+    fn a_declaration_too_large_for_seconds_is_never_met() {
+        let (mgr, root) = manager("huge");
+        let t = torrent(&mgr, "i", Some("https://tracker.example/announce"), 7200);
+        for hours in [i64::MAX, i64::MAX / 3600 + 1] {
+            let cfg = config(&[("tracker.example", &hours.to_string())]);
+            assert!(!seed_obligation_met(&t, &cfg, NOW).0, "{hours} hours");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// The declaration is keyed on the tracker HOST, so a declaration for
     /// another tracker must not apply here.
     #[test]
@@ -1329,7 +1341,10 @@ fn seed_obligation_met(
         return (false, host, -1);
     }
     let seeded = t.seed_time_now(now);
-    (seeded >= hours * 3600, host, hours)
+    // Saturating: a declaration too large to count in seconds is one never
+    // served. A plain product wraps negative in release, which every seed has
+    // passed.
+    (seeded >= hours.saturating_mul(3600), host, hours)
 }
 
 /// What one drain pass will do with one torrent.
