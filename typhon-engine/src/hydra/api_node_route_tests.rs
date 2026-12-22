@@ -967,3 +967,25 @@ async fn a_new_fingerprint_replaces_the_pinned_one_once_the_node_proves_it() {
     );
     assert!(super::node_pin_decision(&url, Some("zz"), &node.fingerprint).is_err());
 }
+
+/// Two rows already stored on one address with two certificates: both load,
+/// and the node declared first keeps its own.
+#[tokio::test]
+async fn of_two_stored_nodes_on_one_address_the_first_declared_keeps_its_certificate() {
+    let s = st("node-same-origin-stored");
+    let (ours, other) = ("ac".repeat(32), "bc".repeat(32));
+    let url = "https://10.0.0.78:9443";
+    let mut first = pinned_node("nas", url, &ours);
+    first.added_at = 100;
+    let mut second = pinned_node("zzz", url, &other);
+    second.added_at = 200;
+    let store = s.state.store.lock().unwrap();
+    store.put_node(&first).unwrap();
+    store.put_node(&second).unwrap();
+    assert_eq!(crate::nodes::pin_for(url).as_deref(), Some(ours.as_str()));
+    assert_eq!(store.nodes().unwrap().len(), 2, "both rows still load");
+    assert_eq!(crate::nodes::pin_for(url).as_deref(), Some(ours.as_str()));
+    // Removing the second leaves the first pinned.
+    assert!(store.delete_node("zzz").unwrap());
+    assert_eq!(crate::nodes::pin_for(url).as_deref(), Some(ours.as_str()));
+}

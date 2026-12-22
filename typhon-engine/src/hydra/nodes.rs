@@ -218,7 +218,7 @@ fn pins() -> &'static std::sync::RwLock<std::collections::HashMap<String, String
 }
 
 /// `host:port` of a node url, lowercase, the port defaulted by the scheme.
-fn origin_of(url: &str) -> Option<String> {
+pub fn origin_of(url: &str) -> Option<String> {
     let u = reqwest::Url::parse(url).ok()?;
     let host = u.host_str()?.trim_matches(|c| c == '[' || c == ']');
     Some(format!(

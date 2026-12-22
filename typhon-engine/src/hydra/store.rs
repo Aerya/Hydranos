@@ -3301,9 +3301,16 @@ impl Store {
         })?;
         let list: Vec<Node> = rows.filter_map(|r| r.ok()).collect();
         // Every call to a node starts from a read of this table: the pins the
-        // calls check are the ones stored here, as of this read.
-        for n in &list {
-            crate::nodes::set_pin(&n.url, &n.fingerprint);
+        // calls check are the ones stored here, as of this read. A pin belongs
+        // to an address: when two nodes share one, the node declared first
+        // says which certificate answers there, whatever a later one claims.
+        let mut by_age: Vec<&Node> = list.iter().collect();
+        by_age.sort_by_key(|n| n.added_at);
+        let mut seen = std::collections::HashSet::new();
+        for n in by_age {
+            if seen.insert(crate::nodes::origin_of(&n.url)) {
+                crate::nodes::set_pin(&n.url, &n.fingerprint);
+            }
         }
         Ok(list)
     }
@@ -3336,7 +3343,8 @@ impl Store {
                 n.fingerprint
             ],
         )?;
-        crate::nodes::set_pin(&n.url, &n.fingerprint);
+        // Sets the pins from the table, this node's included.
+        self.nodes()?;
         Ok(())
     }
 
@@ -3353,6 +3361,8 @@ impl Store {
         let n = self
             .conn
             .execute("DELETE FROM nodes WHERE name = ?1", [name])?;
+        // Another node may share the address: its pin is set again.
+        self.nodes()?;
         Ok(n > 0)
     }
 
