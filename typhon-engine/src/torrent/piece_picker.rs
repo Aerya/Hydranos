@@ -427,6 +427,21 @@ const MAX_BAN_ADDRS: usize = 4096;
 /// How long a ban, or a strike, is held against an address.
 const BAN_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
+/// Whom a strike or a ban on `ip` is held against: an IPv4 address (however it
+/// is spelled), or the IPv6 /64 one host moves about in freely. A local
+/// address is one host by itself; so is each I2P destination, which is given
+/// an address of that range.
+fn charged_source(ip: std::net::IpAddr) -> std::net::IpAddr {
+    let std::net::IpAddr::V6(v6) = ip.to_canonical() else {
+        return ip.to_canonical();
+    };
+    let s = v6.segments();
+    if v6.is_loopback() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 {
+        return v6.into();
+    }
+    std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0).into()
+}
+
 /// Rarest-first piece picker for download mode.
 pub struct PiecePicker {
     num_pieces: u32,
@@ -449,7 +464,7 @@ pub struct PiecePicker {
     /// The torrent's download order, when it is not the default. Boxed so the
     /// default costs one null pointer, and checked once per pick.
     order: Option<Box<PickOrder>>,
-    /// Addresses cut off for sending pieces that failed their hash, with when.
+    /// Sources (`charged_source`) cut off for sending pieces that failed their hash, with when.
     /// Kept after the torrent completes (a recheck can reopen the download),
     /// bounded by `MAX_BAN_ADDRS` and forgotten after `BAN_TTL`.
     banned: HashMap<std::net::IpAddr, std::time::Instant>,
@@ -1511,6 +1526,7 @@ impl PiecePicker {
     /// Refuse this address for `BAN_TTL`. Bounded: past `MAX_BAN_ADDRS`, the
     /// expired go first, then the oldest ban.
     pub fn ban(&mut self, ip: std::net::IpAddr) {
+        let ip = charged_source(ip);
         let now = std::time::Instant::now();
         if self.banned.len() >= MAX_BAN_ADDRS && !self.banned.contains_key(&ip) {
             self.banned
@@ -1534,6 +1550,7 @@ impl PiecePicker {
     /// expired counts go first, and a new address that still finds no room
     /// counts for 1 and is not remembered.
     pub fn strike(&mut self, ip: std::net::IpAddr) -> u32 {
+        let ip = charged_source(ip);
         let now = std::time::Instant::now();
         if self.strikes.len() >= MAX_BAN_ADDRS && !self.strikes.contains_key(&ip) {
             self.strikes
@@ -1553,7 +1570,7 @@ impl PiecePicker {
 
     pub fn is_banned(&self, ip: std::net::IpAddr) -> bool {
         self.banned
-            .get(&ip)
+            .get(&charged_source(ip))
             .is_some_and(|at| at.elapsed() < BAN_TTL)
     }
 
@@ -1860,6 +1877,32 @@ mod receive_block_tests {
         p.age_bans(BAN_TTL + std::time::Duration::from_secs(1));
         assert!(!p.is_banned(ip), "a day later it is over");
         assert_eq!(p.strike(ip), 1, "and the count starts again");
+    }
+
+    /// One host moves freely inside its IPv6 /64: what it is charged with
+    /// follows it there, and stops at the next one. Local addresses (the
+    /// stand-ins of I2P destinations among them) are each their own.
+    #[test]
+    fn a_strike_and_a_ban_cover_an_ipv6_allocation() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let mut p = PiecePicker::new(1);
+        assert_eq!(p.strike(ip("2001:db8:0:1::a")), 1);
+        assert_eq!(p.strike(ip("2001:db8:0:1::b")), 2, "one count for the /64");
+        assert_eq!(p.strike(ip("2001:db8:0:2::a")), 1, "another allocation");
+        p.ban(ip("2001:db8:0:1::a"));
+        assert!(p.is_banned(ip("2001:db8:0:1:ffff::1")));
+        assert!(!p.is_banned(ip("2001:db8:0:2::a")));
+
+        p.ban(ip("::ffff:192.0.2.1"));
+        assert!(p.is_banned(ip("192.0.2.1")), "one host, two spellings");
+        assert!(!p.is_banned(ip("192.0.2.2")));
+
+        p.ban(ip("fd00:0:0:1::a"));
+        assert!(p.is_banned(ip("fd00:0:0:1::a")));
+        assert!(
+            !p.is_banned(ip("fd00:0:0:1::b")),
+            "a local address is one host"
+        );
     }
 
     /// Bans and strikes are bounded; the newest ban is always kept.

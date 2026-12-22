@@ -1,0 +1,1 @@
+- Bad pieces and bans are held against an IPv6 /64 instead of a single address.
