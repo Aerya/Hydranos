@@ -796,9 +796,13 @@ fn bool_of(f: &Facts, field: &str) -> Option<bool> {
         // Offered in the picker and filled by the link index, but missing
         // here: in 4.3 the condition never matched, and NOT of it matched
         // every torrent.
+        //
+        // `None` when no measurement backs a "no" (the link facts of the same
+        // measurement are missing): files nobody looked at are not there.
+        "data_missing" if !f.data_missing && f.link_count.is_nan() => return None,
         "data_missing" => f.data_missing,
-        // The one flag that can be unknown: `None` flows out as "cannot
-        // tell", which no `=`, `!=` nor `not` turns into a match.
+        // Unknown too when nothing could measure it: `None` flows out as
+        // "cannot tell", which no `=`, `!=` nor `not` turns into a match.
         "shared_blocks" => return f.shared_blocks,
         _ => return None,
     })
@@ -1605,6 +1609,42 @@ mod tests {
             current_value(&yes, "shared_blocks", None),
             serde_json::Value::Bool(true)
         );
+    }
+
+    /// Files nobody looked at are neither missing nor there: no form of the
+    /// condition matches.
+    #[test]
+    fn data_missing_of_an_unmeasured_torrent_matches_nothing() {
+        let cond = |op: Op, value: &str| {
+            Node::Cond(Cond {
+                field: "data_missing".into(),
+                op,
+                value: value.into(),
+                hold: None,
+                tag: None,
+            })
+        };
+        let unmeasured = Facts {
+            link_count: NEVER,
+            external_links: NEVER,
+            freeable_bytes: NEVER,
+            ..Default::default()
+        };
+        let measured = Facts {
+            link_count: 1.0,
+            ..Default::default()
+        };
+        for node in [
+            cond(Op::Eq, "false"),
+            cond(Op::Ne, "true"),
+            Node::Not {
+                of: Box::new(cond(Op::Eq, "true")),
+            },
+        ] {
+            let m = compile(&node).unwrap();
+            assert!(!m(&unmeasured), "{node:?}");
+            assert!(m(&measured), "witness: {node:?}");
+        }
     }
 
     /// `data_missing` is read like every other flag: 4.3 offered it and
