@@ -632,17 +632,10 @@ impl DownloadState {
         if self.cut_off {
             return None;
         }
-        if let Some(i) = self
-            .inflight
-            .iter()
-            .position(|r| r.0 == index && r.1 == begin)
-        {
-            self.inflight.remove(i);
-        }
-
         // Skip if torrent was removed mid-flight — otherwise write_piece
         // (create=true) would recreate the files we just deleted.
         if self.torrent.is_removed.load(Ordering::Relaxed) {
+            answered(&mut self.inflight, index, begin);
             return None;
         }
 
@@ -653,7 +646,7 @@ impl DownloadState {
 
         // Stored and, if it was the last block, taken in the same lock: two
         // peers finishing the same endgame piece cannot both hand it over.
-        let (outcome, piece_data) = {
+        let (outcome, piece_data, still_owed) = {
             let mut p = picker.lock().unwrap();
             if !self.addr_told {
                 p.register_owner(self.owner, self.addr);
@@ -665,8 +658,18 @@ impl DownloadState {
             } else {
                 None
             };
-            (outcome, piece_data)
+            // Refused for a piece this peer is fetching: not the block it was
+            // asked for. That answers nothing.
+            let still_owed = outcome == Block::Refused && p.holds(index, self.owner);
+            (outcome, piece_data, still_owed)
         };
+        // An answered request frees a place in the pipeline, and the pipeline
+        // is what holds a session to a few pieces at a time. Were it freed by
+        // a block that is refused, empty blocks would be enough to have piece
+        // after piece reserved without sending any.
+        if !still_owed {
+            answered(&mut self.inflight, index, begin);
+        }
         // Only a block we did not have is progress. A duplicate costs the peer
         // nothing, so letting it restart the clock would let one connection
         // keep pieces (and their share of the engine's download memory)
@@ -784,6 +787,13 @@ impl DownloadState {
                 self.peer_bitfield.clear();
             }
         }
+    }
+}
+
+/// Take a request off those on the wire.
+fn answered(inflight: &mut VecDeque<(u32, u32, u32)>, index: u32, begin: u32) {
+    if let Some(i) = inflight.iter().position(|r| r.0 == index && r.1 == begin) {
+        inflight.remove(i);
     }
 }
 
@@ -2160,6 +2170,63 @@ mod release_tests {
         t.picker.get().unwrap().lock().unwrap().attach_mem(mem);
         let mut a = peer(&t);
         assert_eq!(a.get_requests().len(), MAX_PIPELINE);
+    }
+
+    const MIB2: u32 = 128 * BLOCK_SIZE;
+
+    fn budgeted(t: &Arc<TorrentState>, mem: &Arc<piece_picker::PieceMem>) {
+        let picker = t.picker.get().unwrap();
+        picker.lock().unwrap().attach_mem(mem.clone());
+    }
+
+    fn peer_at(t: &Arc<TorrentState>, ip: &str) -> DownloadState {
+        let mut dl = peer(t);
+        dl.set_addr(ip.parse().unwrap());
+        dl
+    }
+
+    /// A block that is not the one asked for answers nothing: the request
+    /// stays on the wire, so a peer that sends such blocks is asked for no
+    /// further piece, and four of them leave the budget to other torrents.
+    #[test]
+    fn refused_blocks_do_not_reserve_the_budget() {
+        let mem = Arc::new(piece_picker::PieceMem::default());
+        mem.set_budget(64 * MIB2 as u64);
+        let (ta, tb) = (torrent(400, MIB2), torrent(8, MIB2));
+        budgeted(&ta, &mem);
+        budgeted(&tb, &mem);
+        let mut held: Vec<_> = (1..=4)
+            .map(|n| peer_at(&ta, &format!("192.0.2.{n}")))
+            .collect();
+        for a in &mut held {
+            drain_with_refused_blocks(a, &ta);
+        }
+        // Then a block for each piece now and again, for ten minutes.
+        let rt = rt();
+        for round in 0..5u32 {
+            for a in &mut held {
+                let pieces: Vec<u32> = a.started.keys().copied().collect();
+                for p in pieces {
+                    rt.block_on(a.on_piece(p, round * BLOCK_SIZE, &block()));
+                }
+                assert!(a
+                    .release_stalled(Instant::now() + Duration::from_secs(119))
+                    .is_empty());
+            }
+        }
+        let got = tb
+            .picker
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .start_piece_within_budget(0, MIB2, BLOCK_SIZE, piece_picker::new_owner());
+        assert!(
+            got.is_some(),
+            "four peers hold {} of {} bytes",
+            mem.committed(),
+            mem.budget()
+        );
     }
 
     /// A paused torrent asks for nothing new; the stall delay is what lets
