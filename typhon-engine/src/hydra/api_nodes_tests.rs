@@ -79,16 +79,19 @@ fn torrent_with_data(name: &str, content: &[u8]) -> Vec<u8> {
 
 /// A torrent WITH its data on disk, in `s`'s race engine.
 fn add_with_data(s: &TestState, name: &str) -> String {
-    let content = content_of(name);
+    add_with_content(s, name, &content_of(name))
+}
+
+fn add_with_content(s: &TestState, name: &str, content: &[u8]) -> String {
     let save = s.dir.join("data");
     std::fs::create_dir_all(&save).unwrap();
-    std::fs::write(save.join(name), &content).unwrap();
+    std::fs::write(save.join(name), content).unwrap();
     let engines = s.engines.engines();
     let engine = engines
         .iter()
         .find(|e| e.id == "race")
         .expect("race engine");
-    let blob = torrent_with_data(name, &content);
+    let blob = torrent_with_data(name, content);
     // The test engines have no store to read piece hashes from.
     let source = blob.clone();
     engine
@@ -731,4 +734,110 @@ async fn a_cleartext_node_is_refused_at_declaration_and_never_settles_a_move() {
     assert_eq!(handoff_watch_once(&s.state).await, 0);
     assert_eq!(s.store.lock().unwrap().job(&id).unwrap().state, "waiting");
     assert!(held_locally(&s, &hash));
+}
+
+/// How the fixture below fails a proof that names a damaged piece.
+#[derive(Clone, Copy)]
+enum Damage {
+    /// The piece's row says so.
+    PerPiece(&'static str),
+    /// The whole request fails.
+    WholeAnswer,
+}
+
+/// A node that reports 100 % with some pieces damaged: the ones the first proof
+/// asked for (the last piece excepted), until `repaired` is set.
+async fn damaged_node(
+    hash: String,
+    content: Vec<u8>,
+    damage: Damage,
+    repaired: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Served {
+    use axum::routing::{get, post};
+    let bad: std::sync::Arc<std::sync::Mutex<Option<Vec<u64>>>> = Default::default();
+    let last = content.chunks(16384).count() as u64 - 1;
+    let app = axum::Router::new()
+        .route(
+            "/api/torrents/:hash/proof",
+            post(move |body: String| {
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let nonce = crate::nodes::unhex(v["nonce"].as_str().unwrap()).unwrap();
+                let asked: Vec<u64> = v["pieces"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| i.as_u64().unwrap())
+                    .collect();
+                let mut bad = bad.lock().unwrap();
+                let bad = bad
+                    .get_or_insert_with(|| asked.iter().copied().filter(|i| *i != last).collect());
+                let fine = repaired.load(std::sync::atomic::Ordering::SeqCst);
+                let is_bad = |i: &u64| !fine && bad.contains(i);
+                let whole = matches!(damage, Damage::WholeAnswer) && asked.iter().any(is_bad);
+                let rows: Vec<serde_json::Value> = asked
+                    .iter()
+                    .map(|i| match damage {
+                        Damage::PerPiece(why) if is_bad(i) => {
+                            serde_json::json!({"index": i, "error": why})
+                        }
+                        _ => {
+                            let piece = content.chunks(16384).nth(*i as usize).unwrap();
+                            serde_json::json!({"index": i, "sha256": crate::nodes::proof_digest(&nonce, piece)})
+                        }
+                    })
+                    .collect();
+                let code = if whole {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                } else {
+                    StatusCode::OK
+                };
+                async move { (code, Json(serde_json::json!({ "pieces": rows }))) }
+            }),
+        )
+        .route(
+            "/api/engines/:id/page",
+            get(move || {
+                let hash = hash.clone();
+                async move {
+                    Json(serde_json::json!({"rows": [{"info_hash": hash, "progress": 1.0}]}))
+                }
+            }),
+        );
+    serve(app).await
+}
+
+/// A piece the node could not prove is asked for again until it proves it: the
+/// local copy is not dropped because a later sample happened to miss it. Once
+/// the node has repaired its copy, the move completes.
+#[tokio::test]
+async fn a_piece_the_node_could_not_prove_is_asked_again_before_the_local_copy_goes() {
+    for (tag, damage) in [
+        ("handoff-mismatch", Damage::PerPiece("mismatch")),
+        ("handoff-gap", Damage::PerPiece("absent")),
+        ("handoff-500", Damage::WholeAnswer),
+    ] {
+        let s = st(tag);
+        let content: Vec<u8> = (0..200 * 16384usize)
+            .map(|i| (i / 16384) as u8 ^ (i % 251) as u8)
+            .collect();
+        let hash = add_with_content(&s, tag, &content);
+        let repaired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let node = damaged_node(hash.clone(), content, damage, repaired.clone()).await;
+        declare(&s, "seedbox", &node.url, NODE_KEY);
+        let id = wait_job(&s, &hash, "seedbox", "vpn1", far_future());
+        for pass in 1..=60 {
+            assert_eq!(
+                handoff_watch_once(&s.state).await,
+                0,
+                "{tag}: local copy dropped at pass {pass}, the node's copy still damaged"
+            );
+        }
+        assert!(held_locally(&s, &hash), "{tag}");
+        assert!(s.dir.join("data").join(tag).exists(), "{tag}: data on disk");
+        assert_eq!(s.store.lock().unwrap().job(&id).unwrap().state, "waiting");
+
+        repaired.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(handoff_watch_once(&s.state).await, 1, "{tag}: repaired");
+        assert_eq!(s.store.lock().unwrap().job(&id).unwrap().state, "done");
+    }
 }

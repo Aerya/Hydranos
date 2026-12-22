@@ -1447,9 +1447,29 @@ pub(crate) async fn handoff_watch_once(state: &AppState) -> usize {
             Ok(Some(progress)) if progress >= 1.0 => {
                 // A report of 100 % is the node's word. The local copy goes
                 // only once the node has PROVEN it reads the same bytes.
-                match prove_remote_copy(state, &node, &job.info_hash).await {
+                // Pieces it could not prove on an earlier pass come first: a
+                // fresh sample alone would miss them sooner or later, and the
+                // only good copy would go.
+                let owed: Vec<u32> = p
+                    .get("unproven")
+                    .and_then(|x| x.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|i| i.as_u64().and_then(|i| u32::try_from(i).ok()))
+                    .collect();
+                let mut proof = HandoffProof::Proven;
+                if !owed.is_empty() {
+                    proof = prove_remote_pieces(state, &node, &job.info_hash, &owed).await;
+                }
+                if matches!(proof, HandoffProof::Proven) {
+                    proof = prove_remote_copy(state, &node, &job.info_hash).await;
+                }
+                match proof {
                     HandoffProof::Proven => {}
-                    HandoffProof::Retry(why) => {
+                    HandoffProof::Retry(why, unproven) => {
+                        if unproven != owed {
+                            remember_unproven(state, &job.id, &unproven);
+                        }
                         tracing::warn!(hash = %job.info_hash, node = %node_name, why = %why, "handoff: the node reports a full copy but has not proven it; the local copy is kept, asked again next pass");
                         let _ = state
                             .store
@@ -1505,6 +1525,25 @@ pub(crate) async fn handoff_watch_once(state: &AppState) -> usize {
     dropped
 }
 
+/// Keep with a waiting handoff the pieces its node has yet to prove, so that a
+/// restart asks for them too. The params are read again under the lock: a
+/// rename of the node may have changed them during the pass.
+fn remember_unproven(state: &AppState, job: &str, pieces: &[u32]) {
+    let store = state.store.lock().unwrap();
+    let Some(mut p) = store
+        .job(job)
+        .and_then(|j| serde_json::from_str::<serde_json::Value>(&j.params).ok())
+        .filter(|p| p.is_object())
+    else {
+        return;
+    };
+    p["unproven"] = serde_json::json!(pieces);
+    crate::store::log_store(
+        "handoff: pieces to prove",
+        store.set_job_params(job, &p.to_string()),
+    );
+}
+
 /// A waiting handoff with no verdict this pass: past its deadline, it ends as
 /// failed, the local copy kept.
 fn fail_if_past_deadline(
@@ -1535,8 +1574,9 @@ enum HandoffProof {
     /// Every piece asked for matched the local copy.
     Proven,
     /// No verdict (unreachable, a node without the route, a piece it does
-    /// not hold yet, a local read that failed): asked again next pass.
-    Retry(String),
+    /// not hold yet, a local read that failed): asked again next pass, these
+    /// pieces first.
+    Retry(String, Vec<u32>),
     /// A verdict against: a digest that does not match, or a local copy that
     /// cannot serve as the reference. The move ends.
     Refuted(String),
@@ -1555,43 +1595,61 @@ async fn prove_remote_copy(
             "the local copy is no longer here to check the node's against".into(),
         );
     };
-    let (pieces, nonce) = {
-        let mut rng = rand::thread_rng();
-        let pieces = crate::nodes::pick_proof_pieces(
-            local.meta.num_pieces(),
-            local.meta.piece_length as u64,
-            &mut rng,
-        );
-        let nonce: [u8; crate::nodes::PROOF_NONCE_MIN] = rand::Rng::gen(&mut rng);
-        (pieces, nonce)
-    };
+    let pieces = crate::nodes::pick_proof_pieces(
+        local.meta.num_pieces(),
+        local.meta.piece_length as u64,
+        &mut rand::thread_rng(),
+    );
     if pieces.is_empty() {
         return HandoffProof::Refuted("the local copy has no pieces to check".into());
     }
-    let answer = match crate::nodes::prove_pieces(
-        &node.url,
-        &node.api_key,
-        info_hash,
-        &pieces,
-        &nonce,
-    )
-    .await
-    {
-        Ok(a) => a,
-        Err(why) => return HandoffProof::Retry(why),
+    prove_remote_pieces(state, node, info_hash, &pieces).await
+}
+
+/// `prove_remote_copy` for the pieces named, at most a sample of them.
+async fn prove_remote_pieces(
+    state: &AppState,
+    node: &crate::store::Node,
+    info_hash: &str,
+    pieces: &[u32],
+) -> HandoffProof {
+    let Some((_, local)) = find_torrent(state, info_hash) else {
+        return HandoffProof::Refuted(
+            "the local copy is no longer here to check the node's against".into(),
+        );
     };
-    for &i in &pieces {
+    let nonce: [u8; crate::nodes::PROOF_NONCE_MIN] = rand::random();
+    let answer =
+        match crate::nodes::prove_pieces(&node.url, &node.api_key, info_hash, pieces, &nonce).await
+        {
+            Ok(a) => a,
+            Err(why) => return HandoffProof::Retry(why, pieces.to_vec()),
+        };
+    // Every piece is looked at, not only up to the first gap: all those not
+    // proven are asked for again.
+    let mut unproven = Vec::new();
+    let mut first_why = None;
+    for &i in pieces {
+        let mut retry = |why: String| {
+            unproven.push(i);
+            first_why.get_or_insert(why);
+        };
         let theirs = match answer.get(&i) {
             Some(Ok(d)) => d,
             Some(Err(why)) => {
-                return HandoffProof::Retry(format!("the node does not hold piece {i} ({why})"))
+                retry(format!("the node does not hold piece {i} ({why})"));
+                continue;
             }
-            None => return HandoffProof::Retry(format!("the node's proof left out piece {i}")),
+            None => {
+                retry(format!("the node's proof left out piece {i}"));
+                continue;
+            }
         };
         let ours = match typhon_engine::disk::read_verified_piece(&local, i).await {
             Ok(data) => crate::nodes::proof_digest(&nonce, &data),
             Err(typhon_engine::disk::PieceRead::Unreadable(_)) => {
-                return HandoffProof::Retry(format!("piece {i} of the local copy could not be read"))
+                retry(format!("piece {i} of the local copy could not be read"));
+                continue;
             }
             Err(_) => {
                 return HandoffProof::Refuted(format!(
@@ -1605,7 +1663,10 @@ async fn prove_remote_copy(
             ));
         }
     }
-    HandoffProof::Proven
+    match first_why {
+        Some(why) => HandoffProof::Retry(why, unproven),
+        None => HandoffProof::Proven,
+    }
 }
 
 /// Prove this node holds a torrent's data: `POST /api/torrents/:info_hash/proof`
