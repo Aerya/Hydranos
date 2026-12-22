@@ -487,3 +487,59 @@ fn putting_files_back_keeps_one_that_appeared_at_the_source() {
         );
     });
 }
+
+/// ⭐ A torrent removed while its files travel is not acknowledged as removed
+/// and then back without a row: the removal is refused, the move finishes.
+#[test]
+fn a_removal_while_the_files_travel_is_refused() {
+    let w = world("removed", "graduate", true, &[]);
+    let answer = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let (heard, hash) = (answer.clone(), w.hash.clone());
+    AFTER_LEAVING.with(|c| {
+        c.replace(Some(Box::new(move |s: &AppState| {
+            let r = crate::api::remove_one_torrent(s, &hash, &["race".into()], "", false);
+            heard.replace(Some(r));
+        })))
+    });
+
+    let said = w.run();
+
+    let answer = answer.take().expect("asked");
+    let listed =
+        !w.s.state
+            .store
+            .lock()
+            .unwrap()
+            .sessions_of(&w.hash)
+            .is_empty();
+    assert!(
+        listed || w.held_at("hoard").is_none(),
+        "it seeds without a row: {answer:?}, {said:?}"
+    );
+    assert!(answer.is_err(), "removed, it says, and it is not");
+    said.expect("graduated");
+    assert!(row_at(&w.s, &w.hash, "hoard", &w.dst));
+    // Once it has landed, it goes like any other.
+    crate::api::remove_one_torrent(&w.s.state, &w.hash, &["hoard".into()], "", false)
+        .expect("removed");
+}
+
+/// A job stopped halfway still speaks for its torrent from the start of the
+/// next process, before its turn comes, and no longer once it is cancelled.
+#[test]
+fn an_interrupted_move_speaks_for_its_torrent_until_it_is_cancelled() {
+    each(|kind| {
+        let mut w = world("waiting", kind, true, &[]);
+        w.crash();
+        let state = &w.s.state;
+        assert_eq!(state.store.lock().unwrap().requeue_running_jobs(), 1);
+        resume_transit(state);
+
+        let remove = || crate::api::remove_one_torrent(state, &w.hash, &["race".into()], "", false);
+        remove().expect_err("its files are being moved");
+        assert!(row_at(&w.s, &w.hash, "race", &w.src), "{kind}");
+
+        state.store.lock().unwrap().cancel_job(&w.job.id);
+        remove().expect("nothing moves it any more");
+    });
+}

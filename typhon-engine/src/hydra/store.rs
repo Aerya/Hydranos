@@ -3594,7 +3594,8 @@ impl Store {
     /// marked `cancelling` and its runner stops at its next check. Returns the
     /// state it was found in (`None` when there is no such job).
     pub fn cancel_job(&self, id: &str) -> Option<String> {
-        let before = self.job(id)?.state;
+        let job = self.job(id)?;
+        let before = job.state;
         let now = now_secs();
         match before.as_str() {
             // A waiting job has no runner to tell: the watcher that polls it
@@ -3605,6 +3606,11 @@ impl Store {
                     "UPDATE jobs SET state = 'cancelled', error = 'cancelled', updated_at = ?2 WHERE id = ?1 AND state IN ('queued', 'waiting')",
                     rusqlite::params![id, now],
                 );
+                // An interrupted move that no run will take up again no longer
+                // keeps its torrent from being removed.
+                if matches!(job.kind.as_str(), "graduate" | "move_data") {
+                    self.leave_transit(&job.info_hash);
+                }
             }
             "running" => {
                 let _ = self.conn.execute(
@@ -4741,8 +4747,33 @@ impl Store {
             .unwrap_or(false)
     }
 
+    /// Refuse to drop the row of a torrent in transit, or of its copy in
+    /// `session`: no engine holds it, so nothing would be removed but the only
+    /// metainfo it can arrive with, and it would seed on without a row.
+    fn not_in_transit(&self, info_hash: &str, session: Option<&str>) -> anyhow::Result<()> {
+        let left = {
+            let g = self.in_transit.lock().unwrap_or_else(|e| e.into_inner());
+            g.get(info_hash).map(|(left, _)| left.clone())
+        };
+        let Some(left) = left.filter(|l| session.is_none_or(|s| s == l)) else {
+            return Ok(());
+        };
+        let listed: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM torrents WHERE info_hash = ?1 AND session = ?2)",
+            rusqlite::params![info_hash, left],
+            |r| r.get(0),
+        )?;
+        if listed {
+            anyhow::bail!(
+                "its files are being moved; remove it once the move has ended, or cancel the move first"
+            );
+        }
+        Ok(())
+    }
+
     /// Remove a torrent row. Returns whether it was there.
     pub fn delete_torrent(&self, info_hash: &str) -> anyhow::Result<bool> {
+        self.not_in_transit(info_hash, None)?;
         let n = self
             .conn
             .execute("DELETE FROM torrents WHERE info_hash = ?1", [info_hash])?;
@@ -5034,6 +5065,7 @@ impl Store {
 
     /// Drop ONE copy, leaving the others.
     pub fn delete_copy(&self, info_hash: &str, session: &str) -> anyhow::Result<bool> {
+        self.not_in_transit(info_hash, Some(session))?;
         let n = self.conn.execute(
             "DELETE FROM torrents WHERE info_hash = ?1 AND session = ?2",
             rusqlite::params![info_hash, session],
