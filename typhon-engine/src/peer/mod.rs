@@ -1281,8 +1281,12 @@ impl Drop for HandshakeSlot {
     }
 }
 
-/// Established inbound sessions per source (see [`handshake_source`]).
-static ESTABLISHED_BY_SOURCE: std::sync::OnceLock<dashmap::DashMap<(bool, std::net::IpAddr), u32>> =
+/// A network inbound sessions are counted by: its prefix length and address,
+/// or an I2P destination (length 0).
+type Network = (u8, std::net::IpAddr);
+
+/// Established inbound sessions per network (see [`networks`]).
+static ESTABLISHED_BY_SOURCE: std::sync::OnceLock<dashmap::DashMap<Network, u32>> =
     std::sync::OnceLock::new();
 
 /// Established inbound sessions one source may hold: an eighth of
@@ -1290,8 +1294,31 @@ static ESTABLISHED_BY_SOURCE: std::sync::OnceLock<dashmap::DashMap<(bool, std::n
 /// (and evict the honest peers for it). Sources on a private or loopback
 /// address are not capped: behind a proxy or a container's port mapping every
 /// remote peer shares one.
-fn established_cap(max_connections: usize) -> u32 {
-    ((max_connections / 8).max(8)) as u32
+///
+/// A host is given a whole IPv6 allocation, 256 /64 or more, so the wider
+/// networks have a cap of their own: a quarter for a /56, half for a /48.
+fn established_cap(max_connections: usize, prefix: u8) -> u32 {
+    let (part, least) = match prefix {
+        48 => (2, 32),
+        56 => (4, 16),
+        _ => (8, 8),
+    };
+    (max_connections / part).max(least) as u32
+}
+
+/// The networks `ip` counts in: its address in IPv4 and I2P, its /64, /56 and
+/// /48 in IPv6.
+fn networks(ip: std::net::IpAddr, i2p: bool) -> impl Iterator<Item = Network> {
+    use std::net::IpAddr;
+    let all = match handshake_source(ip) {
+        _ if i2p => [Some((0, ip)), None, None],
+        IpAddr::V6(v6) => [64u8, 56, 48].map(|len| {
+            let net = v6.to_bits() & (u128::MAX << (128 - len));
+            Some((len, IpAddr::V6(net.into())))
+        }),
+        v4 => [Some((32, v4)), None, None],
+    };
+    all.into_iter().flatten()
 }
 
 /// Whom a peer's share of the download memory is counted against: its IPv4
@@ -1325,15 +1352,16 @@ fn source_at_cap(ip: std::net::IpAddr, max_connections: usize, i2p: bool) -> boo
     if max_connections == 0 || (!i2p && source_is_shared(ip)) {
         return false;
     }
-    ESTABLISHED_BY_SOURCE
-        .get_or_init(Default::default)
-        .get(&(i2p, if i2p { ip } else { handshake_source(ip) }))
-        .is_some_and(|n| *n >= established_cap(max_connections))
+    let held = ESTABLISHED_BY_SOURCE.get_or_init(Default::default);
+    networks(ip, i2p).any(|net| {
+        held.get(&net)
+            .is_some_and(|n| *n >= established_cap(max_connections, net.0))
+    })
 }
 
-/// One established inbound session's place in its source's share, given back
+/// One established inbound session's place in its networks' shares, given back
 /// when dropped.
-struct EstablishedSlot((bool, std::net::IpAddr));
+struct EstablishedSlot(std::net::IpAddr, bool);
 
 impl EstablishedSlot {
     #[cfg(test)]
@@ -1341,22 +1369,23 @@ impl EstablishedSlot {
         Self::take_for(ip, false)
     }
     fn take_for(ip: std::net::IpAddr, i2p: bool) -> EstablishedSlot {
-        let key = (i2p, if i2p { ip } else { handshake_source(ip) });
-        *ESTABLISHED_BY_SOURCE
-            .get_or_init(Default::default)
-            .entry(key)
-            .or_insert(0) += 1;
-        EstablishedSlot(key)
+        let held = ESTABLISHED_BY_SOURCE.get_or_init(Default::default);
+        for net in networks(ip, i2p) {
+            *held.entry(net).or_insert(0) += 1;
+        }
+        EstablishedSlot(ip, i2p)
     }
 }
 
 impl Drop for EstablishedSlot {
     fn drop(&mut self) {
         let map = ESTABLISHED_BY_SOURCE.get_or_init(Default::default);
-        if let Some(mut n) = map.get_mut(&self.0) {
-            *n = n.saturating_sub(1);
+        for net in networks(self.0, self.1) {
+            if let Some(mut n) = map.get_mut(&net) {
+                *n = n.saturating_sub(1);
+            }
+            map.remove_if(&net, |_, n| *n == 0);
         }
-        map.remove_if(&self.0, |_, n| *n == 0);
     }
 }
 
@@ -2889,7 +2918,7 @@ mod paused_inbound_tests {
         mgr.limiter().set_max_connections(48);
         let attacker: std::net::IpAddr = "192.0.2.200".parse().unwrap();
         let honest: std::net::IpAddr = "198.51.100.7".parse().unwrap();
-        let cap = super::established_cap(48) as usize;
+        let cap = super::established_cap(48, 32) as usize;
         let held: Vec<_> = (0..cap)
             .map(|_| {
                 assert!(
@@ -4063,6 +4092,35 @@ mod stalled_writer_tests {
 
 #[cfg(test)]
 mod i2p_source_tests {
+    /// A host given a whole IPv6 allocation does not get a share per /64 of it.
+    #[test]
+    fn the_networks_of_one_ipv6_allocation_share_a_cap() {
+        let at = |n: u32| -> std::net::IpAddr {
+            format!("2001:db8:77:{:x}::1", 0x1100 + n).parse().unwrap()
+        };
+        let mut held = Vec::new();
+        for n in 0..8 {
+            for _ in 0..8 {
+                if !super::source_at_cap(at(n), 64, false) {
+                    held.push(super::EstablishedSlot::take(at(n)));
+                }
+            }
+        }
+        assert!(held.len() >= 8, "one /64 still gets its own share");
+        assert!(
+            super::source_at_cap(at(8), 64, false),
+            "a /56 took {} of 64 slots and is still admitted",
+            held.len()
+        );
+        assert!(!super::source_at_cap(
+            "2001:db8:99:1::1".parse().unwrap(),
+            64,
+            false
+        ));
+        drop(held);
+        assert!(!super::source_at_cap(at(8), 64, false), "given back");
+    }
+
     #[test]
     fn i2p_destination_handles_have_a_per_source_cap() {
         let ip = "fd12::1".parse().unwrap();
