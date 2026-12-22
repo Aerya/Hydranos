@@ -198,6 +198,70 @@ async fn the_shim_edit_and_create_keep_what_they_do_not_name() {
         moved
     );
 }
+
+/// Every field is checked, not the five that were: a value of the wrong type
+/// is refused with the category untouched.
+#[tokio::test]
+async fn no_field_of_the_wrong_type_resets_a_category() {
+    let s = state_from(
+        "cat-wrong-type-all",
+        &format!("[daemon]\napi_key = \"{KEY}\"\n"),
+    );
+    made(&s, "films").await;
+    let before = stored_category(&s.state, "films").unwrap();
+    for bad in [
+        serde_json::json!({"save_path": 5}),
+        serde_json::json!({"save_path": null}),
+        serde_json::json!({"mode": 3}),
+        serde_json::json!({"mode": null}),
+        serde_json::json!({"graduate_to": 1}),
+        serde_json::json!({"transit": "yes"}),
+        serde_json::json!({"min_free_bytes": "10"}),
+        serde_json::json!({"strategy": []}),
+        serde_json::json!({"placement": "vpn1"}),
+        serde_json::json!({"agents": ["a"]}),
+    ] {
+        let code = json(&s, "PUT", "/api/categories/films", bad.clone()).await;
+        assert_eq!(
+            stored_category(&s.state, "films").unwrap(),
+            before,
+            "{bad} changed the category"
+        );
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
+
+/// `null` clears an optional field, and only that one.
+#[tokio::test]
+async fn a_null_clears_its_own_field_only() {
+    let s = state_from("cat-null", &format!("[daemon]\napi_key = \"{KEY}\"\n"));
+    made(&s, "films").await;
+    let before = stored_category(&s.state, "films").unwrap();
+    assert_eq!(
+        json(
+            &s,
+            "PUT",
+            "/api/categories/films",
+            serde_json::json!({"graduate_to": "archive"})
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        stored_category(&s.state, "films").unwrap()["graduate_to"],
+        "archive"
+    );
+    for field in ["graduate_to", "transit", "min_free_bytes", "agents"] {
+        let mut patch = serde_json::Map::new();
+        patch.insert(field.into(), serde_json::Value::Null);
+        assert_eq!(
+            json(&s, "PUT", "/api/categories/films", patch.into()).await,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(stored_category(&s.state, "films").unwrap(), before);
+}
+
 /// A category made without a folder keeps the mode and the flags it was given.
 #[tokio::test]
 async fn a_category_made_without_a_folder_keeps_the_rest() {
@@ -253,4 +317,36 @@ async fn an_edit_keeps_the_other_categories() {
     let odd = stored_category(&s.state, "odd").unwrap();
     assert_eq!(odd["save_path"], "/srv/odd", "{odd}");
     assert_eq!(odd["mode"], "hoard", "{odd}");
+}
+
+/// A category stored with a field that no longer reads can still be edited: the
+/// field is dropped, the folder and the mode stay.
+#[tokio::test]
+async fn a_category_with_an_unreadable_field_can_be_edited() {
+    let s = state_from("cat-odd-own", &format!("[daemon]\napi_key = \"{KEY}\"\n"));
+    s.state
+        .store
+        .lock()
+        .unwrap()
+        .put_meta(
+            "categories",
+            &serde_json::json!({
+                "odd": {"save_path": "/srv/odd", "mode": "hoard", "transit": "yes"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let code = json(
+        &s,
+        "PUT",
+        "/api/categories/odd",
+        serde_json::json!({"reserve_bytes": 7}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let odd = stored_category(&s.state, "odd").unwrap();
+    assert_eq!(odd["save_path"], "/srv/odd", "{odd}");
+    assert_eq!(odd["mode"], "hoard", "{odd}");
+    assert_eq!(odd["reserve_bytes"], 7, "{odd}");
+    assert!(odd.get("transit").is_none(), "{odd}");
 }

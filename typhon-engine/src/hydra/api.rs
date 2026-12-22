@@ -6574,12 +6574,16 @@ fn checked_category(mut incoming: serde_json::Value) -> Result<serde_json::Value
     let obj = incoming
         .as_object_mut()
         .ok_or("the body must be a JSON object")?;
-    let mode = obj
-        .get("mode")
-        .and_then(|m| m.as_str())
-        .unwrap_or("race")
-        .trim()
-        .to_ascii_lowercase();
+    // `null` is a field that is not set, whichever it is.
+    obj.retain(|_, v| !v.is_null());
+    let mode = match obj.get("mode") {
+        None => "race".to_string(),
+        Some(m) => m
+            .as_str()
+            .ok_or("mode must be race or hoard")?
+            .trim()
+            .to_ascii_lowercase(),
+    };
     if mode != "race" && mode != "hoard" {
         return Err(format!("mode must be race or hoard, not {mode:?}"));
     }
@@ -6653,6 +6657,11 @@ fn checked_category(mut incoming: serde_json::Value) -> Result<serde_json::Value
         }
         Some(serde_json::Value::Bool(true)) => {}
         Some(_) => return Err("seed_only must be true or false".into()),
+    }
+    // Every other field, by the type it is stored as: one that does not read
+    // is refused here, not found out when the entry is written.
+    if let Some(why) = obj.iter().find_map(|(k, v)| category_field_problem(k, v)) {
+        return Err(why);
     }
     Ok(incoming)
 }
@@ -10497,11 +10506,31 @@ async fn category_update(
     let query = query.unwrap_or_default();
     guard!(state, headers, query);
     let sent: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    // `null` clears an optional field. These two are what a category is: with
+    // neither, it would go to race and to the default folder.
+    if let Some(k) = ["save_path", "mode"]
+        .into_iter()
+        .find(|k| sent.get(k).is_some_and(|v| v.is_null()))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": format!("{k} cannot be null")})),
+        )
+            .into_response();
+    }
     // What is not sent keeps its current value. The body used to replace the
     // whole entry, and a missing `mode` read as race: a PUT naming only a new
     // save path turned a hoard category into one the drain purges.
     let stored = stored_category(&state, &name);
     let mut incoming = stored.clone().unwrap_or_else(|| serde_json::json!({}));
+    // A field stored long ago that no longer reads is not this request's fault:
+    // it is left out, as a write of any other category would. Not the folder
+    // nor the mode: without them the category would go to race.
+    if let Some(cur) = incoming.as_object_mut() {
+        cur.retain(|k, v| {
+            k == "save_path" || k == "mode" || category_field_problem(k, v).is_none()
+        });
+    }
     if let (Some(cur), Some(new)) = (incoming.as_object_mut(), sent.as_object()) {
         for (k, v) in new {
             cur.insert(k.clone(), v.clone());
