@@ -750,10 +750,15 @@ impl Qbit {
             .join("; ");
         let text = short_text(resp).await;
         if !login_accepted(status, &text) {
-            let why = if text.trim().is_empty() {
-                format!("http {status}")
-            } else {
-                text.trim().to_string()
+            // Never the answer itself: whatever is at that address wrote it,
+            // and it may not be a qBittorrent. Its one known refusal is named.
+            let why = match status {
+                200..=299 => "Fails. (wrong username or password)".to_string(),
+                401 => "http 401 (wrong username or password)".to_string(),
+                403 => "http 403 (qBittorrent answers this to an address it has banned \
+                        after too many failed logins)"
+                    .to_string(),
+                _ => format!("http {status}"),
             };
             return Err(LoginFailure {
                 message: format!("qBittorrent refused the login: {why}"),
@@ -4691,5 +4696,71 @@ mod body_cap_tests {
         assert!(small.len() < 4096);
         assert!(gunzip_within(&small, 4096).is_err());
         assert_eq!(gunzip_within(&small, 1 << 20).unwrap().len(), 1 << 20);
+    }
+
+    /// A server that answers every request with `answer`, and how many it got.
+    async fn canned(answer: String) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                seen.fetch_add(1, Ordering::Relaxed);
+                let answer = answer.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(answer.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                    // What is left of the request: closing over it would reset
+                    // the connection under the answer.
+                    while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        (addr, hits)
+    }
+
+    fn answer(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn at(url: String) -> QbitCreds {
+        QbitCreds {
+            url,
+            username: "u".into(),
+            password: "p".into(),
+            insecure: false,
+        }
+    }
+
+    /// A refused login gives the status, not what the server at that address
+    /// answered: it may be anything, and is not for the caller to read.
+    #[tokio::test]
+    async fn a_refused_login_does_not_quote_the_answer() {
+        for status in [
+            "500 Internal Server Error",
+            "404 Not Found",
+            "403 Forbidden",
+            "401 Unauthorized",
+        ] {
+            let (addr, _) = canned(answer(status, "", "PRIVATE-PAGE")).await;
+            let err = Qbit::login(&at(format!("http://{addr}")))
+                .await
+                .err()
+                .expect("refused");
+            assert!(!err.contains("PRIVATE-PAGE"), "{err}");
+            assert!(err.contains("refused the login"), "{err}");
+            assert!(err.contains(&status[..3]), "{err}");
+        }
+        // qBittorrent's own refusal is still named.
+        let (addr, _) = canned(answer("200 OK", "", "Fails.")).await;
+        let err = Qbit::login(&at(format!("http://{addr}"))).await.err();
+        assert!(err.is_some_and(|e| e.contains("Fails.")));
     }
 }
