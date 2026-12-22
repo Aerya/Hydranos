@@ -759,7 +759,7 @@ async fn fetch_from_mirrors(
 
 /// True when this torrent still wants webseed help right now.
 fn wants_webseed(t: &TorrentState) -> bool {
-    if t.meta.url_list.is_empty() || t.seed_mode || t.is_seed_only() {
+    if t.meta.url_list.is_empty() || t.is_seed_only() {
         return false;
     }
     if t.is_removed.load(Ordering::Relaxed) || t.is_paused.load(Ordering::Relaxed) {
@@ -2121,6 +2121,20 @@ mod gate_tests {
         let (mgr, root) = manager("seedmode");
         let t = torrent(&mgr, "seeded", Some("https://archive.example/files/"), true);
         assert!(!wants_webseed(&t), "seed mode has nothing to fetch");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Once pieces of it are known to be missing, it is a download like any
+    /// other.
+    #[test]
+    fn a_seed_mode_torrent_found_incomplete_pulls_from_its_webseed() {
+        let (mgr, root) = manager("seedmodegap");
+        let t = torrent(&mgr, "gap", Some("https://archive.example/files/"), true);
+        t.retract_pieces(&[0], "found missing");
+        t.status
+            .store(TorrentStatus::Downloading as u8, Ordering::Relaxed);
+        t.is_paused.store(false, Ordering::Relaxed);
+        assert!(wants_webseed(&t));
         let _ = std::fs::remove_dir_all(root);
     }
 

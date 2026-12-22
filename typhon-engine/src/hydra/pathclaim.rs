@@ -2442,7 +2442,9 @@ pub fn guarded_start(
     };
     // A seed-only torrent never downloads and refuses every write (`disk`), so
     // there is nothing to protect: whatever pieces it lacks, it only serves.
-    if t.seed_mode || t.is_seed_only() || crate::workers::holds_everything(t) {
+    // One added in seed mode is vouched for until a recheck finds a piece
+    // missing: from then on it would fetch, and write.
+    if t.is_whole() || t.is_seed_only() || crate::workers::holds_everything(t) {
         return engine.manager.start_torrent(&t.info_hash);
     }
     let guarded = guarded_files(state, t, true);
@@ -2502,7 +2504,7 @@ pub fn clear_seed_only(
     };
     let guard_needed = t.is_seed_only()
         && !t.is_paused.load(std::sync::atomic::Ordering::Relaxed)
-        && !t.seed_mode
+        && !t.is_whole()
         && !crate::workers::holds_everything(t);
     if guard_needed {
         let _ = engine.manager.stop_torrent(&t.info_hash);
@@ -3548,6 +3550,68 @@ mod tests {
                 .iter()
                 .any(|e| e.info_hash == c && e.action == "held"),
             "and asks for no proof"
+        );
+    }
+
+    /// The voucher ends where a recheck found pieces missing: the torrent would
+    /// fetch them into the file another torrent names, so its Start goes
+    /// through the proof, as for any download.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_of_a_torrent_vouched_for_then_found_incomplete_is_proven_first() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let s = crate::api::testing::state_from(
+            "pathclaim-start-vouched-gap",
+            "[dedup]\npath_collision = \"legacy\"\n",
+        );
+        let dir = s.dir.join("d");
+        std::fs::create_dir_all(dir.join("G")).unwrap();
+        std::fs::write(dir.join("G").join("g.nfo"), b"vouch first notes").unwrap();
+        add(
+            &s,
+            &torrent_over("G", &[("g.nfo", b"vouch first notes")], 16384),
+            &dir,
+            true,
+            true,
+        )
+        .unwrap();
+        let b = add(
+            &s,
+            &torrent_over("G", &[("g.nfo", b"vouch other notes")], 16384),
+            &dir,
+            true,
+            true,
+        )
+        .unwrap();
+        let mgr = s.state.engines.get("hoard").unwrap().manager.clone();
+        let t = mgr.get(&crate::store::hex20(&b).unwrap()).unwrap();
+        mgr.recheck(&t.info_hash).unwrap();
+        for _ in 0..500 {
+            if !t.rechecking.load(SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!t.rechecking.load(SeqCst), "the check ended");
+        assert!(t.seed_mode && t.is_paused.load(SeqCst));
+        assert!(
+            !crate::workers::holds_everything(&t),
+            "its bytes are not there"
+        );
+
+        guarded_start(&s.state, "hoard", &t).unwrap();
+
+        assert!(t.is_paused.load(SeqCst), "it was not started");
+        assert!(
+            recent()
+                .iter()
+                .any(|e| e.info_hash == b && e.action == "held"),
+            "{:?}",
+            recent()
+        );
+        assert_eq!(
+            std::fs::read(dir.join("G").join("g.nfo")).unwrap(),
+            b"vouch first notes",
+            "the other torrent's file is as it was"
         );
     }
 

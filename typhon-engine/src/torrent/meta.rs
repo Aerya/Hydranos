@@ -3167,11 +3167,7 @@ impl TorrentState {
         self.serving_suspended.store(false, Ordering::Relaxed);
         self.set_files_absent(false);
         self.files_checked.store(2, Ordering::SeqCst);
-        let whole = self.seed_mode
-            || self
-                .picker
-                .get()
-                .is_none_or(|p| p.lock().unwrap().is_complete());
+        let whole = self.is_whole();
         let target = if whole {
             TorrentStatus::Seeding
         } else {
@@ -3193,6 +3189,18 @@ impl TorrentState {
             self.fold_seed_time(now_secs());
         }
         true
+    }
+
+    /// Whether nothing is known to be missing: no picker (added with
+    /// `seed_mode`, or loaded complete), or a complete one.
+    ///
+    /// Not `seed_mode`: that is how the torrent was added, and it stays set
+    /// when a recheck, or a piece given back, then finds pieces missing. Both
+    /// make a picker to say so, so the picker is the fact.
+    pub fn is_whole(&self) -> bool {
+        self.picker
+            .get()
+            .is_none_or(|p| p.lock().unwrap_or_else(|e| e.into_inner()).is_complete())
     }
 
     /// Every file of the torrent is on disk at its full length.

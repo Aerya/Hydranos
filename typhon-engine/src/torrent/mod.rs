@@ -1027,11 +1027,7 @@ impl TorrentManager {
             };
             // `picker` is None once a torrent seeds, so "no picker" means
             // finished, not "unknown".
-            let finished = t.seed_mode
-                || t.picker
-                    .get()
-                    .is_none_or(|p| p.lock().unwrap().is_complete());
-            if finished {
+            if t.is_whole() {
                 stale.push(ih);
                 continue;
             }
@@ -1847,11 +1843,7 @@ impl TorrentManager {
         // queue's index first (a superset, pruned once whole, so a lift that
         // does not happen costs nothing), and the announce goes from there.
         if t.files_absent.load(Ordering::Relaxed) {
-            let unfinished = !t.seed_mode
-                && t.picker
-                    .get()
-                    .is_some_and(|p| !p.lock().unwrap().is_complete());
-            if unfinished {
+            if !t.is_whole() {
                 self.incomplete.insert(*info_hash);
             }
             let hook = self.announce_hook.get().cloned();
@@ -1896,17 +1888,10 @@ impl TorrentManager {
         {
             return Ok(());
         }
-        let target = if t.seed_mode || t.picker.get().is_none() {
+        let target = if t.is_whole() {
             TorrentStatus::Seeding
         } else {
-            // Has a picker = was added without seed_mode = download mode
-            let picker = t.picker.get().unwrap();
-            let p = picker.lock().unwrap();
-            if p.is_complete() {
-                TorrentStatus::Seeding
-            } else {
-                TorrentStatus::Downloading
-            }
+            TorrentStatus::Downloading
         };
         // In one step with the two checks above: a recheck setting Checking
         // between a plain read and a plain write was overwritten, which is
@@ -3266,9 +3251,6 @@ impl TorrentManager {
                 let Some(p) = t.picker.get() else {
                     return false;
                 };
-                if t.seed_mode {
-                    return false;
-                }
                 let p = p.lock().unwrap();
                 !p.is_complete()
                     && (t.saved_fingerprint.load(Ordering::Relaxed) == 0
@@ -4005,10 +3987,7 @@ impl TorrentManager {
 /// picker holds gaps (a recheck, a piece given back) must come back as the
 /// download it is.
 fn trusted_whole(t: &TorrentState) -> bool {
-    t.seed_mode
-        && t.picker
-            .get()
-            .is_none_or(|p| p.lock().unwrap().is_complete())
+    t.seed_mode && t.is_whole()
 }
 
 fn fingerprint_of(t: &TorrentState) -> statedb::Fingerprint {
@@ -5422,6 +5401,11 @@ impl TorrentManager {
             t.status
                 .store(TorrentStatus::Downloading as u8, Ordering::Relaxed);
         }
+        // A seed until this verdict was not in the index of what is still to
+        // be fetched. Stopped too: the index is a superset.
+        if !complete {
+            self.incomplete.insert(ih);
+        }
 
         // Persist the verified bitfield so a restart does not re-check from
         // scratch (mirrors the resume written at add / on piece completion).
@@ -6480,6 +6464,114 @@ mod lifecycle_tests {
             .unwrap();
         f.seek(std::io::SeekFrom::Start(at)).unwrap();
         f.write_all(&vec![0xEE; len]).unwrap();
+    }
+
+    /// A torrent added with skip_checking whose piece 1 is bad on disk, once
+    /// a recheck has said so: pieces 0 and 2 held, piece 1 to fetch.
+    async fn vouched_for_then_found_incomplete(
+        tag: &str,
+    ) -> (
+        Arc<TorrentManager>,
+        std::path::PathBuf,
+        InfoHash,
+        Arc<TorrentState>,
+    ) {
+        let (mgr, root, ih, t) = three_file_torrent_as(tag, true);
+        spoil(&root, "b", 0, 10);
+        mgr.recheck(&ih).expect("recheck starts");
+        wait_recheck_end(&t).await;
+        assert!(t.seed_mode, "how it was added does not change");
+        assert_eq!(held(&t), vec![0, 2]);
+        assert_eq!(
+            t.status.load(Ordering::Relaxed),
+            TorrentStatus::Downloading as u8,
+            "the verdict"
+        );
+        (mgr, root, ih, t)
+    }
+
+    /// ⭐ Added with skip_checking, then found incomplete by a recheck: a stop
+    /// and a start leave it the download the recheck made it, not a seed.
+    #[tokio::test]
+    async fn a_start_keeps_what_a_recheck_found_missing_from_a_skip_checking_torrent() {
+        let (mgr, root, ih, t) = vouched_for_then_found_incomplete("vouchstart").await;
+        mgr.stop_torrent(&ih).unwrap();
+        mgr.start_torrent(&ih).unwrap();
+        assert_eq!(
+            t.status.load(Ordering::Relaxed),
+            TorrentStatus::Downloading as u8
+        );
+        assert_eq!(t.bytes_left(), 16384, "piece 1 is still to fetch");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The same when its disk goes away and comes back.
+    #[tokio::test]
+    async fn a_disk_back_keeps_what_a_recheck_found_missing_from_a_skip_checking_torrent() {
+        let (_mgr, root, _ih, t) = vouched_for_then_found_incomplete("vouchlift").await;
+        t.park_absent("test");
+        assert!(t.lift_absent_park(), "the files are there");
+        assert_eq!(
+            t.status.load(Ordering::Relaxed),
+            TorrentStatus::Downloading as u8
+        );
+        assert_eq!(t.bytes_left(), 16384);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// It is looked for like any download: listed among the incomplete ones
+    /// (web seeds, local discovery), and searched in the DHT.
+    #[tokio::test]
+    async fn a_skip_checking_torrent_found_incomplete_is_listed_as_incomplete() {
+        let (mgr, root, ih, t) = vouched_for_then_found_incomplete("vouchlisted").await;
+        assert_eq!(mgr.collect_incomplete(10, |_| true), vec![ih]);
+        assert!(!crate::dht::is_finished(&t));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// And the pieces it fetches are saved by the quick pass, as any
+    /// download's are.
+    #[tokio::test]
+    async fn the_quick_pass_saves_a_skip_checking_torrent_found_incomplete() {
+        let (mgr, root, ih, t) = three_file_torrent_as("vouchquick", true);
+        spoil(&root, "b", 0, 10);
+        spoil(&root, "c", 8000, 10);
+        mgr.recheck(&ih).expect("recheck starts");
+        wait_recheck_end(&t).await;
+        assert_eq!(held(&t), vec![0]);
+        let data: Vec<u8> = (0..49000u32).map(|i| (i % 251) as u8).collect();
+        let piece = data[16384..32768].to_vec();
+        assert!(mgr.disk.write_piece(&t, 1, piece).await.unwrap());
+        t.picker.get().unwrap().lock().unwrap().set_have(1);
+        assert_eq!(mgr.save_downloading_resume(), 1);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// skip_checking itself is untouched: never checked, or checked and found
+    /// whole, the torrent is a seed again after a stop and after its disk
+    /// comes back, and a torrent never checked gets no piece map.
+    #[tokio::test]
+    async fn a_skip_checking_torrent_nothing_was_found_missing_from_stays_a_seed() {
+        for checked in [false, true] {
+            let (mgr, root, ih, t) = three_file_torrent_as(&format!("vouchok-{checked}"), true);
+            if checked {
+                mgr.recheck(&ih).expect("recheck starts");
+                wait_recheck_end(&t).await;
+            }
+            let seeds = || t.status.load(Ordering::Relaxed) == TorrentStatus::Seeding as u8;
+            assert!(seeds());
+            mgr.stop_torrent(&ih).unwrap();
+            mgr.start_torrent(&ih).unwrap();
+            assert!(seeds(), "after a stop (checked {checked})");
+            t.park_absent("test");
+            assert!(t.lift_absent_park());
+            assert!(seeds(), "after a park (checked {checked})");
+            assert_eq!(t.bytes_left(), 0);
+            assert!(mgr.collect_incomplete(10, |_| true).is_empty());
+            assert!(crate::dht::is_finished(&t));
+            assert_eq!(t.picker.get().is_some(), checked);
+            std::fs::remove_dir_all(&root).ok();
+        }
     }
 
     /// ⭐ A removal with its data deletes only the files that carry a piece
