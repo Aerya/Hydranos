@@ -14288,7 +14288,8 @@ async fn race_dial_limits(
 ///
 /// Scoped to one volume through `?volume=`, because that is the whole point of
 /// the panel: pressing the button on the full SSD must not touch the other one.
-/// Without the parameter it passes over every volume that is over its mark.
+/// Without the parameter it passes over every volume that is over its mark,
+/// except those whose drain is turned off.
 async fn drain_now(
     State(state): State<AppState>,
     RawQuery(query): RawQuery,
@@ -14316,7 +14317,9 @@ async fn drain_now(
                 if !want.is_empty() && volume.id != want {
                     continue;
                 }
-                if want.is_empty() && volume.alloc_pct() < volume.policy.high as f64 {
+                if want.is_empty()
+                    && (!volume.policy.enabled || volume.alloc_pct() < volume.policy.high as f64)
+                {
                     continue;
                 }
                 let o = crate::workers::drain_once(&st, &engine.manager, &volume, &cfg, &engine.id);

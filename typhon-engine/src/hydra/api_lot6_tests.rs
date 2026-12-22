@@ -1860,3 +1860,26 @@ fn admission_is_on_by_default_and_an_explicit_off_is_kept() {
         }
     }
 }
+
+/// Kept out of the drain by its own switch, a volume is not one of "every
+/// volume over its mark". Named, it is drained: that is the button of its card.
+#[tokio::test]
+async fn without_a_volume_the_button_skips_a_volume_kept_out_of_the_drain() {
+    let s = st("dnow-off", FREE_TRACKER);
+    let off = crate::volumes::Policy {
+        enabled: false,
+        high: 0,
+        low: 0,
+        inherited: false,
+    };
+    crate::volumes::save_policy(&s.state, &mount(&s), &off).unwrap();
+    quota_of_one_torrent(&s);
+    let (hash, file) = seed(&s, "race", "rg", "", 100);
+
+    let v = press(&s, None).await;
+    assert!(file.exists() && in_store(&s, &hash), "drained: {v}");
+    assert_eq!(v["status"], "no_volume", "{v}");
+
+    let v = press(&s, Some(&format!("volume={}", enc(&mount(&s))))).await;
+    assert_eq!(v["deleted"], 1, "{v}");
+}
