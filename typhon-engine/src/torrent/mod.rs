@@ -3524,6 +3524,13 @@ impl TorrentManager {
         self.note_placed(*info_hash);
         t.forget_write_verdicts();
         t.forget_cached_reads();
+        // A descriptor kept under the old name is the renamed file's: the next
+        // torrent of that name would write its pieces into it. One kept under
+        // the new name is whatever was there before this file took it.
+        {
+            let root = t.save_path.read().clone();
+            crate::disk::evict_fds(&[root.join(&before), t.meta.disk_path(&root, index)]);
+        }
         // Pieces that touch the file were counted as held under its old name:
         // a start without a recheck must not serve whatever the new name holds.
         let f = &t.meta.files[index];
@@ -6551,6 +6558,63 @@ mod lifecycle_tests {
             assert!(!dir.join("c").exists(), "an empty file goes");
             std::fs::remove_dir_all(&root).ok();
         }
+    }
+
+    /// A file renamed on the disk and then in the torrent leaves nothing
+    /// open under its old name: a later torrent of that name writes a file of
+    /// its own, not into the renamed one.
+    #[tokio::test]
+    async fn a_renamed_file_is_not_written_through_its_old_name() {
+        let (mgr, root) = manager("rename-old-descriptor");
+        let data = root.join("data");
+        let blob = |byte: u8, salt: &str| {
+            let mut b =
+                b"d4:infod6:lengthi16384e4:name7:old.bin12:piece lengthi16384e6:pieces20:".to_vec();
+            b.extend_from_slice(&Sha1::digest([byte; 16384]));
+            b.extend_from_slice(format!("6:x-salt{}:{salt}ee", salt.len()).as_bytes());
+            b
+        };
+        // The engine reads the piece hashes back from here, by info hash.
+        let blobs: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>> =
+            Arc::default();
+        let held = blobs.clone();
+        mgr.set_blob_source(Arc::new(move |h: &str| {
+            held.lock().unwrap().get(h).cloned()
+        }));
+        std::fs::write(data.join("old.bin"), [1u8; 16384]).unwrap();
+        let save = data.to_string_lossy().into_owned();
+        let a = mgr
+            .add_torrent_bytes(&blob(1, "a"), &save, true, true)
+            .expect("a added")
+            .0;
+        blobs.lock().unwrap().insert(hex_encode(&a), blob(1, "a"));
+        let disk = crate::disk::DiskManager::new(16);
+        let ta = mgr.get(&a).unwrap();
+        assert_eq!(
+            disk.read_block(&ta, 0, 0, 16384).await.expect("served")[..],
+            [1u8; 16384][..]
+        );
+        std::fs::rename(data.join("old.bin"), data.join("new.bin")).unwrap();
+        mgr.rename_file(&a, "old.bin", "new.bin").expect("renamed");
+
+        let b = mgr
+            .add_torrent_bytes(&blob(2, "b"), &save, true, false)
+            .expect("b added")
+            .0;
+        blobs.lock().unwrap().insert(hex_encode(&b), blob(2, "b"));
+        let tb = mgr.get(&b).unwrap();
+        disk.write_piece(&tb, 0, vec![2u8; 16384])
+            .await
+            .expect("written");
+        assert!(
+            std::fs::read(data.join("new.bin")).unwrap() == vec![1u8; 16384],
+            "the renamed file was written through its old name"
+        );
+        assert!(
+            std::fs::read(data.join("old.bin")).ok() == Some(vec![2u8; 16384]),
+            "the new torrent's own file was not created"
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// ⭐ A check of one file reads its pieces and judges no other: a piece
