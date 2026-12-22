@@ -4010,6 +4010,21 @@ impl Store {
         Ok(rows)
     }
 
+    /// The torrents whose graduation failed at `since` or later.
+    pub fn graduations_failed_since(
+        &self,
+        since: i64,
+    ) -> anyhow::Result<std::collections::HashSet<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT info_hash FROM jobs
+             WHERE type = 'graduate' AND state = 'failed' AND updated_at >= ?1",
+        )?;
+        let rows = stmt
+            .query_map([since], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
     pub fn list_jobs(&self, limit: i64) -> anyhow::Result<Vec<Job>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, type, state, info_hash, params, progress_bytes, total_bytes,

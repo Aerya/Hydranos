@@ -1546,6 +1546,9 @@ fn fate_of(
     )
 }
 
+/// How long a torrent whose graduation failed lets the others go first.
+const GRADUATION_REST_SECS: i64 = 6 * 3600;
+
 /// One pass on ONE volume. Callers gate on the watermark; this frees.
 pub fn drain_once(
     state: &crate::api::AppState,
@@ -1613,9 +1616,27 @@ pub fn drain_once(
                     .contains(&typhon_engine::torrent::hex_encode(&t.info_hash))
         })
         .collect();
-    torrents.sort_by_key(|t| t.added_time);
-
     let now = typhon_engine::torrent::meta::now_secs();
+    // One whose graduation has just failed comes after the others: its next
+    // attempt covers the gap for as long as it copies, and taken first at every
+    // pass it would keep the volume full on its own.
+    let failed = {
+        let store = match state.store.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        store.graduations_failed_since(now - GRADUATION_REST_SECS)
+    }
+    .unwrap_or_else(|e| {
+        tracing::warn!(volume = %volume.id, "the failed graduations cannot be read: {e}");
+        Default::default()
+    });
+    torrents.sort_by_key(|t| {
+        let failed = !failed.is_empty()
+            && failed.contains(&typhon_engine::torrent::hex_encode(&t.info_hash));
+        (failed, t.added_time)
+    });
+
     let mut deleted = 0usize;
     // The declared sizes of what this pass deleted, for the history row.
     let mut deleted_bytes = 0u64;
@@ -3476,6 +3497,29 @@ mod decision_tests {
         let v = volume_on(&s, NO_SUCH_MOUNT, 100_000, 100_000, 80);
         let out = drain_once(&s.state, &mgr, &v, &s.cfg(), "race");
         assert_eq!(out.deleted + out.graduated, 1, "only what is still missing");
+    }
+
+    /// A graduation that failed is not the first choice of the next pass: the
+    /// others go, and it is tried again once nothing else is left.
+    #[test]
+    fn a_failed_graduation_lets_the_other_torrents_go_first() {
+        let s = graduation_state("dec-drain-failed", "1", "hoard");
+        let mgr = engine_manager(&s, "race");
+        for name in ["we", "wf"] {
+            put(&s, "race", name, "ssd", TRACKER, 60);
+        }
+        let v = volume_on(&s, NO_SUCH_MOUNT, 100_000, 90_000, 80);
+        let pass = || {
+            let out = drain_once(&s.state, &mgr, &v, &s.cfg(), "race");
+            assert_eq!((out.deleted, out.graduated), (0, 1));
+            let store = s.store.lock().unwrap();
+            let job = store.pending_move_jobs().unwrap().remove(0);
+            store.job_finish(&job.id, "the copy failed").unwrap();
+            job.info_hash
+        };
+        let first = pass();
+        assert_ne!(pass(), first, "the other one has its turn");
+        pass();
     }
 
     /// A torrent whose file is not on the disk is refused by the job: queued
