@@ -51,8 +51,9 @@ impl Default for Limits {
 }
 
 /// The body of a request, ended with an error once it has been silent for
-/// `idle`, or has taken `total` in all: a client that declares a body and
-/// withholds or drips it would otherwise hold its connection slot for good.
+/// `idle`, or has arrived below `min_rate` for longer than `grace`: a client
+/// that declares a body and withholds or drips it would otherwise hold its
+/// connection slot for good.
 fn timed_body(
     body: hyper::body::Incoming,
     idle: Duration,
@@ -61,30 +62,33 @@ fn timed_body(
 ) -> axum::body::Body {
     use futures::StreamExt;
     let stream = axum::body::Body::new(body).into_data_stream();
-    let started = tokio::time::Instant::now();
-    let rate = min_rate.max(1);
-    // State: the stream, and how many body bytes have arrived so far.
-    let timed = futures::stream::unfold((stream, 0u64), move |(mut st, received)| async move {
-        // The budget grows with the bytes already received: a body that keeps
-        // up `min_rate` on average is never cut, however large it is, while a
-        // body that drips below the rate runs out of budget and is cut. No
-        // fixed ceiling, so a multi-gigabyte upload over a slow link succeeds.
-        let budget = grace + Duration::from_secs(received / rate);
-        let wait = idle.min(budget.saturating_sub(started.elapsed()));
-        match tokio::time::timeout(wait, st.next()).await {
+    let rate = min_rate.max(1) as f64;
+    // The most credit a body can hold: what came early does not count for later
+    // beyond that.
+    let most = grace.max(idle);
+    // State: the stream, and how long this body may still keep us waiting.
+    let timed = futures::stream::unfold((stream, grace), move |(mut st, credit)| async move {
+        // The time spent waiting for the client is taken from the credit, and
+        // each byte gives some back: a body that keeps up `min_rate` is never
+        // cut, however large it is, while one that drips below the rate runs
+        // out and is cut. No fixed ceiling, so a multi-gigabyte upload over a
+        // slow link succeeds. The time the handler takes is not counted.
+        let asked = tokio::time::Instant::now();
+        match tokio::time::timeout(idle.min(credit), st.next()).await {
             Ok(None) => None,
             Ok(Some(Ok(bytes))) => {
-                let n = bytes.len() as u64;
-                Some((Ok(bytes), (st, received.saturating_add(n))))
+                let earned = Duration::from_secs_f64(bytes.len() as f64 / rate);
+                let credit = (credit.saturating_sub(asked.elapsed()) + earned).min(most);
+                Some((Ok(bytes), (st, credit)))
             }
-            Ok(Some(Err(e))) => Some((Err(std::io::Error::other(e)), (st, received))),
+            Ok(Some(Err(e))) => Some((Err(std::io::Error::other(e)), (st, credit))),
             Err(_) => Some((
                 Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "request body timed out",
                 )),
                 // Nothing follows an error: end the stream there.
-                (st, received),
+                (st, credit),
             )),
         }
     });
@@ -1022,6 +1026,48 @@ mod tests {
             .unwrap();
         let out = String::from_utf8_lossy(&out);
         assert!(out.contains("frame2;"), "a quiet stream was cut: {out}");
+    }
+
+    /// What a body sent in a burst does not buy it the right to drip the rest:
+    /// the minimum rate is kept up all along.
+    #[tokio::test]
+    async fn a_body_that_bursts_then_drips_is_cut() {
+        let addr = big_server(
+            1,
+            Limits {
+                max_connections: 1,
+                body_idle_timeout: Duration::from_millis(500),
+                body_grace: Duration::from_millis(300),
+                body_min_rate: 1024,
+                ..Limits::default()
+            },
+        )
+        .await;
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        const SENT: usize = 100 * 1024;
+        s.write_all(
+            format!(
+                "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+                SENT + 100
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        s.write_all(&vec![b'x'; SENT]).await.unwrap();
+        let drip = tokio::spawn(async move {
+            for _ in 0..60 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if s.write_all(b"x").await.is_err() {
+                    break;
+                }
+            }
+        });
+        assert!(
+            answered(addr, Duration::from_secs(6)).await,
+            "a body dripping after a burst kept the only place"
+        );
+        drip.abort();
     }
 
     /// One address cannot take every place: another is still served.
