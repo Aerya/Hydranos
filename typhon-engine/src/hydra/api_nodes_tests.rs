@@ -841,3 +841,50 @@ async fn a_piece_the_node_could_not_prove_is_asked_again_before_the_local_copy_g
         assert_eq!(s.store.lock().unwrap().job(&id).unwrap().state, "done");
     }
 }
+
+/// A node that is slow to answer holds up its own moves only: a finished move
+/// to another node is settled, and a passed deadline still ends its own.
+#[tokio::test]
+async fn a_slow_node_does_not_hold_up_the_moves_to_the_others() {
+    use axum::routing::get;
+    let s = st("handoff-slow");
+    let engines: Vec<serde_json::Value> = (0..1000)
+        .map(|i| serde_json::json!({ "id": format!("e{i}") }))
+        .collect();
+    let slow = serve(
+        axum::Router::new()
+            .route("/api/engines", get(move || async move { Json(engines) }))
+            .route(
+                "/api/engines/:id/page",
+                get(|| async {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    Json(serde_json::json!({"rows": []}))
+                }),
+            ),
+    )
+    .await;
+    declare(&s, "slow", &slow.url, NODE_KEY);
+    let stuck = add_local(&s, "handoff-slow-alpha");
+    let late = wait_job(&s, &stuck, "slow", "", 1);
+
+    let hash = add_with_data(&s, "handoff-slow-beta");
+    let honest = Prover::Honest(content_of("handoff-slow-beta"));
+    let healthy = node_with_vpn1_proving(hash.clone(), 1.0, honest).await;
+    declare(&s, "healthy", &healthy.url, NODE_KEY);
+    let done = wait_job(&s, &hash, "healthy", "vpn1", far_future());
+
+    let pass = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        handoff_watch_once(&s.state),
+    )
+    .await;
+    let state_of = |id: &str| s.store.lock().unwrap().job(id).unwrap().state;
+    assert_eq!(
+        state_of(&done),
+        "done",
+        "the healthy node's move is settled"
+    );
+    assert_eq!(pass.ok(), Some(1), "the pass itself ends");
+    assert_eq!(state_of(&late), "failed", "its deadline was looked at");
+    assert!(held_locally(&s, &stuck));
+}

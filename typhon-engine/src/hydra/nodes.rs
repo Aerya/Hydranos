@@ -975,6 +975,11 @@ pub async fn add_magnet(
 /// handoff and stored with the job, so a restart does not start it over.
 pub const HANDOFF_WAIT_SECS: i64 = 6 * 3600;
 
+/// How long one node may take to say how far it is with one torrent, all its
+/// engines together: each has `PROBE_TIMEOUT`, and it is the node that says
+/// how many there are.
+const PROGRESS_BUDGET: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
+
 /// Ask a node, once, how far it is with a torrent.
 ///
 /// `Ok(Some(progress))` (0.0..=1.0) when one of its engines lists the hash,
@@ -989,6 +994,20 @@ pub const HANDOFF_WAIT_SECS: i64 = 6 * 3600;
 /// asked: the far side's category decided where the torrent went, and the
 /// hoard-only default missed every handoff it routed to race.
 pub async fn remote_progress(
+    url: &str,
+    api_key: &str,
+    info_hash: &str,
+    engine: &str,
+) -> Result<Option<f64>, String> {
+    tokio::time::timeout(
+        PROGRESS_BUDGET,
+        remote_progress_unbounded(url, api_key, info_hash, engine),
+    )
+    .await
+    .unwrap_or_else(|_| Err("the node took too long to answer for its engines".into()))
+}
+
+async fn remote_progress_unbounded(
     url: &str,
     api_key: &str,
     info_hash: &str,

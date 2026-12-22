@@ -1412,16 +1412,47 @@ pub fn spawn_handoff_watcher(state: AppState) {
 /// ends the job as failed with the local copy kept. A duplicate to clean up is
 /// recoverable, a deletion is not -- and the deletion happens only after the
 /// row was settled from `waiting`, so a cancel that landed meanwhile wins.
+///
+/// Each node's moves are looked at one after the other, the nodes side by
+/// side: one that is slow to answer holds up its own moves only.
 pub(crate) async fn handoff_watch_once(state: &AppState) -> usize {
     let jobs = state.store.lock().unwrap().waiting_jobs("handoff");
-    let mut dropped = 0;
+    let mut by_node: std::collections::BTreeMap<String, Vec<HandoffJob>> = Default::default();
     for job in jobs {
         let p: serde_json::Value = serde_json::from_str(&job.params).unwrap_or_default();
-        let node_name = p
+        let node = p
             .get("node")
             .and_then(|x| x.as_str())
             .unwrap_or_default()
             .to_string();
+        by_node.entry(node).or_default().push((job, p));
+    }
+    let passes = by_node
+        .into_iter()
+        .map(|(node, jobs)| handoff_watch_node(state, node, jobs));
+    futures::future::join_all(passes).await.into_iter().sum()
+}
+
+/// A waiting handoff and its params, parsed.
+type HandoffJob = (crate::store::Job, serde_json::Value);
+
+/// How long one pass goes on asking one node, before its other moves are left
+/// to the next pass.
+const HANDOFF_NODE_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `handoff_watch_once` for the moves to one node.
+async fn handoff_watch_node(
+    state: &AppState,
+    node_name: String,
+    mut jobs: Vec<HandoffJob>,
+) -> usize {
+    let started = std::time::Instant::now();
+    // Not always the same ones first: those a pass has no time for come up on
+    // a later one.
+    let first = rand::Rng::gen_range(&mut rand::thread_rng(), 0..jobs.len().max(1));
+    jobs.rotate_left(first);
+    let mut dropped = 0;
+    for (job, p) in jobs {
         let engine = p
             .get("engine")
             .and_then(|x| x.as_str())
@@ -1442,6 +1473,10 @@ pub(crate) async fn handoff_watch_once(state: &AppState) -> usize {
             );
             continue;
         };
+        if started.elapsed() > HANDOFF_NODE_BUDGET {
+            fail_if_past_deadline(state, &job, &node_name, deadline);
+            continue;
+        }
         match crate::nodes::remote_progress(&node.url, &node.api_key, &job.info_hash, &engine).await
         {
             Ok(Some(progress)) if progress >= 1.0 => {
