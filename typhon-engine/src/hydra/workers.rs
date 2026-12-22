@@ -1329,6 +1329,8 @@ enum Why {
     NoTarget,
     PointsHere(String),
     DestTaken(String),
+    /// A file it has data in is not on the disk: the job refuses to move it.
+    FilesGone(String),
     HeldByTarget(String),
     /// The target folder is not under a download root: the move would be
     /// refused whenever it is queued.
@@ -1394,11 +1396,12 @@ fn fate_of(
     // Checked here as well as in the job, and only the cheap half (the
     // destination, no scan of the other torrents): a refusal is a property of
     // the disk, and it would come back every tick.
-    if crate::jobsrun::plan_move(torrent, std::path::Path::new(&save_path))
-        .refusal()
-        .is_some()
-    {
+    let plan = crate::jobsrun::plan_move(torrent, std::path::Path::new(&save_path));
+    if plan.refusal().is_some() {
         return (Fate::Stuck(Why::DestTaken(category())), host);
+    }
+    if plan.gone(torrent).is_some() {
+        return (Fate::Stuck(Why::FilesGone(category())), host);
     }
     // The target engine already has this torrent: the job refuses it before
     // moving a file, so queueing it only fails every tick. Nothing is removed
@@ -1432,7 +1435,10 @@ pub fn drain_once(
     // occupancy would free NOTHING whenever the disk is committed but not yet
     // written -- the drain would fire and return empty-handed.
     let target = volume.total as f64 * volume.policy.low as f64 / 100.0;
-    let wanted = volume.allocated() as f64 - target;
+    // Less what is already on its way out: a graduation gives its bytes back
+    // only once the whole torrent is copied, many passes after it was queued.
+    let leaving = crate::jobsrun::leaving(state, volume, engine_id);
+    let wanted = volume.allocated() as f64 - leaving.bytes as f64 - target;
     // The value that fired this pass, taken before anything moves.
     let alloc_pct = volume.alloc_pct();
     let mut to_free = wanted;
@@ -1462,6 +1468,12 @@ pub fn drain_once(
             let path = t.save_path.read().clone();
             crate::volumes::device_of_nearest(&path) == Some(volume.dev)
         })
+        .filter(|t| {
+            leaving.hashes.is_empty()
+                || !leaving
+                    .hashes
+                    .contains(&typhon_engine::torrent::hex_encode(&t.info_hash))
+        })
         .collect();
     torrents.sort_by_key(|t| t.added_time);
 
@@ -1480,6 +1492,10 @@ pub fn drain_once(
     // destination, by category: the job would refuse them, and queueing it
     // anyway would fail the same way every tick.
     let mut stuck_dest_taken: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    // Torrents with a file missing from the disk, by category: the job would
+    // refuse them every tick too, while the pass counted them as leaving.
+    let mut stuck_files_gone: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();
     // Torrents the target engine already holds, by category: counted, not
     // logged one by one, for the same reason.
@@ -1554,6 +1570,7 @@ pub fn drain_once(
                     // thing to fix.
                     Why::PointsHere(cat) => *stuck_graduate_here.entry(cat).or_insert(0usize) += 1,
                     Why::DestTaken(cat) => *stuck_dest_taken.entry(cat).or_insert(0usize) += 1,
+                    Why::FilesGone(cat) => *stuck_files_gone.entry(cat).or_insert(0usize) += 1,
                     Why::HeldByTarget(cat) => {
                         *stuck_held_by_target.entry(cat).or_insert(0usize) += 1
                     }
@@ -1692,6 +1709,13 @@ pub fn drain_once(
             volume = %volume.id,
             categories = %detail,
             "not graduated: files of the same name already sit at the destination, and moving onto them would overwrite them"
+        );
+    }
+    if !stuck_files_gone.is_empty() {
+        tracing::warn!(
+            volume = %volume.id,
+            categories = ?stuck_files_gone,
+            "not graduated: files of these torrents are missing from the disk; recheck them, or remove them"
         );
     }
     if to_free > 0.0 {
@@ -3257,6 +3281,46 @@ mod decision_tests {
             "a duplicate is refused, not queued again"
         );
         assert_eq!(history(&s)[0]["graduated"], 1);
+    }
+
+    /// ⭐ A volume stays over its watermark until the first copy ends, many
+    /// passes later: a pass counts what is already leaving, and neither moves
+    /// nor deletes more for the same gap.
+    #[test]
+    fn the_next_pass_counts_the_graduations_still_to_be_copied() {
+        let s = graduation_state("dec-drain-leaving", "1", "hoard");
+        let mgr = engine_manager(&s, "race");
+        put(&s, "race", "wa", "ssd", TRACKER, 60);
+        // 10 000 to free, a torrent is 16 384.
+        let v = volume_on(&s, NO_SUCH_MOUNT, 100_000, 90_000, 80);
+        let out = drain_once(&s.state, &mgr, &v, &s.cfg(), "race");
+        assert_eq!((out.deleted, out.graduated), (0, 1));
+
+        // One that has paid and one that has not, both free to go.
+        let (_, _, paid) = put(&s, "race", "wb", "ssd", TRACKER, 7200);
+        put(&s, "race", "wc", "ssd", TRACKER, 60);
+        let out = drain_once(&s.state, &mgr, &v, &s.cfg(), "race");
+        assert_eq!((out.deleted, out.graduated), (0, 0), "the gap is covered");
+        assert!(paid.exists());
+
+        // 20 000 to free: one more torrent, not two.
+        let v = volume_on(&s, NO_SUCH_MOUNT, 100_000, 100_000, 80);
+        let out = drain_once(&s.state, &mgr, &v, &s.cfg(), "race");
+        assert_eq!(out.deleted + out.graduated, 1, "only what is still missing");
+    }
+
+    /// A torrent whose file is not on the disk is refused by the job: queued
+    /// all the same, it came back every minute and was counted as leaving.
+    #[test]
+    fn a_torrent_with_its_file_missing_is_stuck_not_queued() {
+        let s = graduation_state("dec-drain-gone", "72", "hoard");
+        let mgr = engine_manager(&s, "race");
+        let (hash, _, file) = put(&s, "race", "wd", "ssd", TRACKER, 3600);
+        std::fs::remove_file(&file).unwrap();
+        let v = volume_on(&s, NO_SUCH_MOUNT, 100_000, 90_000, 80);
+        let out = drain_once(&s.state, &mgr, &v, &s.cfg(), "race");
+        assert_eq!((out.deleted, out.graduated, out.stuck), (0, 0, 1));
+        assert!(!s.store.read().unwrap().job_pending_for("graduate", &hash));
     }
 
     /// A graduation target that files under the SAME engine moves nothing,

@@ -133,6 +133,62 @@ pub fn reserved_copy_bytes(state: &AppState, target: &std::path::Path) -> u64 {
         .sum()
 }
 
+/// What graduations queued or under way will give back on the volume `volume`.
+#[derive(Debug, Default)]
+pub struct Leaving {
+    pub bytes: u64,
+    /// The torrents they take: no longer the drain's to choose.
+    pub hashes: std::collections::HashSet<String>,
+}
+
+/// The graduations that already have torrents of `volume` to take away, for
+/// the drain of `engine`.
+///
+/// The source is only freed once a whole torrent has been copied, and jobs run
+/// one at a time: the volume stays over its watermark for many passes of the
+/// drain. Counted as freed by the pass that queued them and by no other, they
+/// had every later pass choose, and delete, that much more.
+///
+/// Under a quota the volume counts what `engine` holds: a torrent already out
+/// of it is no longer in the figure, nor is one of another engine.
+pub fn leaving(state: &AppState, volume: &crate::volumes::Volume, engine: &str) -> Leaving {
+    let jobs = {
+        let store = match state.store.lock() {
+            Ok(s) => s,
+            Err(e) => e.into_inner(),
+        };
+        store.pending_move_jobs().unwrap_or_default()
+    };
+    let mut out = Leaving::default();
+    for job in jobs.into_iter().filter(|j| j.kind == "graduate") {
+        let Ok(p) = serde_json::from_str::<serde_json::Value>(&job.params) else {
+            continue;
+        };
+        let from = p.get("from_engine").and_then(|v| v.as_str()).unwrap_or("");
+        let held = crate::store::hex20(&job.info_hash)
+            .and_then(|ih| state.engines.get(from)?.manager.get(&ih));
+        let (root, bytes) = match &held {
+            Some(t) => (t.save_path.read().clone(), t.meta.total_size),
+            None => {
+                let Some(root) = p.pointer("/record/save_path").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                (root.into(), job.total_bytes.max(0) as u64)
+            }
+        };
+        if crate::volumes::device_of_nearest(&root) != Some(volume.dev) {
+            continue;
+        }
+        if volume.quota.is_none() || (held.is_some() && from == engine) {
+            out.bytes = out.bytes.saturating_add(bytes);
+        }
+        if from == engine {
+            out.hashes.insert(job.info_hash);
+        }
+    }
+    out
+}
+
 /// Record what a queued job will copy, for `reserved_copy_bytes`.
 pub fn set_reserve(state: &AppState, job: &str, bytes: u64) {
     let store = match state.store.lock() {
@@ -1008,6 +1064,16 @@ impl MovePlan {
     }
     fn present(&self) -> impl Iterator<Item = &MoveFile> {
         self.files.iter().filter(|f| f.present)
+    }
+    /// The first file `t` has data in that is neither here nor at the
+    /// destination: the job refuses the move (`lost_file`), so the drain does
+    /// not queue it.
+    pub fn gone(&self, t: &typhon_engine::torrent::meta::TorrentState) -> Option<&std::path::Path> {
+        self.files
+            .iter()
+            .enumerate()
+            .find(|(i, f)| !f.present && f.size > 0 && !f.to.exists() && holds_data_in(t, *i))
+            .map(|(_, f)| f.from.as_path())
     }
     /// `present`, as a job writes it down: the indices of the files.
     fn present_indices(&self) -> serde_json::Value {
