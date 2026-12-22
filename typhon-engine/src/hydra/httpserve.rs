@@ -3,6 +3,7 @@
 
 use std::future::Future;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 /// How long a connection may take to send a request's headers, and how many
 /// connections the API serves at once.
@@ -17,6 +18,10 @@ pub struct Limits {
     /// Minimum average bytes/second a body must sustain; below it, it is cut.
     /// No fixed total, so a large body uploads for as long as it keeps up.
     pub body_min_rate: u64,
+    /// How long a response may make no progress at all: the client takes none
+    /// of the bytes that are waiting for it. A response with nothing to send (a
+    /// quiet event stream) is not waiting, and is never cut.
+    pub write_stall_timeout: Duration,
 }
 
 impl Default for Limits {
@@ -32,6 +37,9 @@ impl Default for Limits {
             body_idle_timeout: Duration::from_secs(60),
             body_grace: Duration::from_secs(60),
             body_min_rate: 1024,
+            // Long enough for a download paused by its user: an export of the
+            // library cannot be resumed, it starts over.
+            write_stall_timeout: Duration::from_secs(600),
         }
     }
 }
@@ -81,6 +89,143 @@ fn timed_body(
         failed = r.is_err();
         std::future::ready(keep)
     }))
+}
+
+/// A client's socket, whose writes fail once the client has taken nothing for
+/// `limit` while bytes were waiting for it: a response nobody reads would
+/// otherwise hold its connection slot for good. The clock runs only while a
+/// write is refused for lack of room, so a stream with nothing to say is never
+/// cut, and any progress starts it again, so a slow reader is not either.
+struct StallGuard {
+    io: tokio::net::TcpStream,
+    limit: Duration,
+    /// Running while a write waits for room.
+    waiting: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    /// What the client had not taken when `waiting` was started.
+    untaken: Option<u64>,
+}
+
+impl StallGuard {
+    fn new(io: tokio::net::TcpStream, limit: Duration) -> Self {
+        StallGuard {
+            io,
+            limit,
+            waiting: None,
+            untaken: None,
+        }
+    }
+
+    /// Bytes the kernel holds that the client has not acknowledged. The room
+    /// for a new write appears only once a good part of the send buffer (up to
+    /// megabytes) has drained, which a slow link can take minutes to do: this
+    /// is what tells a slow reader from one that stopped. `None` where the
+    /// system does not say; the clock then decides alone.
+    fn untaken(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let mut n: libc::c_int = 0;
+            // SAFETY: the descriptor is open for as long as `io` lives, and
+            // TIOCOUTQ writes one int at the address given.
+            let r = unsafe { libc::ioctl(self.io.as_raw_fd(), libc::TIOCOUTQ, &mut n) };
+            (r == 0).then_some(u64::try_from(n).unwrap_or(0))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    /// A write just found no room: pending until there is, or an error once the
+    /// client has taken nothing for `limit`.
+    fn stalled<T>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<T>> {
+        use std::task::Poll;
+        loop {
+            let Some(wait) = self.waiting.as_mut() else {
+                self.untaken = self.untaken();
+                self.waiting = Some(Box::pin(tokio::time::sleep(self.limit)));
+                continue;
+            };
+            if wait.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            let moved = match (self.untaken, self.untaken()) {
+                (Some(before), Some(now)) => now < before,
+                _ => false,
+            };
+            if !moved {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the client stopped reading the response",
+                )));
+            }
+            self.waiting = None;
+        }
+    }
+
+    /// The outcome of a write, with the clock kept accordingly.
+    fn timed<T>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        wrote: std::task::Poll<std::io::Result<T>>,
+    ) -> std::task::Poll<std::io::Result<T>> {
+        if wrote.is_pending() {
+            return self.stalled(cx);
+        }
+        self.waiting = None;
+        wrote
+    }
+}
+
+impl AsyncRead for StallGuard {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for StallGuard {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let wrote = std::pin::Pin::new(&mut self.io).poll_write(cx, buf);
+        self.timed(cx, wrote)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let wrote = std::pin::Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        self.timed(cx, wrote)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
+    }
 }
 
 /// Serve `app` on `listener` until `shutdown` resolves, then let the open
@@ -192,6 +337,7 @@ pub async fn serve_tls(
             },
             _ = &mut shutdown => break,
         };
+        let stream = StallGuard::new(stream, limits.write_stall_timeout);
         let svc = app
             .clone()
             .layer(axum::Extension(axum::extract::ConnectInfo(peer)));
@@ -205,8 +351,10 @@ pub async fn serve_tls(
             );
             svc.clone().oneshot(hyper::Request::from_parts(parts, body))
         });
-        // The headers and the request body are timed; the response is not: the
-        // event stream and the log tail run for as long as a tab is open.
+        // The headers and the request body are timed. The response has no time
+        // limit, since the event stream and the log tail run for as long as a
+        // tab is open: it is only cut when the client stops taking it
+        // (`StallGuard`).
         match tls.clone() {
             None => {
                 let conn = graceful.watch(builder.serve_connection(TokioIo::new(stream), svc));
@@ -471,6 +619,7 @@ mod tests {
             body_idle_timeout: Duration::from_secs(2),
             body_grace: Duration::from_millis(300),
             body_min_rate: 1 << 20,
+            ..Limits::default()
         };
         tokio::spawn(serve(listener, app, limits, std::future::pending()));
         let mut dripping = TcpStream::connect(addr).await.unwrap();
@@ -687,5 +836,136 @@ mod tests {
         );
         let _ = tx.send(());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A server answering `/` with "ok" and `/big` with `size` zero bytes.
+    async fn big_server(size: usize, limits: Limits) -> SocketAddr {
+        let app = axum::Router::new()
+            .route("/", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/big",
+                axum::routing::get(move || async move { vec![0u8; size] }),
+            )
+            .route(
+                "/up",
+                axum::routing::post(|b: axum::body::Bytes| async move { b.len().to_string() }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, app, limits, std::future::pending()));
+        addr
+    }
+
+    /// Whether a request made now is answered within `within`.
+    async fn answered(addr: SocketAddr, within: Duration) -> bool {
+        let ask = async {
+            let mut s = TcpStream::connect(addr).await.ok()?;
+            s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                .await
+                .ok()?;
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.ok()?;
+            out.starts_with("HTTP/1.1 200").then_some(())
+        };
+        matches!(tokio::time::timeout(within, ask).await, Ok(Some(())))
+    }
+
+    /// A client that asks for a response and takes none of it gives its place
+    /// back once the response has been stuck for the timeout.
+    #[tokio::test]
+    async fn a_response_nobody_reads_frees_its_slot() {
+        let addr = big_server(
+            32 << 20,
+            Limits {
+                max_connections: 1,
+                write_stall_timeout: Duration::from_millis(500),
+                ..Limits::default()
+            },
+        )
+        .await;
+        let mut stuck = TcpStream::connect(addr).await.unwrap();
+        stuck
+            .write_all(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            answered(addr, Duration::from_secs(8)).await,
+            "a response that is never read kept the only place"
+        );
+        drop(stuck);
+    }
+
+    /// A slow reader is served to the end, however far behind it is: what
+    /// counts is that it takes something, not how fast.
+    #[tokio::test]
+    async fn a_slow_reader_gets_the_whole_response() {
+        const SIZE: usize = 4 << 20;
+        let addr = big_server(
+            SIZE,
+            Limits {
+                write_stall_timeout: Duration::from_secs(1),
+                ..Limits::default()
+            },
+        )
+        .await;
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        // A small window: what the server sees taken is what is read here.
+        sock.set_recv_buffer_size(128 * 1024).unwrap();
+        let mut s = sock.connect(addr).await.unwrap();
+        s.write_all(b"GET /big HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut got = 0usize;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match s.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) => panic!("cut after {got} bytes: {e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        assert!(got > SIZE, "cut after {got} of {SIZE} bytes");
+    }
+
+    /// A stream that is quiet for longer than the write timeout has nothing
+    /// waiting to be read, and is not cut.
+    #[tokio::test]
+    async fn a_quiet_stream_is_not_a_stuck_response() {
+        let app = axum::Router::new().route(
+            "/events",
+            axum::routing::get(|| async {
+                let frames = futures::stream::unfold(0u8, |n| async move {
+                    if n == 3 {
+                        return None;
+                    }
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    Some((
+                        Ok::<_, std::convert::Infallible>(format!("frame{n};")),
+                        n + 1,
+                    ))
+                });
+                axum::body::Body::from_stream(frames)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let limits = Limits {
+            write_stall_timeout: Duration::from_millis(300),
+            ..Limits::default()
+        };
+        tokio::spawn(serve(listener, app, limits, std::future::pending()));
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /events HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut out))
+            .await
+            .unwrap()
+            .unwrap();
+        let out = String::from_utf8_lossy(&out);
+        assert!(out.contains("frame2;"), "a quiet stream was cut: {out}");
     }
 }
