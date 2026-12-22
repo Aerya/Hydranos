@@ -166,7 +166,9 @@ const MAX_NAME_BYTES: usize = 1023;
 const MAX_PATHS_BYTES: usize = 128 * 1024 * 1024;
 
 /// Refused on a torrent being added: a key that defines the torrent given
-/// twice, and a file list no filesystem can hold (`check_new_file_list`).
+/// twice, a file list no filesystem can hold (`check_new_file_list`), and a v2
+/// torrent whose piece layers are missing or do not hash to the info dict's
+/// roots: BEP 52 requires them, and without them no piece can ever be checked.
 ///
 /// One of `INFO_KEYS` twice: we read the last one, another client or the
 /// tracker may read the first, so the same info hash would stand for two
@@ -188,7 +190,11 @@ pub fn check_new_info_keys(data: &[u8]) -> Result<(), String> {
         seen.push(key);
     }
     let info = bencode_decode(&info_raw)?;
-    check_new_file_list(&info)
+    check_new_file_list(&info)?;
+    if info.as_dict().is_some_and(|i| i.get("pieces").is_none()) {
+        v2_piece_table(data)?;
+    }
+    Ok(())
 }
 
 /// Refused on a torrent being added: a name longer than any filesystem holds,
@@ -2391,6 +2397,39 @@ mod tests {
         t.extend([7u8; 20]);
         t.extend(b"ee");
         parse_new_torrent_bytes(&t).expect("empty repeats");
+    }
+
+    /// ⭐ A v2 torrent whose piece layers are missing or false can never be
+    /// checked, and the layers are outside the info hash: refused on an add
+    /// (BEP 52 requires them). One already held loads.
+    #[test]
+    fn a_v2_torrent_that_cannot_be_checked_is_refused_at_the_add_only() {
+        let v = v2_torrent(16384, &[("big.bin", 5 * 16384), ("small.bin", 100)]);
+        parse_new_torrent_bytes(&v.torrent).expect("an honest v2");
+        let at = v
+            .torrent
+            .windows(15)
+            .position(|w| w == b"12:piece layers")
+            .unwrap();
+        let mut without = v.torrent[..at].to_vec();
+        without.push(b'e');
+        let mut false_layer = v.torrent.clone();
+        let last = false_layer.len() - 3;
+        false_layer[last] ^= 1;
+        for (what, t) in [("no layers", without), ("a false layer", false_layer)] {
+            parse_torrent_bytes(&t).expect("a held torrent still loads");
+            let e = parse_new_torrent_bytes(&t)
+                .map(|m| m.num_pieces)
+                .expect_err(what);
+            assert!(e.contains("piece layer"), "{what}: {e}");
+        }
+        // Files of one piece need no layer.
+        let v = v2_torrent(16384, &[("a.bin", 100), ("b.bin", 16384)]);
+        let mut t = v.torrent;
+        let at = t.windows(15).position(|w| w == b"12:piece layers").unwrap();
+        t.truncate(at);
+        t.push(b'e');
+        parse_new_torrent_bytes(&t).expect("single-piece files");
     }
 
     /// ⭐ A tracker address longer than any server reads is dropped, the
