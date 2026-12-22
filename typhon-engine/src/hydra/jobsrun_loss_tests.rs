@@ -298,3 +298,67 @@ fn a_cross_seed_added_during_an_interruption_keeps_its_files() {
         w.back_at_the_source(kind);
     });
 }
+
+/// ⭐ Moving one copy of a torrent leaves the path of its other copies alone,
+/// and a cross-seed reading the other copy's files still spares them.
+#[test]
+fn moving_one_copy_leaves_the_path_of_the_others() {
+    for (kind, crash) in [
+        ("move_data", false),
+        ("move_data", true),
+        ("graduate", false),
+    ] {
+        let mut w = world(&format!("copies-{crash}"), kind, true, &[]);
+        // The copy that stays: a graduation needs `hoard` free, so there it
+        // is only a row.
+        let other = w.s.dir.join("other-data");
+        let session = if kind == "graduate" { "other" } else { "hoard" };
+        std::fs::create_dir_all(other.join("pair")).unwrap();
+        std::fs::write(other.join("pair/a"), vec![1u8; LEN]).unwrap();
+        std::fs::write(other.join("pair/b"), vec![2u8; LEN]).unwrap();
+        let root = other.display().to_string();
+        if session == "hoard" {
+            let hoard = w.s.state.engines.get("hoard").unwrap();
+            hoard
+                .manager
+                .add_torrent_bytes(&blob("G", "one"), &root, true, true)
+                .expect("second copy");
+        }
+        w.s.state
+            .store
+            .lock()
+            .unwrap()
+            .insert_torrent(
+                &w.hash,
+                session,
+                &blob("G", "one"),
+                &root,
+                "",
+                0.0,
+                true,
+                "",
+            )
+            .unwrap();
+        if crash {
+            w.crash();
+        }
+
+        w.run().expect("moved");
+
+        let moved = if kind == "graduate" { "hoard" } else { "race" };
+        assert!(row_at(&w.s, &w.hash, moved, &w.dst), "{kind} {crash}");
+        assert!(
+            row_at(&w.s, &w.hash, session, &other),
+            "{kind} {crash}: the other copy's row lost its path"
+        );
+        if session == "hoard" {
+            let cross = add_cross_seed(&w.s.state, &other);
+            crate::api::remove_one_torrent(&w.s.state, &cross, &["race".into()], "race", true)
+                .expect("cross-seed removed");
+            assert!(
+                is(other.join("pair/a"), 1) && is(other.join("pair/b"), 2),
+                "{crash}: the other copy lost its files"
+            );
+        }
+    }
+}

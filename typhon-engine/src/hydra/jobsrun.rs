@@ -771,7 +771,7 @@ fn graduate(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
         // The payload MOVED. Forgetting this leaves the row pointing at the
         // directory the bytes left.
         store
-            .set_save_path(&hash, &dest_root)
+            .set_save_path_in(&hash, &to, &dest_root)
             .map_err(|e| format!("the store refused the new save path: {e}"))?;
         if !category.is_empty() {
             // The row moved to `to` a few lines up; the category belongs to that
@@ -1644,7 +1644,7 @@ fn move_data(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
         };
         if let Some(r) = root {
             store
-                .set_save_path(&hash, r)
+                .set_save_path_in(&hash, &engine_id, r)
                 .map_err(|e| format!("the store refused the new save path: {e}"))?;
         }
         if !category.is_empty() {
@@ -2036,7 +2036,7 @@ fn finish_interrupted_move(
             Err(e) => e.into_inner(),
         };
         store
-            .set_save_path(&hash, save_path)
+            .set_save_path_in(&hash, &engine.id, save_path)
             .map_err(|e| format!("the store refused the new save path: {e}"))?;
         if !category.is_empty() {
             store

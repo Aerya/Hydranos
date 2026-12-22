@@ -5028,10 +5028,10 @@ impl Store {
         rows.filter_map(|r| r.ok()).collect()
     }
 
-    /// Where this torrent's data now lives.
-    ///
-    /// A graduation moves the payload; without this the row keeps pointing at
-    /// the directory the bytes left, and the next restart looks for them there.
+    /// Every copy's path at once. For tests, whose torrents have one copy: a
+    /// move takes one copy's files and writes one copy's row
+    /// (`set_save_path_in`).
+    #[cfg(test)]
     pub fn set_save_path(&self, info_hash: &str, save_path: &str) -> anyhow::Result<()> {
         self.conn.execute(
             "UPDATE torrents SET save_path = ?2 WHERE info_hash = ?1",
@@ -5040,7 +5040,13 @@ impl Store {
         Ok(())
     }
 
-    /// Update the path of one copy during rollback without relabelling others.
+    /// Where one copy's data now lives.
+    ///
+    /// A move takes the payload with it; without this the row keeps pointing at
+    /// the directory the bytes left, and the next restart looks for them there.
+    /// The same torrent in another engine reads files of its own: its row
+    /// keeps its path, which is how a removal or a move finds who else reads a
+    /// file (`rows_by_claim`).
     pub fn set_save_path_in(
         &self,
         info_hash: &str,
