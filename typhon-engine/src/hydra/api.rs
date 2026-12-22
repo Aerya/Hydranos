@@ -10383,46 +10383,74 @@ async fn set_race_torrent_location(
     post_location(&state, &info_hash, &query, &body, "race").await
 }
 
-torrent_write!(
-    set_torrent_tags,
-    "hoard",
-    "torrent not found",
-    |_ih: &str| serde_json::json!({"status": "ok"}),
-    |state: &AppState, hash: &str, body: &str, _engine: &str| {
-        // {"tags": ["a","b"]} replaces the whole set, which is what "set" means
-        // here: the caller sends the state it wants, not a delta.
-        let tags: Vec<String> = serde_json::from_str::<serde_json::Value>(body)
-            .ok()
-            .and_then(|v| v.get("tags").cloned())
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        let store = state.store.lock().unwrap();
-        store.register_tags(&tags)?;
-        store.set_tags(hash, &tags)
+/// Replace a torrent's tags with the list the body names.
+///
+/// {"tags": ["a","b"]} replaces the whole set, which is what "set" means here:
+/// the caller sends the state it wants, not a delta. So a body that names no
+/// list is refused: read as an empty one, it took every tag off, those a rule
+/// spares the torrent for included, and answered "ok".
+fn replace_tags(
+    state: &AppState,
+    info_hash: &str,
+    query: &str,
+    body: &str,
+    fallback: &str,
+) -> Response {
+    #[derive(serde::Deserialize)]
+    struct TagsBody {
+        tags: Vec<String>,
     }
-);
+    let engine = engine_param(query, fallback);
+    let hash = match resolve_in_hoard(state, &engine, info_hash, "torrent not found") {
+        Ok(h) => h,
+        Err(response) => return response,
+    };
+    let Ok(TagsBody { tags }) = serde_json::from_str(body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "the body must be {\"tags\": [...]}, a list of strings (an empty list clears them)"
+            })),
+        )
+            .into_response();
+    };
+    let written = {
+        let store = state.store.lock().unwrap();
+        store
+            .register_tags(&tags)
+            .and_then(|()| store.set_tags(&hash, &tags))
+    };
+    match written {
+        Ok(()) => Json(serde_json::json!({"status": "ok"})).into_response(),
+        Err(e) => store_refused(state, "set tags", e),
+    }
+}
 
-// The race-side twins of the two label writers. Identical bodies; what
-// differs is the engine they resolve in when the caller names none, which is
-// the engine their route spells.
-torrent_write!(
-    set_race_torrent_tags,
-    "race",
-    "torrent not found",
-    |_ih: &str| serde_json::json!({"status": "ok"}),
-    |state: &AppState, hash: &str, body: &str, _engine: &str| {
-        // {"tags": ["a","b"]} replaces the whole set, which is what "set" means
-        // here: the caller sends the state it wants, not a delta.
-        let tags: Vec<String> = serde_json::from_str::<serde_json::Value>(body)
-            .ok()
-            .and_then(|v| v.get("tags").cloned())
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        let store = state.store.lock().unwrap();
-        store.register_tags(&tags)?;
-        store.set_tags(hash, &tags)
-    }
-);
+async fn set_torrent_tags(
+    State(state): State<AppState>,
+    Path(info_hash): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let query = query.unwrap_or_default();
+    guard!(state, headers, query);
+    replace_tags(&state, &info_hash, &query, &body, "hoard")
+}
+
+// The race-side twin. What differs is the engine it resolves in when the caller
+// names none, which is the engine its route spells.
+async fn set_race_torrent_tags(
+    State(state): State<AppState>,
+    Path(info_hash): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let query = query.unwrap_or_default();
+    guard!(state, headers, query);
+    replace_tags(&state, &info_hash, &query, &body, "race")
+}
 
 /// Create a category from the native API.
 async fn category_create(
@@ -20909,6 +20937,10 @@ mod api_fslist_bounds_tests;
 #[cfg(test)]
 #[path = "api_category_partial_tests.rs"]
 mod api_category_partial_tests;
+
+#[cfg(test)]
+#[path = "api_tag_write_tests.rs"]
+mod api_tag_write_tests;
 
 #[cfg(test)]
 #[path = "api_access_tests.rs"]
