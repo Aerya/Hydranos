@@ -10,6 +10,12 @@
 //! differs between torrents on the same tracker, the outage does not. Not by
 //! host alone either: a torrent listing dead ports of a tracker's host would
 //! pause the one that works for every other torrent.
+//!
+//! That is for a server that does not answer. One that answers, with an HTTP
+//! error or a page that is not an announce, speaks for the URL it was asked
+//! and no other: that failure is counted under `url_key`, so wrong paths on a
+//! tracker's server do not pause the right one. A tracker whose own URL keeps
+//! failing is still set aside: its torrents share it.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -17,6 +23,9 @@ use std::time::{Duration, Instant};
 
 /// Consecutive failures before a host is set aside.
 const FAIL_THRESHOLD: u32 = 5;
+/// Keys counted at once. Torrents write the URLs, so the count is bounded:
+/// past it, only what is set aside is kept.
+const MAX_KEYS: usize = 10_000;
 /// How long it is left alone once it trips.
 const COOLDOWN: Duration = Duration::from_secs(10 * 60);
 
@@ -34,6 +43,18 @@ pub fn endpoint(tracker_url: &str) -> String {
         .map(|p| format!(":{p}"))
         .unwrap_or_default();
     format!("{}://{}{port}", u.scheme(), host.to_ascii_lowercase())
+}
+
+/// What the breaker counts one tracker URL under, when its server answered
+/// something else than an announce: its endpoint, and a hash of the URL (which
+/// may hold a passkey, and this is logged).
+pub fn url_key(tracker_url: &str) -> String {
+    let endpoint = endpoint(tracker_url);
+    if endpoint.is_empty() {
+        return endpoint;
+    }
+    let hash = typhon_engine::torrent::meta::tracker_key(tracker_url);
+    format!("{endpoint}#{hash:016x}")
 }
 
 #[derive(Default)]
@@ -72,6 +93,12 @@ impl Breaker {
         if ok {
             hosts.remove(host);
             return;
+        }
+        if hosts.len() >= MAX_KEYS && !hosts.contains_key(host) {
+            hosts.retain(|_, s| s.until.is_some_and(|u| now < u));
+            if hosts.len() >= MAX_KEYS {
+                return;
+            }
         }
         let state = hosts.entry(host.to_string()).or_default();
         state.fails += 1;
@@ -127,6 +154,39 @@ mod tests {
             endpoint("udp://t.example:80/a"),
             endpoint("http://t.example/a")
         );
+    }
+
+    /// A URL is counted apart from its endpoint and from the other URLs there,
+    /// and its key does not show it.
+    #[test]
+    fn a_url_is_counted_apart_from_its_endpoint() {
+        let b = Breaker::default();
+        let now = Instant::now();
+        let (bad, good) = ("https://t.example/x/SECRET", "https://t.example/announce");
+        for _ in 0..FAIL_THRESHOLD {
+            b.record(&url_key(bad), false, now);
+        }
+        assert!(!b.allows(&url_key(bad), now));
+        assert!(b.allows(&url_key(good), now));
+        assert!(b.allows(&endpoint(good), now));
+        assert!(!url_key(bad).contains("SECRET"));
+        assert_eq!(url_key("not a url"), "");
+    }
+
+    /// The URLs torrents write do not grow the record without bound, and what
+    /// is set aside stays so.
+    #[test]
+    fn the_keys_counted_are_bounded() {
+        let b = Breaker::default();
+        let now = Instant::now();
+        for _ in 0..FAIL_THRESHOLD {
+            b.record("dead.example", false, now);
+        }
+        for n in 0..MAX_KEYS * 2 {
+            b.record(&n.to_string(), false, now);
+        }
+        assert!(b.hosts.lock().unwrap().len() <= MAX_KEYS);
+        assert!(!b.allows("dead.example", now));
     }
 
     #[test]
