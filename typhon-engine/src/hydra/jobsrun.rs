@@ -1800,6 +1800,22 @@ fn move_data(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
             );
         }
     };
+    // Stopped or complete when the copies began, it may have been started
+    // again since: a piece written into an original after the copy had passed
+    // is in no copy, and the record claims it.
+    if !copied.is_empty()
+        && (original.bitfield != before.bitfield
+            || original.total_downloaded != before.total_downloaded)
+    {
+        for c in &copied {
+            let _ = std::fs::remove_file(c);
+        }
+        return Err(
+            "the torrent received data while its files were being copied; stop it or let it \
+             finish first; the copies were removed, nothing moved"
+                .into(),
+        );
+    }
     // Written down before it leaves the engine: a process stopped between
     // here and the re-import finishes the move from it when the job runs
     // again, instead of failing on a torrent no engine holds.

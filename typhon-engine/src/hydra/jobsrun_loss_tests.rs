@@ -362,3 +362,36 @@ fn moving_one_copy_leaves_the_path_of_the_others() {
         }
     }
 }
+
+/// ⭐ A torrent started again while its files are copied may have written a
+/// piece behind the copy: the piece is never claimed at a place without it.
+#[test]
+fn a_piece_fetched_behind_the_copy_is_not_lost() {
+    let w = world("restarted", "move_data", false, &[]);
+    let _copying = Copying::on();
+    let (ih, src) = (w.ih, w.src.clone());
+    AFTER_FIRST_FILE.with(|c| {
+        c.replace(Some(Box::new(move |s: &AppState| {
+            let race = &s.engines.get("race").unwrap().manager;
+            let t = race.get(&ih).unwrap();
+            t.is_paused
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            std::fs::write(src.join("pair/a"), vec![9u8; LEN]).unwrap();
+            let picker = t.picker.get().unwrap();
+            picker.lock().unwrap().import_bitfield(&[0x80]);
+        })))
+    });
+
+    let said = w.run();
+
+    let race = &w.s.state.engines.get("race").unwrap().manager;
+    let at = race.get(&w.ih).unwrap().save_path.read().clone();
+    assert!(
+        is(at.join("pair/a"), 9),
+        "the torrent claims piece 0 at {} and its bytes are not there: {said:?}",
+        at.display()
+    );
+    assert!(said.is_err());
+    assert!(!w.dst.join("pair/a").exists(), "the copy was removed");
+    assert!(is(w.src.join("pair/b"), 2));
+}
