@@ -1,0 +1,203 @@
+//! What a move or a graduation must never lose, whatever happens around it
+//! while the files travel: a volume that is not there, another torrent added
+//! on the same files, a torrent started again, a removal, a crash.
+
+use super::*;
+use crate::api::testing::{state_from, TestState};
+use std::path::{Path, PathBuf};
+use typhon_engine::torrent::meta::InfoHash;
+
+const LEN: usize = 16384;
+const KINDS: [&str; 2] = ["move_data", "graduate"];
+
+/// `pair/a` and `pair/b`, one piece each. `fill` makes other pieces, `source`
+/// another info hash over the same ones.
+fn blob(fill: &str, source: &str) -> Vec<u8> {
+    let list: String = ["a", "b"]
+        .iter()
+        .map(|n| format!("d6:lengthi{LEN}e4:pathl1:{n}ee"))
+        .collect();
+    let info = format!(
+        "d5:filesl{list}e4:name4:pair12:piece lengthi{LEN}e6:pieces40:{}6:source{}:{source}e",
+        fill.repeat(40),
+        source.len()
+    );
+    let announce = "https://tracker.example/announce";
+    format!("d8:announce{}:{announce}4:info{info}e", announce.len()).into_bytes()
+}
+
+/// Run `f` for a move and for a graduation, both even when the first fails.
+fn each(f: impl Fn(&str)) {
+    let failed: Vec<&str> = KINDS
+        .into_iter()
+        .filter(|kind| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(kind))).is_err())
+        .collect();
+    assert!(failed.is_empty(), "failed for {failed:?}");
+}
+
+struct World {
+    s: TestState,
+    ih: InfoHash,
+    hash: String,
+    src: PathBuf,
+    dst: PathBuf,
+    job: crate::store::Job,
+}
+
+/// The torrent stopped in `race`, `pair/a` full of 1 and `pair/b` full of 2
+/// in `src`, and its job claimed. `complete`: in seed mode; otherwise it holds
+/// the pieces of `held`, a bitfield.
+fn world(tag: &str, kind: &str, complete: bool, held: &[u8]) -> World {
+    let s = state_from(&format!("loss-{tag}-{kind}"), "");
+    let dst = s.dir.join("elsewhere");
+    world_to(s, kind, complete, held, dst)
+}
+
+fn world_to(s: TestState, kind: &str, complete: bool, held: &[u8], dst: PathBuf) -> World {
+    let src = s.dir.join("race-data");
+    std::fs::create_dir_all(src.join("pair")).unwrap();
+    std::fs::write(src.join("pair/a"), vec![1u8; LEN]).unwrap();
+    std::fs::write(src.join("pair/b"), vec![2u8; LEN]).unwrap();
+    let bytes = blob("G", "one");
+    let root = src.display().to_string();
+    let race = &s.state.engines.get("race").unwrap().manager;
+    let (ih, _) = race
+        .add_torrent_bytes(&bytes, &root, true, complete)
+        .expect("added");
+    if !held.is_empty() {
+        let t = race.get(&ih).unwrap();
+        t.picker
+            .get()
+            .expect("an incomplete torrent picks")
+            .lock()
+            .unwrap()
+            .import_bitfield(held);
+    }
+    let hash = typhon_engine::torrent::hex_encode(&ih);
+    let to = dst.display().to_string();
+    let params = serde_json::json!({
+        "engine": "race", "category": "",
+        "from_engine": "race", "to_engine": "hoard", "to_category": "",
+        "save_path": to,
+    })
+    .to_string();
+    let job = {
+        let store = s.state.store.lock().unwrap();
+        store
+            .insert_torrent(&hash, "race", &bytes, &root, "", 0.0, true, "")
+            .unwrap();
+        store
+            .create_job(kind, &hash, &params, 2 * LEN as i64)
+            .unwrap();
+        store.claim_next_job().expect("claimed")
+    };
+    World {
+        s,
+        ih,
+        hash,
+        src,
+        dst,
+        job,
+    }
+}
+
+impl World {
+    fn run(&self) -> Result<(), String> {
+        run_job(&self.s.state, &self.job)
+    }
+
+    /// Stop the job where a crash would, then claim it again as a restart does.
+    fn crash(&mut self) {
+        STOP_AFTER_LEAVING_SOURCE.with(|c| c.set(true));
+        self.run().expect_err("stopped where a crash would");
+        let store = self.s.state.store.lock().unwrap();
+        assert_eq!(store.requeue_running_jobs(), 1);
+        self.job = store.claim_next_job().expect("claimed again");
+    }
+
+    fn held_at(&self, engine: &str) -> Option<PathBuf> {
+        let t = self
+            .s
+            .state
+            .engines
+            .get(engine)
+            .unwrap()
+            .manager
+            .get(&self.ih)?;
+        let p = t.save_path.read().clone();
+        Some(p)
+    }
+
+    /// The torrent is in `race`, at the source, and so says its row.
+    fn back_at_the_source(&self, why: &str) {
+        assert_eq!(self.held_at("race").as_ref(), Some(&self.src), "{why}");
+        assert_eq!(self.held_at("hoard"), None, "{why}");
+        assert!(row_at(&self.s, &self.hash, "race", &self.src), "{why}");
+    }
+}
+
+fn is(p: PathBuf, n: u8) -> bool {
+    std::fs::read(p).is_ok_and(|b| b == vec![n; LEN])
+}
+
+/// The row of `hash` in `session` names the folder `at`.
+fn row_at(s: &TestState, hash: &str, session: &str, at: &Path) -> bool {
+    s.state
+        .store
+        .lock()
+        .unwrap()
+        .rows_by_save_path(
+            &[at.display().to_string()],
+            "__no_such_root__",
+            std::path::MAIN_SEPARATOR,
+        )
+        .unwrap()
+        .contains(&(hash.to_string(), session.to_string()))
+}
+
+/// ⭐ A complete torrent whose files are not at the source -- its volume is not
+/// mounted -- does not move: it would arrive "complete" with nothing.
+#[test]
+fn a_torrent_whose_files_are_absent_does_not_move() {
+    each(|kind| {
+        let w = world("absent", kind, true, &[]);
+        std::fs::rename(&w.src, w.s.dir.join("unmounted")).unwrap();
+
+        let err = w.run().expect_err("nothing to move");
+
+        assert!(err.contains("nothing was moved"), "{kind}: {err}");
+        w.back_at_the_source(kind);
+        assert!(!w.dst.exists(), "{kind}");
+    });
+}
+
+/// A file that was never downloaded is still not one to wait for.
+#[test]
+fn a_torrent_moves_without_the_file_it_never_had() {
+    each(|kind| {
+        let w = world("never-had", kind, false, &[0x80]);
+        std::fs::remove_file(w.src.join("pair/b")).unwrap();
+        w.run().expect("moved");
+        assert!(is(w.dst.join("pair/a"), 1), "{kind}");
+        assert!(!w.src.join("pair/a").exists(), "{kind}");
+    });
+}
+
+/// ⭐ The same found out by a graduation picked up after a crash: the file is
+/// at neither place, the torrent goes back and says which.
+#[test]
+fn a_resumed_graduation_stops_on_a_file_it_had_and_that_is_nowhere() {
+    let mut w = world("lost", "graduate", true, &[]);
+    w.crash();
+    std::fs::remove_file(w.src.join("pair/b")).unwrap();
+
+    let err = w.run().expect_err("a file is lost");
+
+    assert!(err.contains("is lost"), "{err}");
+    assert!(
+        err.contains(&w.src.join("pair").join("b").display().to_string()),
+        "{err}"
+    );
+    w.back_at_the_source(&err);
+    assert!(is(w.src.join("pair/a"), 1));
+}

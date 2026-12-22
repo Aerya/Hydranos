@@ -264,11 +264,40 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     static PLANT_AFTER_PLAN: std::cell::RefCell<Vec<(std::path::PathBuf, Vec<u8>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Run on this thread once the next graduation took its torrent out of its
+    /// engine: what a user or another client does while the files travel.
+    static AFTER_LEAVING: std::cell::RefCell<Option<Meanwhile>> =
+        const { std::cell::RefCell::new(None) };
+    /// The same, once the next graduation or move is done with its first file.
+    static AFTER_FIRST_FILE: std::cell::RefCell<Option<Meanwhile>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+type Meanwhile = Box<dyn FnOnce(&AppState)>;
+
+/// Run what a test left in `slot`, once.
+#[cfg(test)]
+fn meanwhile(
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Option<Meanwhile>>>,
+    state: &AppState,
+) {
+    if let Some(f) = slot.with(|c| c.take()) {
+        f(state);
+    }
 }
 
 /// Why a move of files waits: a proof is reading them where they are.
 const PROVING: &str = "its files are being proven against another torrent's; nothing was moved, \
                        move it once the check has ended";
+
+/// Why a move of files does not start: one the torrent had is not there.
+fn absent(gone: &std::path::Path) -> String {
+    format!(
+        "{} is not there and the torrent had data in it (is its disk mounted?); nothing was moved",
+        gone.display()
+    )
+}
 
 /// Move a torrent and its data to another engine's storage, keeping it seeding.
 ///
@@ -377,7 +406,7 @@ fn graduate(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
     let carried: Option<typhon_engine::torrent::fastresume::ResumeData> = p
         .get("record")
         .and_then(|v| serde_json::from_value(v.clone()).ok());
-    let (original, old_root, files, resumed) = match src.manager.get(&ih) {
+    let (original, old_root, files, resumed, lost) = match src.manager.get(&ih) {
         Some(t) => {
             // Its files are being proven where they are (they are shared with
             // another torrent): moved under the proof, they would be read,
@@ -409,12 +438,18 @@ fn graduate(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
             // stopped state. 4.3 re-added the .torrent in seed mode instead,
             // which marked incomplete data complete, dropped tracker edits,
             // reset the counters and restarted a stopped torrent.
+            // The files are there now: the disk they are on is the one to
+            // compare with if they have to go back (`disk_is_gone`).
+            t.note_data_vol_of_files();
             let original = src
                 .manager
                 .export_state(&ih)
                 .ok_or("the source engine no longer holds it")?;
             let old_root = t.save_path.read().clone();
             let files = graduation_files(&t.meta, &old_root, &dest_root);
+            if let Some((gone, _)) = lost_file(&t.meta, &files, &original) {
+                return Err(absent(gone));
+            }
             // The room for the WHOLE torrent, asked before it leaves its
             // engine: file by file, a disk that holds the first files and not
             // the last fails halfway, with half the torrent already moved.
@@ -439,7 +474,7 @@ fn graduate(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
                         format!("cannot write down the torrent's record: {e}; nothing was moved")
                     })?;
             }
-            (original, old_root, files, false)
+            (original, old_root, files, false, None)
         }
         None => {
             let Some(original) = carried else {
@@ -452,7 +487,13 @@ fn graduate(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
             let files = graduation_files(&meta, &old_root, &dest_root);
             tracing::warn!(hash = %hash, from = %from, to = %to,
                            "graduation interrupted after leaving its engine; finishing it");
-            (original, old_root, files, true)
+            // Once the target holds it, only the store is left to do.
+            let lost = if dst.manager.get(&ih).is_some() {
+                None
+            } else {
+                lost_file(&meta, &files, &original).cloned()
+            };
+            (original, old_root, files, true, lost)
         }
     };
     let seeded = original.seed_secs;
@@ -475,6 +516,8 @@ fn graduate(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
     }
+    #[cfg(test)]
+    meanwhile(&AFTER_LEAVING, state);
 
     // From here, any failure puts the files back and the torrent back in its
     // source engine, as it was. 4.3 had no way back: an error after the
@@ -482,7 +525,7 @@ fn graduate(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
     let put_back = |moved: &[(std::path::PathBuf, std::path::PathBuf)], why: String| -> String {
         let mut problems = Vec::new();
         for (from_path, to_path) in moved.iter().rev() {
-            if let Err(e) = crate::jobs::run_move_allowing(to_path, from_path, true) {
+            if let Err(e) = carry_back(from_path, to_path, &original) {
                 problems.push(format!("{}: {e}", to_path.display()));
             }
         }
@@ -503,13 +546,36 @@ fn graduate(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
 
     let mut done: i64 = 0;
     let mut moved: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    if resumed {
+        // Moved before the interruption: they go back with the rest if this
+        // run has to undo.
+        moved = files
+            .iter()
+            .filter(|(from_path, to_path)| !from_path.exists() && to_path.exists())
+            .cloned()
+            .collect();
+    }
+    let cancelling = || {
+        let store = match state.store.lock() {
+            Ok(s) => s,
+            Err(e) => e.into_inner(),
+        };
+        store.job_cancelling(&job.id)
+    };
+    if let Some((from_path, to_path)) = &lost {
+        let why = if cancelling() {
+            "cancelled".to_string()
+        } else {
+            format!(
+                "{} is lost: the torrent had data in it, and it is neither there nor at {}",
+                from_path.display(),
+                to_path.display()
+            )
+        };
+        return Err(put_back(&moved, why));
+    }
     for (from_path, to_path) in &files {
         if !from_path.exists() {
-            // Moved before the interruption: it goes back with the rest if
-            // this run has to undo.
-            if resumed && to_path.exists() {
-                moved.push((from_path.clone(), to_path.clone()));
-            }
             continue;
         }
         // A destination that appeared is not ours to overwrite: give the move
@@ -535,14 +601,7 @@ fn graduate(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
         }
         let size = std::fs::metadata(from_path).map(|m| m.len()).unwrap_or(0) as i64;
         // A cancel is honoured between two files, and undone like a failure.
-        let cancelling = {
-            let store = match state.store.lock() {
-                Ok(s) => s,
-                Err(e) => e.into_inner(),
-            };
-            store.job_cancelling(&job.id)
-        };
-        if cancelling {
+        if cancelling() {
             return Err(put_back(&moved, "cancelled".to_string()));
         }
         if let Err(e) = crate::jobs::run_move_allowing(from_path, to_path, allow) {
@@ -552,6 +611,8 @@ fn graduate(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
             ));
         }
         moved.push((from_path.clone(), to_path.clone()));
+        #[cfg(test)]
+        meanwhile(&AFTER_FIRST_FILE, state);
         done += size;
         let store = match state.store.lock() {
             Ok(s) => s,
@@ -1511,6 +1572,20 @@ fn move_data(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
                 .into(),
         );
     }
+    // As for a graduation: the disk the files are on now (`disk_is_gone`).
+    t.note_data_vol_of_files();
+    let before = engine
+        .manager
+        .export_state(&ih)
+        .ok_or("the engine no longer holds it; nothing was moved")?;
+    let files: Vec<(std::path::PathBuf, std::path::PathBuf)> = plan
+        .files
+        .iter()
+        .map(|f| (f.from.clone(), f.to.clone()))
+        .collect();
+    if let Some((gone, _)) = lost_file(&t.meta, &files, &before) {
+        return Err(absent(gone));
+    }
     let need = plan.copy_bytes();
     if let Some(free) = crate::jobs::free_space_near(&plan.new_root) {
         if free < need {
@@ -1583,6 +1658,8 @@ fn move_data(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
             return Err(copy_failure(&f.from, &f.to, &e));
         }
         copied.push(f.to.clone());
+        #[cfg(test)]
+        meanwhile(&AFTER_FIRST_FILE, state);
         done += f.size as i64;
         progress(done);
     }
@@ -1654,6 +1731,8 @@ fn move_data(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
             return Err(format!("renaming {}: {e}; {undo}", f.from.display()));
         }
         renamed.push((f.from.clone(), f.to.clone()));
+        #[cfg(test)]
+        meanwhile(&AFTER_FIRST_FILE, state);
         done += f.size as i64;
         progress(done);
     }
@@ -1774,17 +1853,7 @@ fn finish_interrupted_move(
     // data has been lost while the job was stopped: finishing would hand the
     // engine a torrent short of it with nothing said. The move is given up,
     // nothing deleted, so the loss is seen where it happened.
-    if let Some((_, (_, (from, to)))) =
-        meta.files
-            .iter()
-            .zip(&files)
-            .enumerate()
-            .find(|(i, (f, (from, to)))| {
-                !from.exists()
-                    && !to.exists()
-                    && record_had_data(&original, meta.piece_length, meta.total_size, *i, f)
-            })
-    {
+    if let Some((from, to)) = lost_file(&meta, &files, &original) {
         let undo = undo_interrupted_move(engine, &files, &original, &metainfo);
         return Err(format!(
             "{} is lost: the torrent had data in it, and it is neither there nor at {}; {undo}",
@@ -1794,17 +1863,19 @@ fn finish_interrupted_move(
     }
     for (from, to) in &files {
         if from != to && !to.exists() && from.exists() {
-            crate::jobs::run_move_allowing(from, to, allow)
-                .map_err(|e| format!("moving {}: {e}", from.display()))?;
+            if let Err(e) = crate::jobs::run_move_allowing(from, to, allow) {
+                let undo = undo_interrupted_move(engine, &files, &original, &metainfo);
+                return Err(format!("moving {}: {e}; {undo}", from.display()));
+            }
         }
     }
     let mut record = original.clone();
     record.save_path = save_path.to_string();
     if engine.manager.get(&ih).is_none() {
-        engine
-            .manager
-            .import_state_bytes(&record, &metainfo)
-            .map_err(|e| format!("the engine refused it at {save_path}: {e}"))?;
+        if let Err(e) = engine.manager.import_state_bytes(&record, &metainfo) {
+            let undo = undo_interrupted_move(engine, &files, &original, &metainfo);
+            return Err(format!("the engine refused it at {save_path}: {e}; {undo}"));
+        }
     }
     // The originals of the files that had been copied: the torrent reads the
     // new ones now.
@@ -1829,6 +1900,57 @@ fn finish_interrupted_move(
     }
     let _ = set_carried_record(state, job, p, None);
     Ok(())
+}
+
+/// The first file the record says held data and that is at neither of its two
+/// places: a disk that is not mounted, or a file deleted since. Moving the
+/// torrent without it would make it complete, at its new place, with nothing.
+///
+/// A check still owed means the record does not know what is held: any file
+/// missing stops the move until the check has ruled.
+fn lost_file<'a>(
+    meta: &typhon_engine::torrent::meta::TorrentMeta,
+    files: &'a [(std::path::PathBuf, std::path::PathBuf)],
+    record: &typhon_engine::torrent::fastresume::ResumeData,
+) -> Option<&'a (std::path::PathBuf, std::path::PathBuf)> {
+    meta.files
+        .iter()
+        .zip(files)
+        .enumerate()
+        .find(|(i, (f, (from, to)))| {
+            !from.exists()
+                && !to.exists()
+                && ((record.recheck_pending && f.length > 0)
+                    || record_had_data(record, meta.piece_length, meta.total_size, *i, f))
+        })
+        .map(|(_, (_, places))| places)
+}
+
+/// Whether the disk `from` was on is not mounted now. Its folder may still be
+/// there, empty, on the disk below: a file put back would land on that one,
+/// hidden as soon as the right disk returns.
+fn disk_is_gone(
+    from: &std::path::Path,
+    record: &typhon_engine::torrent::fastresume::ResumeData,
+) -> bool {
+    match typhon_engine::torrent::volume::volume_id(from) {
+        Some(now) if record.data_vol != 0 => now != record.data_vol,
+        _ => !std::path::Path::new(&record.save_path).exists(),
+    }
+}
+
+/// Put one file of a move that is given up back where it was.
+fn carry_back(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    record: &typhon_engine::torrent::fastresume::ResumeData,
+) -> Result<(), String> {
+    if disk_is_gone(from, record) {
+        return Err("the disk it came from is not there".into());
+    }
+    crate::jobs::run_move_allowing(to, from, true)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// Did the torrent hold data in file `index`, by the record the move carried.
@@ -1935,7 +2057,7 @@ fn undo_interrupted_move(
             continue;
         }
         if !from.exists() && to.exists() {
-            if let Err(e) = crate::jobs::run_move_allowing(to, from, true) {
+            if let Err(e) = carry_back(from, to, original) {
                 problems.push(format!("could not put {} back: {e}", from.display()));
             }
         } else if from.exists()
@@ -4313,3 +4435,7 @@ mod graduate_tests {
 #[cfg(test)]
 #[path = "jobsrun_failure_tests.rs"]
 mod move_failure_tests;
+
+#[cfg(test)]
+#[path = "jobsrun_loss_tests.rs"]
+mod move_loss_tests;
