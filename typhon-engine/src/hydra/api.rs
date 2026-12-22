@@ -5645,7 +5645,8 @@ async fn list_rows_of(state: &AppState, ids: &[String], query: &str) -> Vec<serd
     rows
 }
 
-/// How many list requests without a `limit` build their whole list at once.
+/// How many requests build a whole engine's list at once: the native lists
+/// without a `limit`, and the shim's `torrents/info` and `sync/maindata`.
 static UNPAGED_LISTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 /// A list route's rows: the page filters applied when the query has any.

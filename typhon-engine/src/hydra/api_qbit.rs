@@ -981,6 +981,13 @@ pub(super) fn qbit_value_cmp(a: &serde_json::Value, b: &serde_json::Value) -> st
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread built an engine's qBittorrent rows.
+    pub(super) static QBIT_LISTS_BUILT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// One engine's torrents in the qBittorrent shape, with the listing's category
 /// and hash filters applied *before* each row is built.
 ///
@@ -997,6 +1004,8 @@ pub(crate) fn engine_qbit_rows(
     category: Option<&str>,
     hashes: Option<&std::collections::HashSet<String>>,
 ) -> Vec<serde_json::Value> {
+    #[cfg(test)]
+    QBIT_LISTS_BUILT.with(|c| c.set(c.get() + 1));
     let Some(engine) = state.engines.get(engine_id) else {
         return Vec::new();
     };
@@ -1187,6 +1196,14 @@ pub(super) async fn qbit_torrents_info(
             .filter(|h| !h.is_empty())
             .collect::<std::collections::HashSet<String>>()
     });
+
+    // Asked for neither a category nor torrents by name, this is the whole
+    // catalogue: it takes a place, as the native lists without a `limit` do.
+    let whole = category.as_deref().unwrap_or("").is_empty() && hashes.is_none();
+    let _slot = match whole {
+        true => UNPAGED_LISTS.acquire().await.ok(),
+        false => None,
+    };
 
     let now = now_secs();
 
@@ -3042,7 +3059,12 @@ pub(super) async fn qbit_torrents_count(
 ) -> Response {
     let query = query.unwrap_or_default();
     guard!(state, headers, query);
-    (StatusCode::OK, qbit_all_rows(&state).len().to_string()).into_response()
+    // Counted, not listed: a row is a torrent's whole detail.
+    let mut seen = std::collections::HashSet::new();
+    for e in state.engines.engines().iter() {
+        seen.extend(e.manager.all().iter().map(|t| t.info_hash));
+    }
+    (StatusCode::OK, seen.len().to_string()).into_response()
 }
 
 /// Every torrent once, as `torrents/info` lists it unfiltered.
@@ -3085,6 +3107,7 @@ pub(super) async fn qbit_sync_maindata(
 ) -> Response {
     let query = query.unwrap_or_default();
     guard!(state, headers, query);
+    let _slot = UNPAGED_LISTS.acquire().await.ok();
     let rid = QBIT_SYNC_RID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let mut torrents = serde_json::Map::new();
     for mut row in qbit_all_rows(&state) {
