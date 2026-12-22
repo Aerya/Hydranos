@@ -1021,7 +1021,7 @@ pub fn compile_raw(c: &Cond) -> Result<Matcher, CompileError> {
 /// Compile a condition tree into one closure.
 ///
 /// A condition carrying `for` can only be judged against a `Timing`; compiled
-/// without one it never holds, which is the safe answer (nothing acts on a
+/// without one it is never true, which is the safe answer (nothing acts on a
 /// duration nobody measured).
 #[cfg(test)]
 pub fn compile(node: &Node) -> Result<Matcher, CompileError> {
@@ -1031,6 +1031,32 @@ pub fn compile(node: &Node) -> Result<Matcher, CompileError> {
 /// `compile`, with the record of how long each condition has held.
 pub fn compile_in(node: &Node, timing: Option<&Arc<Timing>>) -> Result<Matcher, CompileError> {
     judge_in(node, timing).map(matcher)
+}
+
+/// What a condition that is true now, and that nothing says has held `secs`,
+/// answers: false when it is PROVEN not to have held that long, unknown
+/// otherwise.
+///
+/// ⭐ The record is a floor: it starts at the first pass that saw the condition
+/// true, which may have been true for a year by then. "Not seen for 7 days" is
+/// therefore not "has not held for 7 days", and only the difference keeps a
+/// `not` around the condition from matching what it was written to spare.
+/// `at_most` is the longest the condition can have held, NaN when unknown.
+fn not_held(at_most: f64, secs: i64) -> Option<bool> {
+    (at_most >= 0.0 && at_most < secs as f64).then_some(false)
+}
+
+/// The longest a `tag_age` condition that is true now can have been true: since
+/// the tag reached the age asked for, or, for the other comparisons, since it
+/// was set.
+fn tag_age_held_at_most(c: &Cond, f: &Facts, elapsed: i64) -> f64 {
+    let tag = c.tag.as_deref().map(str::trim).unwrap_or_default();
+    let age = f.tag_ages.iter().find(|(t, _)| t == tag).map(|(_, a)| *a);
+    let since = match c.op {
+        Op::Gt | Op::Ge => parse_duration(&c.value).unwrap_or(0.0),
+        _ => 0.0,
+    };
+    age.map_or(NEVER, |a| a + elapsed as f64 - since)
 }
 
 fn judge_in(node: &Node, timing: Option<&Arc<Timing>>) -> Result<Judge, CompileError> {
@@ -1049,21 +1075,34 @@ fn judge_in(node: &Node, timing: Option<&Arc<Timing>>) -> Result<Judge, CompileE
                 let c = c.clone();
                 let timing = timing.cloned();
                 return Ok(Box::new(move |f: &Facts| {
-                    raw(f).map(|now| {
-                        now && timing.as_ref().is_some_and(|t| {
-                            t.is_ungated()
-                                || t.origin() + t.elapsed() >= tag_age_hold_due(&c, f, t, secs)
-                        })
-                    })
+                    if !raw(f)? {
+                        return Some(false);
+                    }
+                    let held = timing.as_ref().is_some_and(|t| {
+                        t.is_ungated()
+                            || t.origin() + t.elapsed() >= tag_age_hold_due(&c, f, t, secs)
+                    });
+                    if held {
+                        return Some(true);
+                    }
+                    let elapsed = timing.as_ref().map_or(0, |t| t.elapsed());
+                    not_held(tag_age_held_at_most(&c, f, elapsed), secs)
                 }));
             }
             let (key, timing) = (condition_key(c), timing.cloned());
             Ok(Box::new(move |f: &Facts| {
-                raw(f).map(|now| {
-                    now && timing
-                        .as_ref()
-                        .is_some_and(|t| t.held(&key, &f.info_hash, secs))
-                })
+                if !raw(f)? {
+                    return Some(false);
+                }
+                if timing
+                    .as_ref()
+                    .is_some_and(|t| t.held(&key, &f.info_hash, secs))
+                {
+                    return Some(true);
+                }
+                // Nothing is true of a torrent for longer than it has been here.
+                let elapsed = timing.as_ref().map_or(0, |t| t.elapsed());
+                not_held(f.added_age + elapsed as f64, secs)
             }))
         }
         Node::Not { of } => {

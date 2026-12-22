@@ -130,6 +130,74 @@ fn the_action_waits_for_the_duration() {
     assert!(!rules::compile_workflow(&w).unwrap()(&f));
 }
 
+/// ⭐ "None of: seeding for 7 days" on a torrent that is seeding: how long it
+/// already was when a pass first saw it is not known, so nothing matches until
+/// the torrent stops seeding. Only its age can prove the 7 days are not up.
+#[test]
+fn a_duration_nobody_measured_is_not_a_duration_not_reached() {
+    let seeding = cond("state", Op::Eq, "seeding", Some("7d"));
+    let w = workflow(
+        "w",
+        Node::Not {
+            of: Box::new(Node::Any { of: vec![seeding] }),
+        },
+        tag("x"),
+    );
+    let now = 10_000_000;
+    let aged = |state: &str, age: f64| Facts {
+        added_age: age,
+        ..fact("h", state)
+    };
+    let old = aged("seeding", 90.0 * DAY as f64);
+    assert!(!judged(&w, &old, now, Default::default()), "no date at all");
+    assert!(
+        !judged(&w, &old, now, rows_of(&w, "h", now - DAY)),
+        "seen for a day, seeding for longer than that"
+    );
+    assert!(
+        !judged(&w, &old, now, rows_of(&w, "h", now - 8 * DAY)),
+        "held: the negation is false"
+    );
+    for unknown in [rules::NEVER, -5.0] {
+        let f = aged("seeding", unknown);
+        assert!(!judged(&w, &f, now, Default::default()), "age {unknown}");
+    }
+    assert!(
+        !rules::compile_workflow(&w).unwrap()(&old),
+        "judged with no record at all"
+    );
+
+    // What is known still matches: not seeding, or added an hour ago.
+    let stopped = aged("stopped", 90.0 * DAY as f64);
+    assert!(judged(&w, &stopped, now, Default::default()));
+    let young = aged("seeding", 3600.0);
+    assert!(judged(&w, &young, now, Default::default()));
+}
+
+/// The same of a tag's age with a `for`: the date of the tag says when it got
+/// old enough, and only that date can prove the `for` is not up.
+#[test]
+fn a_tags_hold_not_reached_is_proven_by_the_date_of_the_tag() {
+    let aged = Node::Cond(Cond {
+        field: "tag_age".into(),
+        op: Op::Gt,
+        value: "1d".into(),
+        hold: Some("2d".into()),
+        tag: Some("keep".into()),
+    });
+    let w = workflow("w", Node::Not { of: Box::new(aged) }, tag("x"));
+    let worn = |days: i64| Facts {
+        tag_ages: vec![("keep".into(), (days * DAY) as f64)],
+        ..fact("h", "seeding")
+    };
+    let now = 10_000_000;
+    assert!(
+        !judged(&w, &worn(30), now, Default::default()),
+        "old enough for 29 days, whatever the record says"
+    );
+    assert!(judged(&w, &worn(2), now, Default::default()), "for one day");
+}
+
 /// A workflow saved before `for` existed is judged exactly as it was.
 #[test]
 fn a_workflow_without_for_behaves_exactly_as_before() {
