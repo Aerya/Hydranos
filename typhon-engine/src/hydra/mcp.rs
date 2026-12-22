@@ -640,11 +640,24 @@ const ROW_FIELDS: &[&str] = &[
 const NAME_CHARS: usize = 200;
 const MESSAGE_CHARS: usize = 300;
 
-/// A third-party string as the model sees it: control characters and line
+/// Longest file path or folder handed to the model.
+const PATH_CHARS: usize = 512;
+
+/// A character that a reader of the text would not see as text: a control
+/// character, a line separator, a direction mark (which reorders what is
+/// shown) or a tag character (which is not shown at all).
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' | '\u{e0000}'..='\u{e007f}')
+}
+
+/// A third-party string as the model sees it: hidden characters and line
 /// breaks become one space each, and it is cut to `max` characters.
 fn untrusted(s: &str, max: usize) -> String {
     s.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| if hidden(c) { ' ' } else { c })
         .take(max)
         .collect()
 }
@@ -883,9 +896,22 @@ async fn torrent_detail(state: &AppState, args: &Value) -> Result<Value, String>
         .into_iter()
         .find(|r| r.get("info_hash").and_then(Value::as_str) == Some(hash.as_str()))
         .map(|r| match r {
-            Value::Object(o) => {
-                Value::Object(o.into_iter().filter(|(_, v)| !v.is_null()).collect())
-            }
+            Value::Object(o) => Value::Object(
+                o.into_iter()
+                    .filter(|(_, v)| !v.is_null())
+                    .map(|(k, v)| {
+                        // What the torrent's author or its tracker wrote.
+                        let v = match k.as_str() {
+                            "name" | "tracker_host" => untrusted_value(&v, NAME_CHARS),
+                            "tracker_error_msg" | "torrent_error_msg" => {
+                                untrusted_value(&v, MESSAGE_CHARS)
+                            }
+                            _ => v,
+                        };
+                        (k, v)
+                    })
+                    .collect(),
+            ),
             other => other,
         })
         .unwrap_or(Value::Null);
@@ -906,7 +932,18 @@ async fn torrent_files(state: &AppState, args: &Value) -> Result<Value, String> 
         "info_hash": hash,
         "count": files.len(),
         "total_size": total,
-        "files": files.into_iter().take(limit).collect::<Vec<_>>(),
+        "files": files
+            .into_iter()
+            .take(limit)
+            .map(|mut f| {
+                for k in ["path", "folder"] {
+                    if let Some(v) = f.get_mut(k) {
+                        *v = untrusted_value(v, PATH_CHARS);
+                    }
+                }
+                f
+            })
+            .collect::<Vec<_>>(),
     }))
 }
 
