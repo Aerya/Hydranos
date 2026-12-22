@@ -7654,7 +7654,12 @@ fn range_params(query: &str) -> (f64, f64) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
-    let f = |k: &str| query_param(query, k).and_then(|v| v.parse::<f64>().ok());
+    // "inf" and "nan" parse as numbers and are no instant.
+    let f = |k: &str| {
+        query_param(query, k)
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+    };
     let end = f("end").filter(|v| *v > 0.0).unwrap_or(now);
     let start = f("start").filter(|v| *v > 0.0).unwrap_or(end - 86_400.0);
     (start, end)

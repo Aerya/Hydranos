@@ -513,12 +513,9 @@ const MAX_RANGE_ROWS: f64 = 10_000.0;
 /// caller asking for 5 s buckets over months of history gets coarser ones, not
 /// every row of the table.
 fn bucket_floor(start: f64, end: f64, bucket: f64) -> f64 {
-    let span = (end - start).max(0.0);
-    if span.is_finite() {
-        bucket.max(span / MAX_RANGE_ROWS)
-    } else {
-        bucket
-    }
+    // A window without an end is the longest there is, not one without a limit.
+    let span = (end - start).clamp(0.0, f64::MAX);
+    bucket.max(span / MAX_RANGE_ROWS)
 }
 
 impl BenchDb {
@@ -2339,5 +2336,29 @@ mod sample_tests {
         let ro = BenchDb::open_read_only(&path).expect("now it can be read");
         assert_eq!(ro.samples_in_range(0.0, 10.0).unwrap().len(), 1);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A window without an end is bounded like any other.
+    #[test]
+    fn an_endless_window_does_not_return_every_row() {
+        let db = BenchDb::open_in_memory().unwrap();
+        db.conn.execute_batch("BEGIN").unwrap();
+        for i in 0..12_000 {
+            db.record_sample(&serde_json::json!({"ts": 1_000.0 + 5.0 * f64::from(i)}))
+                .unwrap();
+        }
+        db.conn.execute_batch("COMMIT").unwrap();
+        for (start, end) in [
+            (1.0, f64::INFINITY),
+            (f64::NEG_INFINITY, 1e9),
+            (f64::NEG_INFINITY, f64::INFINITY),
+            (1.0, f64::MAX),
+        ] {
+            let n = db.samples_bucketed(start, end, 5.0).unwrap().len();
+            assert!((1..=10_001).contains(&n), "{n} rows for {start}..{end}");
+        }
+        // A window that fits is still given raw.
+        let raw = db.samples_bucketed(1_000.0, 1_095.0, 5.0).unwrap();
+        assert_eq!(raw.len(), 20);
     }
 }
