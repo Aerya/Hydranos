@@ -1330,6 +1330,13 @@ async fn tick(state: &AppState, now: i64) {
 /// removed in the meantime does not keep a row alive.
 const EVENT_PATIENCE_SECS: i64 = 3600;
 
+/// How long an event waits for a webhook receiver or a tracker list that has
+/// just failed (`rulesrun::must_wait`). An event is run once: without the wait,
+/// every torrent of that minute would lose its notification, and the actions
+/// after it, to a receiver that was only restarting. Bounded, because the
+/// event's other workflows wait with it.
+const EVENT_RECEIVER_PATIENCE_SECS: i64 = 600;
+
 /// One at a time. The listener and the timer both drain the queue, and two
 /// drains reading the same rows would run the same completion twice.
 static EVENT_DRAIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1464,15 +1471,27 @@ fn run_events_at(state: &AppState, now: i64) -> usize {
             None
         };
         if let Some(f) = facts {
+            // Everything is decided before anything is done: an event that
+            // waits is run again whole.
+            let mut decided = Vec::new();
             for w in listening {
                 match rulesrun::evaluate(w, std::slice::from_ref(&f)) {
-                    Ok((matches, mut report)) => {
-                        apply_matches(state, w, &matches, &Default::default(), &mut report, None)
-                    }
+                    Ok((matches, report)) => decided.push((w, matches, report)),
                     Err(e) => {
                         tracing::warn!(workflow = %w.name, error = %e, "event workflow will not compile, skipped")
                     }
                 }
+            }
+            let waits = decided
+                .iter()
+                .flat_map(|(_, matches, _)| matches)
+                .flat_map(|m| &m.actions)
+                .any(rulesrun::must_wait);
+            if waits && now - ev.at < EVENT_RECEIVER_PATIENCE_SECS {
+                continue;
+            }
+            for (w, matches, mut report) in decided {
+                apply_matches(state, w, &matches, &Default::default(), &mut report, None);
             }
         }
         if let Ok(store) = state.store.lock() {
@@ -3142,6 +3161,65 @@ mod event_tests {
                 .len(),
             1
         );
+    }
+
+    /// An event is run once, so one that comes while its webhook receiver is
+    /// left alone after a failure waits for it, instead of being used up on a
+    /// notification nobody tries to send. Not for ever: past the patience it is
+    /// run all the same, and the activity says the webhook was not sent.
+    #[tokio::test]
+    async fn an_event_waits_for_a_receiver_that_has_just_failed() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/hook",
+            listener.local_addr().unwrap().port()
+        );
+        std::thread::spawn(move || {
+            while let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 16384];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let s = st("wf-ev-receiver");
+        save_wf_then(
+            &s,
+            "added",
+            serde_json::json!([{"type": "webhook", "url": url}]),
+        )
+        .await;
+        // Off the runtime's thread: the webhook client is a blocking one.
+        async fn drain(s: &TestState, at: i64) -> usize {
+            let state = s.state.clone();
+            tokio::task::spawn_blocking(move || run_events_at(&state, at))
+                .await
+                .unwrap()
+        }
+        let last = |s: &TestState| {
+            let act = s.state.store.lock().unwrap().workflow_activity(10).unwrap();
+            act.first().map(|a| a.outcome.clone())
+        };
+        let now = crate::store::now_secs();
+
+        add(&s, "while-resting");
+        rulesrun::rest_webhook(&url);
+        assert_eq!(drain(&s, now).await, 0, "it waits");
+        assert_eq!((waiting(&s), last(&s)), (1, None));
+
+        rulesrun::wake_webhook(&url);
+        assert_eq!(drain(&s, now).await, 1);
+        assert_eq!((waiting(&s), last(&s)), (0, Some("applied".into())));
+
+        add(&s, "still-resting");
+        rulesrun::rest_webhook(&url);
+        let late = crate::store::now_secs() + EVENT_RECEIVER_PATIENCE_SECS + 1;
+        assert_eq!(drain(&s, late).await, 1, "past the patience");
+        assert_eq!(waiting(&s), 0);
+        let act = s.state.store.lock().unwrap().workflow_activity(10).unwrap();
+        assert_eq!(act.iter().filter(|a| a.outcome == "failed").count(), 1);
     }
 
     /// With no completion workflow the queue must not grow: every event is

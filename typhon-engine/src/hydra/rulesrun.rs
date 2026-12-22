@@ -1774,9 +1774,66 @@ pub fn webhook_payload(w: &Workflow, f: &Facts) -> serde_json::Value {
 ///
 /// ⚠️ The URL is never in the error: a Discord webhook URL IS its secret, and
 /// errors go to the activity log that the whole UI can read.
+///
+/// A receiver that has just failed its three tries is not tried for the next
+/// `WEBHOOK_REST`: a pass sends one request per torrent, and each would wait
+/// for the same dead host.
 pub fn send_webhook(url: &str, payload: &serde_json::Value) -> Result<(), String> {
+    if webhook_resting(url) {
+        return Err("webhook: not sent, the receiver has just failed three tries".into());
+    }
     let client = webhook_client(url, &[], typhon_engine::webseed::is_internal_ip)?;
     post_webhook(&client, url, payload)
+}
+
+/// How long a receiver is left alone after three failed tries in a row.
+const WEBHOOK_REST: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// When each receiver last failed its three tries. In memory only: the URL is
+/// a secret.
+static WEBHOOKS_FAILED: std::sync::Mutex<
+    Option<std::collections::HashMap<String, std::time::Instant>>,
+> = std::sync::Mutex::new(None);
+
+fn webhook_resting(url: &str) -> bool {
+    WEBHOOKS_FAILED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(url))
+        .is_some_and(|at| at.elapsed() < WEBHOOK_REST)
+}
+
+/// Whether this action would fail now without being tried: its webhook
+/// receiver, or the tracker list it needs, has just failed.
+pub(crate) fn must_wait(a: &Action) -> bool {
+    match a {
+        Action::Webhook { url } => webhook_resting(url),
+        Action::AddTrackers { list_url, .. } => {
+            let list = list_url.trim();
+            !list.is_empty() && crate::trackerlists::resting(list)
+        }
+        _ => false,
+    }
+}
+
+/// The rest of this receiver is over.
+#[cfg(test)]
+pub(crate) fn wake_webhook(url: &str) {
+    if let Some(failed) = WEBHOOKS_FAILED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        failed.remove(url);
+    }
+}
+
+pub(crate) fn rest_webhook(url: &str) {
+    let mut failed = WEBHOOKS_FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    let failed = failed.get_or_insert_with(std::collections::HashMap::new);
+    failed.retain(|_, at| at.elapsed() < WEBHOOK_REST);
+    failed.insert(url.to_string(), std::time::Instant::now());
 }
 
 /// The client a webhook is posted with: the daemon's own way out, refused
@@ -1843,6 +1900,7 @@ fn post_webhook(
             }
         }
     }
+    rest_webhook(url);
     Err(last)
 }
 
