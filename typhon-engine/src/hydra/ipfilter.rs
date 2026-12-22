@@ -29,6 +29,9 @@ use crate::api::AppState;
 const SETTINGS_KEY: &str = "ip_filter";
 /// A block list bigger than this is not a block list.
 const MAX_SOURCE_BYTES: usize = 256 * 1024 * 1024;
+/// Entries one list may have: past this it is not a block list either, and its
+/// ranges would take far more memory than its text.
+const MAX_ENTRIES: usize = 5_000_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
@@ -283,6 +286,12 @@ fn allowed_local(state: &AppState, path: &str) -> Result<String, String> {
 /// emptied.
 fn read_list(bytes: Vec<u8>, remote: bool) -> Result<(IpFilter, ParseStats), String> {
     let text = decompress(bytes)?;
+    // Counted before the ranges are built: one entry is a few bytes of text
+    // and up to 32 of memory.
+    let entries = |l: &&str| !l.trim().is_empty() && !l.trim_start().starts_with('#');
+    if text.lines().filter(entries).nth(MAX_ENTRIES).is_some() {
+        return Err(format!("more than {MAX_ENTRIES} entries"));
+    }
     let (list, st) = IpFilter::parse(&text);
     let nothing = st.ranges == 0 && st.allowed == 0 && (remote || st.unreadable > 0);
     if nothing || text.trim_start().starts_with('<') {
@@ -1116,5 +1125,27 @@ mod source_tests {
             let r = fetch_via(&url, &hosts, only_inner).await;
             assert_eq!(r.as_deref(), Ok(&b"198.51.100.1\n"[..]), "{url}");
         }
+    }
+
+    /// A list of more entries than any block list has is refused before its
+    /// ranges are built.
+    #[tokio::test]
+    async fn a_list_with_too_many_entries_is_refused() {
+        let _one = SERIAL.lock().await;
+        let s = st("ipf-many");
+        let f = lists(&s).join("many.txt");
+        std::fs::write(&f, "192.0.2.1\n".repeat(5_000_001)).unwrap();
+        put(&s, serde_json::json!({"enabled": true, "sources": [f]})).await;
+        let v = status_json(&s.state);
+        assert!(
+            v["sources"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("entries"),
+            "{v}"
+        );
+        assert!(!blocked("192.0.2.1"));
+        off(&s).await;
+        let _ = std::fs::remove_file(&f);
     }
 }
