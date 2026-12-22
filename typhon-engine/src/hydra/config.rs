@@ -1649,19 +1649,22 @@ impl Config {
                 );
                 continue;
             };
-            let id = if !agent.engine_id.trim().is_empty() {
-                agent.engine_id.trim().to_string()
-            } else {
-                agent.name.trim().to_string()
-            };
+            let id = agent.local_id().to_string();
             if id.is_empty() {
                 tracing::warn!("a local agent has neither engine_id nor name: skipped");
                 continue;
             }
-            let mut session = merge_session(profile, &agent.session);
+            let (mut session, unreadable) = merge_session(profile, &agent.session);
+            for key in &unreadable {
+                warn_unreadable_key(&id, key);
+            }
+            // What the block says, a value that cannot be read counting as
+            // one that is not there.
+            let says =
+                |key: &str| agent.session.contains_key(key) && !unreadable.iter().any(|k| k == key);
             // A folder belongs to one engine, not to its race/hoard role.
             // Never send an unconfigured extra engine to the profile's data.
-            if id != "race" && id != "hoard" && !agent.session.contains_key("default_save_path") {
+            if id != "race" && id != "hoard" && !says("default_save_path") {
                 session.default_save_path.clear();
             }
             // An extra engine inherits its role's way OUT -- the SOCKS5 proxy,
@@ -1672,22 +1675,22 @@ impl Config {
             // naming them in its own session. A block that REPLACES race or
             // hoard is that engine, not an extra one, and keeps both.
             let extra = id != "race" && id != "hoard";
-            if extra && !agent.session.contains_key("listen_port_proxy_v2") {
+            if extra && !says("listen_port_proxy_v2") {
                 session.listen_port_proxy_v2 = 0;
             }
-            if extra && !agent.session.contains_key("gluetun_port_forward") {
+            if extra && !says("gluetun_port_forward") {
                 session.gluetun_port_forward = false;
             }
             // Nor its role's WireGuard tunnel: two engines on one tunnel leave
             // by one address with one forwarded port, which is what a tunnel
             // per engine exists to avoid -- and both would claim one device.
-            if extra && !agent.session.contains_key("wireguard_enabled") {
+            if extra && !says("wireguard_enabled") {
                 session.wireguard_enabled = None;
             }
             // Nor its role's "direct on purpose": an engine added later is
             // unassigned until someone says where it goes, and the kill
             // switch blocks it meanwhile.
-            if extra && !agent.session.contains_key("allow_direct") {
+            if extra && !says("allow_direct") {
                 session.allow_direct = false;
             }
             let engine = LocalEngine {
@@ -1702,6 +1705,74 @@ impl Config {
         }
         out
     }
+
+    /// The keys of the local engines' own blocks whose value has the wrong
+    /// type, each said with its engine: `engine "vpn7": peer_timeout`.
+    pub fn unreadable_engine_keys(&self) -> Vec<String> {
+        self.agent
+            .iter()
+            .chain(self.engine.iter())
+            .filter(|a| a.addr.trim().is_empty())
+            .filter_map(|a| Some((a, self.profile_for_role(a.role.trim())?)))
+            .flat_map(|(a, profile)| {
+                merge_session(profile, &a.session)
+                    .1
+                    .into_iter()
+                    .map(move |key| format!("engine {:?}: {key}", a.local_id()))
+            })
+            .collect()
+    }
+}
+
+impl Agent {
+    /// The id its engine has when it runs here.
+    fn local_id(&self) -> &str {
+        match self.engine_id.trim() {
+            "" => self.name.trim(),
+            id => id,
+        }
+    }
+}
+
+/// The interface given to an engine whose way out cannot be read. No interface
+/// can have this name (the kernel allows no `/` in one, and it is short enough
+/// not to be cut), so every socket pinned to it fails: the engine reaches
+/// nobody, whatever the kill switch says.
+pub const NO_WAY_OUT: &str = "unreadable/key";
+
+/// The keys that decide which address an engine is seen under. One of them
+/// unreadable, falling back to the role's value could mean the default route.
+const WAY_OUT_KEYS: &[&str] = &[
+    "bind_interface",
+    "socks5_outbound_host",
+    "socks5_outbound_port",
+    "socks5_outbound_user",
+    "socks5_outbound_pass",
+    "announce_proxy",
+    "announce_ip",
+    "enable_ipv6",
+    "allow_direct",
+    "wireguard_enabled",
+    "wireguard_config",
+];
+
+/// Say once per engine and key that its value was not read. The key only,
+/// never the value: it can be a password.
+fn warn_unreadable_key(engine: &str, key: &str) {
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<(String, String)>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let first = SAID
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert((engine.to_string(), key.to_string()));
+    if !first {
+        return;
+    }
+    if WAY_OUT_KEYS.contains(&key) {
+        tracing::error!(engine, key, "this key of the engine's block has a value of the wrong type, and it decides how the engine leaves: the engine is kept off the network until it is corrected in the config file");
+    } else {
+        tracing::error!(engine, key, "this key of the engine's block has a value of the wrong type: ignored, as if it were not written");
+    }
 }
 
 /// The role profile with an entry's own keys laid over it.
@@ -1709,33 +1780,56 @@ impl Config {
 /// Through TOML rather than field by field: a sparse override that had to name
 /// every key would stop being sparse, and a new session key would silently not
 /// be overridable until someone remembered to add it here.
-fn merge_session(profile: &Session, over: &toml::value::Table) -> Session {
+///
+/// Returns the keys whose value has the wrong type too. Such a key is left out
+/// and the others stay in force: dropping the whole block for one of them
+/// dropped the engine's interface with it. When it is one of
+/// [`WAY_OUT_KEYS`], the engine gets [`NO_WAY_OUT`] instead of a guess.
+fn merge_session(profile: &Session, over: &toml::value::Table) -> (Session, Vec<String>) {
     if over.is_empty() {
-        return profile.clone();
+        return (profile.clone(), Vec::new());
     }
-    let Ok(toml::Value::Table(mut base)) = toml::Value::try_from(profile) else {
-        return profile.clone();
+    let read = |t: &toml::value::Table| toml::Value::Table(t.clone()).try_into::<Session>();
+    let mut base = match toml::Value::try_from(profile) {
+        Ok(toml::Value::Table(t)) => t,
+        _ => Default::default(),
     };
-    for (k, v) in over {
-        base.insert(k.clone(), v.clone());
+    let mut all = base.clone();
+    all.extend(over.iter().map(|(k, v)| (k.clone(), v.clone())));
+    if let Ok(s) = read(&all) {
+        return (s, Vec::new());
     }
-    match toml::Value::Table(base).try_into() {
-        Ok(s) => s,
-        Err(e) => {
-            // A bad override is refused rather than half-applied: half a
-            // configuration is one nobody wrote.
-            tracing::warn!(error = %e, "agent session override refused, using the role profile");
-            let mut refused = profile.clone();
-            // Never drop the network family because an unrelated override is bad.
-            if let Some(sam) = over.get("i2p_sam") {
-                refused.i2p_sam = sam.as_str().map(str::trim).unwrap_or("invalid").to_string();
-                if refused.i2p_sam.is_empty() && !profile.i2p_sam.is_empty() {
-                    refused.i2p_sam = profile.i2p_sam.clone();
-                }
-            }
-            refused
+    let mut unreadable = Vec::new();
+    for (k, v) in over {
+        let role = base.insert(k.clone(), v.clone());
+        if read(&base).is_err() {
+            match role {
+                Some(v) => base.insert(k.clone(), v),
+                None => base.remove(k),
+            };
+            unreadable.push(k.clone());
         }
     }
+    let mut s = read(&base).unwrap_or_else(|_| profile.clone());
+    // Never drop the network family: an engine meant for I2P stays one, and
+    // does not start.
+    if unreadable.iter().any(|k| k == "i2p_sam") {
+        s.i2p_sam = "invalid".to_string();
+    }
+    // An I2P engine has no other way out to get wrong.
+    if s.i2p_sam.is_empty()
+        && unreadable
+            .iter()
+            .any(|k| WAY_OUT_KEYS.contains(&k.as_str()))
+    {
+        s.bind_interface = NO_WAY_OUT.to_string();
+        // A managed tunnel would replace the interface above.
+        s.wireguard_enabled = None;
+        s.allow_direct = false;
+        // No tracker name is looked up either.
+        s.start_paused = true;
+    }
+    (s, unreadable)
 }
 
 #[cfg(test)]
@@ -1842,6 +1936,102 @@ mod agent_tests {
         let engines = c.local_engines();
         assert_eq!(engines.len(), 2, "replaced, not added");
         assert_eq!(engines[0].session.listen_port, 9999);
+    }
+}
+
+#[cfg(test)]
+mod mistyped_session_key_tests {
+    use super::*;
+
+    const ENGINE: &str = "[race]\nlisten_port = 1\nmax_connections = 500\n\
+        default_save_path = \"/downloads/race\"\nallow_direct = true\n\
+        [hoard]\nlisten_port = 2\n\
+        [[engine]]\nname = \"vpn7\"\nrole = \"race\"\n[engine.session]\n";
+
+    fn vpn7(session: &str) -> LocalEngine {
+        let cfg: Config = toml::from_str(&format!("{ENGINE}{session}")).expect("still loads");
+        let engines = cfg.local_engines();
+        assert_eq!(engines.len(), 3, "the others are untouched");
+        assert!(engines[0].session.bind_interface.is_empty());
+        engines.into_iter().find(|e| e.id == "vpn7").unwrap()
+    }
+
+    /// One key of the wrong type costs that key only: the engine keeps its
+    /// interface, its proxy and the rest of what its block says.
+    #[test]
+    fn a_mistyped_key_leaves_the_others_in_force() {
+        for bad in [
+            "peer_timeout = -1",
+            "max_connections = \"800\"",
+            "announce_sort = \"taille\"",
+        ] {
+            let e = vpn7(&format!(
+                "bind_interface = \"wg0\"\n{bad}\nlisten_port = 26991\n\
+                 announce_proxy = \"http://192.0.2.1:8080\"\n"
+            ));
+            assert_eq!(e.session.bind_interface, "wg0", "{bad}");
+            assert_eq!(e.session.listen_port, 26991, "{bad}");
+            assert_eq!(e.session.announce_proxy, "http://192.0.2.1:8080", "{bad}");
+            assert_eq!(e.session.max_connections, 500, "{bad}: the role's");
+            assert!(!e.session.start_paused, "{bad}: not a network key");
+            assert_eq!(
+                e.session.default_save_path, "",
+                "{bad}: not the role's folder"
+            );
+        }
+        let e = vpn7("bind_interface = \"wg0\"\ndefault_save_path = 5\n");
+        assert_eq!(e.session.default_save_path, "", "not the role's folder");
+    }
+
+    /// The key that says how the engine leaves cannot be read: the engine
+    /// gets no way out at all, rather than the default route.
+    #[test]
+    fn an_unreadable_network_key_gives_the_engine_no_way_out() {
+        for bad in [
+            "bind_interface = 5",
+            "bind_interface = [\"wg0\"]",
+            "socks5_outbound_host = 5",
+            "bind_interface = \"lo\"\nsocks5_outbound_port = \"1080\"",
+            "bind_interface = \"lo\"\nannounce_proxy = false",
+            "bind_interface = \"lo\"\nenable_ipv6 = \"no\"",
+            "allow_direct = \"false\"",
+            "wireguard_enabled = \"yes\"\nwireguard_config = \"a.conf\"",
+            "wireguard_enabled = true\nwireguard_config = 7",
+        ] {
+            for mode in ["direct", "wireguard", "socks5"] {
+                let cfg: Config = toml::from_str(&format!(
+                    "{ENGINE}{bad}\n[network]\nmode = \"{mode}\"\n[daemon]\nkill_switch = false\n"
+                ))
+                .expect("still loads");
+                let s = cfg.local_engines().into_iter().nth(2).unwrap().session;
+                assert!(
+                    !s.bind_interface.trim().is_empty(),
+                    "{bad} ({mode}): the default route"
+                );
+                assert!(s.start_paused, "{bad} ({mode}): announces are held too");
+                assert!(!s.allow_direct, "{bad} ({mode})");
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::io::AsRawFd;
+                    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                    let pin = |device: &str| {
+                        typhon_engine::netpin::pin_fd(
+                            sock.as_raw_fd(),
+                            &typhon_engine::netpin::Egress {
+                                device: device.into(),
+                                ..Default::default()
+                            },
+                        )
+                    };
+                    assert!(
+                        pin(&s.bind_interface).is_err(),
+                        "{bad} ({mode}): a socket opened on {:?}",
+                        s.bind_interface
+                    );
+                    assert!(pin("lo").is_ok(), "control: an interface that exists");
+                }
+            }
+        }
     }
 }
 

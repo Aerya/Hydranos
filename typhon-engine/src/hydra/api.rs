@@ -12675,6 +12675,10 @@ async fn post_settings(
         )
             .into_response();
     };
+    // Already in the file: said in the log, and no reason to refuse the rest.
+    let unreadable_before = toml::from_str::<Config>(&doc)
+        .map(|c| c.unreadable_engine_keys())
+        .unwrap_or_default();
 
     for change in &req.changes {
         if is_kept_secret(&change.key, &change.value)
@@ -12772,6 +12776,21 @@ async fn post_settings(
         }
         // Refused at startup, so refused here: the next start would fail.
         Ok(c) => {
+            // An engine's own block is not typed by `Config`: a value of the
+            // wrong type there would be ignored at the next start.
+            if let Some(key) = c
+                .unreadable_engine_keys()
+                .into_iter()
+                .find(|k| !unreadable_before.contains(k))
+            {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("{key} has a value of the wrong type")
+                    })),
+                )
+                    .into_response();
+            }
             if let Err(e) = c.check() {
                 return (
                     StatusCode::BAD_REQUEST,

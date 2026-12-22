@@ -245,3 +245,39 @@ fn an_edit_the_start_would_refuse_is_not_written() {
     std::fs::write(&s.config_path, negative(&before).unwrap()).unwrap();
     assert!(edit_config(&s.state, |doc| add_table(doc, "alpha")));
 }
+
+/// A value of the wrong type for an engine's own block is refused like one
+/// for `[race]`; a file that already holds one can still be edited.
+#[tokio::test]
+async fn a_mistyped_engine_key_is_refused_and_named() {
+    let toml = |timeout: &str| {
+        format!(
+            "[daemon]\napi_key = \"{KEY}\"\ncreate_torrent_folder = false\n\
+             [[engine]]\nname = \"vpn7\"\nrole = \"race\"\n\
+             [engine.session]\nbind_interface = \"wg0\"\npeer_timeout = {timeout}\n"
+        )
+    };
+    let s = state_from("cfgw-enginekey", &toml("300"));
+    let before = std::fs::read_to_string(&s.config_path).unwrap();
+    for (key, value) in [
+        ("peer_timeout", serde_json::json!(-1)),
+        ("bind_interface", serde_json::json!(5)),
+    ] {
+        let r = save(&s, "engine.session", key, value).await;
+        let status = r.status();
+        let answer = body_json(r).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{key}: {answer}");
+        let e = answer["error"].as_str().unwrap();
+        assert!(e.contains(key) && e.contains("vpn7"), "{e}");
+        assert_eq!(std::fs::read_to_string(&s.config_path).unwrap(), before);
+    }
+    let s = state_from("cfgw-enginekey-old", &toml("-1"));
+    let r = save(
+        &s,
+        "daemon",
+        "create_torrent_folder",
+        serde_json::json!(true),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "{}", body_json(r).await);
+}
