@@ -287,11 +287,25 @@ impl<'a> Chain<'a> {
         }
     }
 
+    /// Correct a booking of `booked` bytes to the `used` that did move.
+    pub fn settle(&self, booked: u64, used: u64) {
+        if used > booked {
+            self.reserve(used - booked, now_ns());
+        } else {
+            self.give_back(booked - used);
+        }
+    }
+
     /// How long a block booked now would wait.
     pub fn behind(&self) -> Duration {
         let now = now_ns();
         let ns = self.buckets().map(|b| b.behind(now)).max().unwrap_or(0);
         Duration::from_nanos(ns)
+    }
+
+    /// The bytes per second of the narrowest limited level, `None` without one.
+    pub fn narrowest(&self) -> Option<u64> {
+        self.buckets().map(|b| b.rate()).filter(|r| *r != 0).min()
     }
 }
 
@@ -368,15 +382,12 @@ fn capped(due: u64, now: u64) -> Instant {
 
 /// Reserve `n` bytes through `chain` and sleep until they may go. For the paths
 /// that are a single transfer in their own task -- the BEP 19 webseed fetches --
-/// where waiting holds up nothing else.
+/// where waiting holds up nothing else. Through a `Gate`, so a cap lifted or
+/// changed meanwhile is noticed.
 pub async fn acquire(n: u64, chain: &Chain<'_>) {
-    if !chain.is_limited() {
-        return;
-    }
-    let now = now_ns();
-    let at = chain.reserve(n, now);
-    if at > now {
-        tokio::time::sleep_until(instant_of(at)).await;
+    let mut gate = Gate::default();
+    while let Admit::Wait(at) = gate.admit(n, chain) {
+        tokio::time::sleep_until(at).await;
     }
 }
 
@@ -564,6 +575,35 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+    }
+
+    /// What was booked and will not move is given back on every level, and
+    /// never makes a bucket worth more than an idle one.
+    #[tokio::test(start_paused = true)]
+    async fn what_does_not_move_is_given_back() {
+        let engine = EngineRates::default();
+        let own = RatePair::default();
+        engine.engine.down.set_rate(64 * 1024);
+        own.down.set_rate(32 * 1024);
+        let chain = Chain::new(Some(&own), &engine, Dir::Down);
+        assert_eq!(chain.narrowest(), Some(32 * 1024));
+        acquire(1024 * 1024, &chain).await;
+        assert!(chain.behind() > Duration::from_secs(20));
+        chain.settle(1024 * 1024, 0);
+        assert_eq!(chain.behind(), Duration::ZERO);
+
+        chain.give_back(1 << 40);
+        let mut gate = Gate::default();
+        for _ in 0..2 {
+            assert_eq!(gate.admit(16384, &chain), Admit::Now);
+        }
+        let mut waited = 0;
+        for _ in 0..4 {
+            if gate.admit(16384, &chain) != Admit::Now {
+                waited += 1;
+            }
+        }
+        assert!(waited > 0, "a refund is not a free pass");
     }
 
     /// A session that ends while it waits for a slot leaves the slot.

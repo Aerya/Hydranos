@@ -28,6 +28,7 @@ use tracing::{info, warn};
 use crate::config::EngineConfig;
 use crate::disk::DiskManager;
 use crate::torrent::meta::{FileEntry, InfoHash, TorrentMeta, TorrentState, TorrentStatus};
+use crate::torrent::ratelimit::{self, Dir};
 use crate::torrent::TorrentManager;
 
 /// Same block size the peer path uses. Pieces are handed to the picker in
@@ -219,6 +220,8 @@ fn shown_url(url: &str) -> String {
 /// A server that ignores `Range` answers 200 with the whole file. Accepting
 /// that would pull a multi-gigabyte body to satisfy a 512 KB piece, so it is
 /// only tolerated when the range asked for happens to be the entire file.
+///
+/// The bytes asked for are counted in `MOVED` once the mirror agrees to send.
 async fn fetch_range(
     client: &reqwest::Client,
     url: &str,
@@ -244,6 +247,8 @@ async fn fetch_range(
     if status.as_u16() != 206 && !(status.is_success() && whole_file) {
         return Err(format!("{shown} answered {status} for bytes={from}-{to}"));
     }
+    // Nothing to count outside `drive_torrent`.
+    let _ = MOVED.try_with(|m| m.set(m.get() + want as u64));
     // Never more than the range asked for: a mirror that keeps sending is cut
     // off at `want` bytes, not read to the end of the 120 s timeout.
     let body = crate::tracker::http::read_capped(resp, want)
@@ -695,6 +700,16 @@ async fn fetch_span(
 /// mirrors that accept and stall must not hold them for a request timeout each.
 const MIRROR_WALK_DEADLINE: Duration = Duration::from_secs(180);
 
+/// Under a download cap, a torrent whose next slot is further away than this
+/// leaves its worker to another one.
+const CAP_PATIENCE: Duration = Duration::from_secs(30);
+
+tokio::task_local! {
+    /// Bytes the mirrors of the span being fetched agreed to send, those of a
+    /// mirror that then failed included: what the download caps are charged.
+    static MOVED: std::cell::Cell<u64>;
+}
+
 /// Why a walk of the mirrors ended without the span.
 struct WalkEnd {
     err: String,
@@ -797,14 +812,26 @@ fn files_in_span(meta: &TorrentMeta, first: u32, last: u32) -> usize {
     meta.files[lo..hi].iter().filter(|f| f.length > 0).count()
 }
 
-/// Reserve a contiguous run of pieces for `owner`. The picker chooses the head;
-/// the run then walks forward over pieces we neither hold nor have already
-/// reserved, until the byte target is met or `max_pieces` is reached.
+/// `reserve_run_of` with the usual byte target.
+#[cfg(test)]
 fn reserve_run(
     p: &mut crate::torrent::piece_picker::PiecePicker,
     meta: &TorrentMeta,
     owner: crate::torrent::piece_picker::Owner,
     max_pieces: u32,
+) -> Vec<u32> {
+    reserve_run_of(p, meta, owner, max_pieces, SPAN_TARGET_BYTES)
+}
+
+/// Reserve a contiguous run of pieces for `owner`. The picker chooses the head;
+/// the run then walks forward over pieces we neither hold nor have already
+/// reserved, until `target` bytes are met or `max_pieces` is reached.
+fn reserve_run_of(
+    p: &mut crate::torrent::piece_picker::PiecePicker,
+    meta: &TorrentMeta,
+    owner: crate::torrent::piece_picker::Owner,
+    max_pieces: u32,
+    target: u64,
 ) -> Vec<u32> {
     // NOT pick_piece: rarest-first tie-breaks at random, and every
     // piece is equally rare on a torrent with no peers. A random start
@@ -826,7 +853,7 @@ fn reserve_run(
     run.push(first);
 
     let mut next = first + 1;
-    while bytes < SPAN_TARGET_BYTES
+    while bytes < target
         && run.len() < SPAN_MAX_PIECES
         && (run.len() as u32) < max_pieces
         && next < meta.num_pieces()
@@ -874,6 +901,27 @@ async fn drive_torrent(
             None => break,
         };
 
+        // The download caps, as the peers have them: half a second's worth is
+        // booked and waited for BEFORE any piece is reserved, so a wait holds
+        // no piece and no memory. The booking is then corrected to the run,
+        // and to what the mirrors sent.
+        let chain = t.rate_chain(Dir::Down);
+        let (target, booked) = match chain.narrowest() {
+            Some(rate) => {
+                if done > 0 && chain.behind() > CAP_PATIENCE {
+                    break;
+                }
+                let slice = (rate / 2).clamp(BLOCK_SIZE as u64, SPAN_TARGET_BYTES);
+                ratelimit::acquire(slice, &chain).await;
+                if !wants_webseed_in(t, ws) {
+                    chain.give_back(slice);
+                    break;
+                }
+                (slice, slice)
+            }
+            None => (SPAN_TARGET_BYTES, 0),
+        };
+
         // Reserve a contiguous run of pieces. The picker chooses the head; the
         // run then walks forward over pieces we neither hold nor have already
         // reserved, until the byte target is met. The lock is released before
@@ -881,8 +929,10 @@ async fn drive_torrent(
         // download path.
         let run: Vec<u32> = {
             let mut p = picker.lock().unwrap();
-            reserve_run(&mut p, &t.meta, owner, budget)
+            reserve_run_of(&mut p, &t.meta, owner, budget, target)
         };
+        let span: u64 = run.iter().map(|&i| t.meta.piece_size(i) as u64).sum();
+        chain.settle(booked, span);
         if run.is_empty() {
             // Nothing missing, or the engine's budget is spent: come back when
             // pieces in flight have been written, not in a tight loop.
@@ -901,17 +951,23 @@ async fn drive_torrent(
             files_in_span(&t.meta, first, last) as u64,
             Ordering::Relaxed,
         );
-        let walked = fetch_from_mirrors(
-            client,
-            &t.meta,
-            first,
-            last,
-            ws.allow_internal.load(Ordering::Relaxed),
-            ws.names_refused.load(Ordering::Relaxed),
-            MIRROR_WALK_DEADLINE,
-            || wants_webseed_in(t, ws),
-        )
-        .await;
+        let (walked, moved) = MOVED
+            .scope(std::cell::Cell::new(0), async {
+                let walked = fetch_from_mirrors(
+                    client,
+                    &t.meta,
+                    first,
+                    last,
+                    ws.allow_internal.load(Ordering::Relaxed),
+                    ws.names_refused.load(Ordering::Relaxed),
+                    MIRROR_WALK_DEADLINE,
+                    || wants_webseed_in(t, ws),
+                )
+                .await;
+                (walked, MOVED.with(|m| m.get()))
+            })
+            .await;
+        chain.settle(span, moved);
         let (data, last_err, stopped) = match walked {
             Ok(d) => (Some(d), String::new(), false),
             Err(end) => (None, end.err, end.stopped),
@@ -1145,9 +1201,14 @@ fn next_candidate(mgr: &TorrentManager) -> Option<Arc<TorrentState>> {
             continue; // another worker got there first
         }
         match mgr.get(&ih) {
-            Some(t) if wants_webseed_in(&t, ws) => return Some(t),
+            Some(t)
+                if wants_webseed_in(&t, ws) && t.rate_chain(Dir::Down).behind() <= CAP_PATIENCE =>
+            {
+                return Some(t)
+            }
             _ => {
-                // Gone or finished between the scan and now.
+                // Gone or finished between the scan and now, or held back by a
+                // download cap: the scanner offers it again.
                 ws.claimed.remove(&ih);
                 continue;
             }
