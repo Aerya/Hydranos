@@ -434,12 +434,11 @@ pub(super) async fn qbit_delete_tags(
     // As qBittorrent does: the tag goes from the list and from every torrent.
     // 4.x reproduced a 3.x bug and deleted nothing, so a tag a client deleted
     // came back in the next listing.
-    let written = {
-        let store = state.store.lock().unwrap();
-        store
-            .unregister_tags(&tags)
-            .and_then(|_| store.strip_tags(&tags).map(|_| ()))
-    };
+    let written = bulk_verb(&state, form, move |state, _| {
+        state.store.lock().unwrap().unregister_tags(&tags)?;
+        state.store.strip_tags(&tags).map(|_| ())
+    })
+    .await;
     if let Err(e) = written {
         return store_refused(&state, "deleteTags", e);
     }
@@ -454,7 +453,7 @@ pub(super) async fn qbit_add_tags(
 ) -> Response {
     let query = query.unwrap_or_default();
     guard!(state, headers, query);
-    if let Err(e) = retag(&state, &form, true) {
+    if let Err(e) = bulk_verb(&state, form, |s, f| retag(s, f, true)).await {
         return store_refused(&state, "addTags", e);
     }
     qbit_ok()
@@ -468,7 +467,7 @@ pub(super) async fn qbit_remove_tags(
 ) -> Response {
     let query = query.unwrap_or_default();
     guard!(state, headers, query);
-    if let Err(e) = retag(&state, &form, false) {
+    if let Err(e) = bulk_verb(&state, form, |s, f| retag(s, f, false)).await {
         return store_refused(&state, "removeTags", e);
     }
     qbit_ok()
@@ -482,7 +481,7 @@ pub(super) async fn qbit_pause(
 ) -> Response {
     let query = query.unwrap_or_default();
     guard!(state, headers, query);
-    if let Err(e) = set_paused(&state, &form, true) {
+    if let Err(e) = bulk_verb(&state, form, |s, f| set_paused(s, f, true)).await {
         return store_refused(&state, "pause", e);
     }
     qbit_ok()
@@ -496,7 +495,7 @@ pub(super) async fn qbit_resume(
 ) -> Response {
     let query = query.unwrap_or_default();
     guard!(state, headers, query);
-    if let Err(e) = set_paused(&state, &form, false) {
+    if let Err(e) = bulk_verb(&state, form, |s, f| set_paused(s, f, false)).await {
         return store_refused(&state, "resume", e);
     }
     qbit_ok()
@@ -667,20 +666,21 @@ pub(super) async fn qbit_set_category(
     let cfg = state.cfg();
     let _ = cfg;
 
-    let category = form.get("category").cloned().unwrap_or_default();
-    let hashes = qbit_hashes(&state, &form);
-    let store = state.store.lock().unwrap();
-    let written = store.in_one_commit(|store| {
-        for prefix in hashes {
-            if let Some(hash) = store.resolve_hash(&prefix) {
-                // The shim has no engine to name: qBit clients send a hash and
-                // a category and nothing else. Every copy it is, deliberately.
-                store.set_category_everywhere(&hash, &category)?;
+    let written = bulk_verb(&state, form, |state, form| {
+        let category = form.get("category").cloned().unwrap_or_default();
+        in_packets(state, &qbit_hashes(state, form), |store, packet| {
+            for prefix in packet {
+                if let Some(hash) = store.resolve_hash(prefix) {
+                    // The shim has no engine to name: qBit clients send a hash
+                    // and a category and nothing else. Every copy it is,
+                    // deliberately.
+                    store.set_category_everywhere(&hash, &category)?;
+                }
             }
-        }
-        Ok(())
-    });
-    drop(store);
+            Ok(())
+        })
+    })
+    .await;
     if let Err(e) = written {
         return store_refused(&state, "setCategory", e);
     }
@@ -699,7 +699,7 @@ pub(super) async fn qbit_start(
     guard!(state, headers, query);
     let cfg = state.cfg();
     let _ = cfg;
-    if let Err(e) = set_paused(&state, &form, false) {
+    if let Err(e) = bulk_verb(&state, form, |s, f| set_paused(s, f, false)).await {
         return store_refused(&state, "resume", e);
     }
     qbit_ok()
@@ -715,7 +715,7 @@ pub(super) async fn qbit_stop(
     guard!(state, headers, query);
     let cfg = state.cfg();
     let _ = cfg;
-    if let Err(e) = set_paused(&state, &form, true) {
+    if let Err(e) = bulk_verb(&state, form, |s, f| set_paused(s, f, true)).await {
         return store_refused(&state, "pause", e);
     }
     qbit_ok()
@@ -2837,27 +2837,27 @@ pub(super) async fn qbit_set_force_start(
         form.get("value").map(String::as_str),
         Some("true") | Some("1")
     );
-    let hashes = shim_resolved_hashes(&state, &form);
     // Forced is the pin the queue reads: it runs past the ceiling and takes
     // no slot. 4.4 refused this with 409 on any engine with a queue -- the
     // hoard's default `active_downloads = 10` included -- so Sonarr's Force
     // Start did nothing on a default install.
-    let written = state.store.lock().unwrap().in_one_commit(|store| {
-        for hash in &hashes {
-            store.set_pinned_everywhere(hash, on)?;
+    let written = bulk_verb(&state, form, move |state, form| {
+        let hashes = shim_resolved_hashes(state, form);
+        in_packets(state, &hashes, |store, packet| {
+            for hash in packet {
+                store.set_pinned_everywhere(hash, on)?;
+            }
+            Ok(())
+        })?;
+        if !on {
+            return Ok(());
         }
-        Ok(())
-    });
+        let mut f = Fields::new();
+        f.insert("hashes".into(), hashes.join("|"));
+        set_paused(state, &f, false)
+    })
+    .await;
     if let Err(e) = written {
-        return store_refused(&state, "setForceStart", e);
-    }
-    if !on {
-        return qbit_ok();
-    }
-    let joined = hashes.join("|");
-    let mut f = Fields::new();
-    f.insert("hashes".into(), joined);
-    if let Err(e) = set_paused(&state, &f, false) {
         return store_refused(&state, "setForceStart", e);
     }
     qbit_ok()

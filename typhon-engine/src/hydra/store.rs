@@ -1309,6 +1309,54 @@ impl StoreLock {
         }
     }
 
+    /// Take these tags off every torrent wearing them, and their dates with
+    /// them. The catalogue is walked once, whatever the number of tags, on the
+    /// read connection and a page at a time; each page's changes are one
+    /// commit, and nothing is held between two. Returns how many rows changed.
+    pub fn strip_tags(&self, tags: &[String]) -> anyhow::Result<usize> {
+        let gone: std::collections::HashSet<&str> = tags.iter().map(String::as_str).collect();
+        if gone.is_empty() {
+            return Ok(0);
+        }
+        let mut changed = 0;
+        let mut after = i64::MIN;
+        loop {
+            let (last, wearing) = self
+                .read()
+                .map_err(|_| anyhow::anyhow!("store lock"))?
+                .wearing_page(&gone, after, PAGE)?;
+            if !wearing.is_empty() {
+                changed += self
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("store lock"))?
+                    .strip_tags_of(&gone, &wearing)?;
+            }
+            match last {
+                Some(rowid) => after = rowid,
+                None => break,
+            }
+            std::thread::sleep(PAGE_PAUSE);
+        }
+        // Dates left by a torrent that no longer wears the tag, or is gone.
+        let mut after = (String::new(), String::new());
+        loop {
+            let (last, dated) = self
+                .read()
+                .map_err(|_| anyhow::anyhow!("store lock"))?
+                .tag_dates_page(&gone, &after, PAGE)?;
+            if !dated.is_empty() {
+                self.lock()
+                    .map_err(|_| anyhow::anyhow!("store lock"))?
+                    .drop_unworn_dates(&dated)?;
+            }
+            match last {
+                Some(key) => after = key,
+                None => return Ok(changed),
+            }
+            std::thread::sleep(PAGE_PAUSE);
+        }
+    }
+
     /// Break the writer's connection and the reader's (see
     /// `Store::break_connection_for_tests`). For tests; no effect otherwise.
     #[cfg(test)]
@@ -4528,35 +4576,120 @@ impl Store {
         Ok(())
     }
 
-    /// Take these tags off every torrent wearing them. Returns how many rows
-    /// changed.
-    pub fn strip_tags(&self, tags: &[String]) -> anyhow::Result<usize> {
-        let mut changed = 0usize;
+    /// The next `limit` rows after `after`: the last one seen (`None` past the
+    /// end) and those that wear one of these tags.
+    fn wearing_page(
+        &self,
+        gone: &std::collections::HashSet<&str>,
+        after: i64,
+        limit: i64,
+    ) -> anyhow::Result<(Option<i64>, Vec<i64>)> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT rowid, tags FROM torrents WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![after, limit])?;
+        let (mut last, mut wearing) = (None, Vec::new());
+        while let Some(r) = rows.next()? {
+            let rowid: i64 = r.get(0)?;
+            last = Some(rowid);
+            // Tags that cannot be read name none: one such row must not keep
+            // the tag on every other.
+            let Ok(raw) = r.get::<_, String>(1) else {
+                continue;
+            };
+            if !raw.is_empty() && split_tags(&raw).iter().any(|t| gone.contains(t.as_str())) {
+                wearing.push(rowid);
+            }
+        }
+        Ok((last, wearing))
+    }
+
+    /// Take these tags off these rows, read again here (they may have changed
+    /// since they were listed), in one commit.
+    fn strip_tags_of(
+        &self,
+        gone: &std::collections::HashSet<&str>,
+        rowids: &[i64],
+    ) -> anyhow::Result<usize> {
         let tx = self.conn.unchecked_transaction()?;
+        let mut changed = 0usize;
         {
             let mut find =
-                tx.prepare("SELECT rowid, tags FROM torrents WHERE tags LIKE '%' || ?1 || '%'")?;
-            let mut put = tx.prepare("UPDATE torrents SET tags = ?2 WHERE rowid = ?1")?;
-            for tag in tags {
-                let rows: Vec<(i64, String)> = find
-                    .query_map([tag], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .filter_map(Result::ok)
-                    .collect();
-                for (rowid, raw) in rows {
-                    let current = split_tags(&raw);
-                    if !current.iter().any(|t| t == tag) {
-                        continue;
-                    }
-                    let kept: Vec<String> = current.into_iter().filter(|t| t != tag).collect();
-                    put.execute(rusqlite::params![rowid, kept.join(",")])?;
-                    changed += 1;
+                tx.prepare_cached("SELECT info_hash, tags FROM torrents WHERE rowid = ?1")?;
+            let mut put = tx.prepare_cached("UPDATE torrents SET tags = ?2 WHERE rowid = ?1")?;
+            let mut undate =
+                tx.prepare_cached("DELETE FROM tag_since WHERE info_hash = ?1 AND tag = ?2")?;
+            for rowid in rowids {
+                let row: Option<(String, String)> = find
+                    .query_map([rowid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .next()
+                    .transpose()?;
+                let Some((info_hash, raw)) = row else {
+                    continue;
+                };
+                let (off, kept): (Vec<String>, Vec<String>) = split_tags(&raw)
+                    .into_iter()
+                    .partition(|t| gone.contains(t.as_str()));
+                if off.is_empty() {
+                    continue;
                 }
-                // Every date of the tag, whoever wore it.
-                tx.execute("DELETE FROM tag_since WHERE tag = ?1", [tag])?;
+                put.execute(rusqlite::params![rowid, kept.join(",")])?;
+                for tag in &off {
+                    undate.execute(rusqlite::params![info_hash, tag])?;
+                }
+                changed += 1;
             }
         }
         tx.commit()?;
         Ok(changed)
+    }
+
+    /// The next `limit` tag dates after `after`: the last one seen (`None`
+    /// past the end) and those of these tags.
+    #[allow(clippy::type_complexity)]
+    fn tag_dates_page(
+        &self,
+        gone: &std::collections::HashSet<&str>,
+        after: &(String, String),
+        limit: i64,
+    ) -> anyhow::Result<(Option<(String, String)>, Vec<(String, String)>)> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT info_hash, tag FROM tag_since WHERE (info_hash, tag) > (?1, ?2)
+             ORDER BY info_hash, tag LIMIT ?3",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![after.0, after.1, limit])?;
+        let (mut last, mut dated) = (None, Vec::new());
+        while let Some(r) = rows.next()? {
+            let key: (String, String) = (r.get(0)?, r.get(1)?);
+            if gone.contains(key.1.as_str()) {
+                dated.push(key.clone());
+            }
+            last = Some(key);
+        }
+        Ok((last, dated))
+    }
+
+    /// Forget these (info hash, tag) dates, except those of a tag some copy of
+    /// the torrent wears: it was put back since.
+    fn drop_unworn_dates(&self, dated: &[(String, String)]) -> anyhow::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut copies = tx.prepare_cached("SELECT tags FROM torrents WHERE info_hash = ?1")?;
+            let mut undate =
+                tx.prepare_cached("DELETE FROM tag_since WHERE info_hash = ?1 AND tag = ?2")?;
+            for (info_hash, tag) in dated {
+                let mut worn = false;
+                for raw in copies.query_map([info_hash], |r| r.get::<_, String>(0))? {
+                    // Unreadable: it may wear it, the date stays.
+                    worn |= raw.map_or(true, |raw| split_tags(&raw).contains(tag));
+                }
+                if !worn {
+                    undate.execute(rusqlite::params![info_hash, tag])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn unregister_tags(&self, tags: &[String]) -> anyhow::Result<()> {
@@ -9111,9 +9244,31 @@ mod tag_since_tests {
         add(&s, 2, "hoard", "");
         s.set_tags(&hash(1), &tags(&["a", "b"])).unwrap();
         s.set_tags(&hash(2), &tags(&["a"])).unwrap();
-        s.strip_tags(&tags(&["a"])).unwrap();
+        let s = StoreLock::new(s);
+        assert_eq!(s.strip_tags(&tags(&["a"])).unwrap(), 2);
+        let s = s.lock().unwrap();
         assert_eq!(s.tag_since_rows(&hash(1)).len(), 1);
         assert!(s.tag_since_rows(&hash(2)).is_empty());
+    }
+
+    /// A row whose tags cannot be read is passed over, and the tag still goes
+    /// from the others.
+    #[test]
+    fn deleting_a_tag_passes_over_a_row_that_cannot_be_read() {
+        let s = Store::open_in_memory().unwrap();
+        add(&s, 1, "hoard", "");
+        add(&s, 2, "hoard", "");
+        s.set_tags(&hash(1), &tags(&["a"])).unwrap();
+        s.set_tags(&hash(2), &tags(&["a", "b"])).unwrap();
+        s.conn
+            .execute(
+                "UPDATE torrents SET tags = CAST(x'ff' AS TEXT) WHERE info_hash = ?1",
+                [hash(1)],
+            )
+            .unwrap();
+        let s = StoreLock::new(s);
+        assert_eq!(s.strip_tags(&tags(&["a"])).unwrap(), 1);
+        assert_eq!(s.lock().unwrap().tags_of(&hash(2)), tags(&["b"]));
     }
 
     #[test]

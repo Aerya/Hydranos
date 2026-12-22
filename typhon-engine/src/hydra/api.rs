@@ -9553,18 +9553,52 @@ struct StoredCategory {
     seed_only: bool,
 }
 
+/// How long the store is let go between two packets of a bulk verb: enough for
+/// whoever waits for it to be served.
+const PACKET_PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// `writes` over all of `hashes`, a packet at a time: one commit each, all of
+/// a packet or none of it, and the store let go between two. One hold for the
+/// whole catalogue (`hashes=all`) kept every other request waiting for it.
+fn in_packets(
+    state: &AppState,
+    hashes: &[String],
+    writes: impl Fn(&crate::store::Store, &[String]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    for (i, packet) in hashes.chunks(crate::selection::BULK_TX).enumerate() {
+        if i > 0 {
+            std::thread::sleep(PACKET_PAUSE);
+        }
+        let store = state.store.lock().unwrap();
+        store.in_one_commit(|store| writes(store, packet))?;
+    }
+    Ok(())
+}
+
+/// Run a bulk verb of the shim away from the threads that serve requests: it
+/// waits for the store and sleeps between its packets.
+async fn bulk_verb(
+    state: &AppState,
+    form: Fields,
+    verb: impl FnOnce(&AppState, &Fields) -> anyhow::Result<()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || verb(&state, &form))
+        .await
+        .map_err(|e| anyhow::anyhow!("the bulk write stopped: {e}"))?
+}
+
 /// Apply a tag change to every torrent named in `hashes`.
 fn retag(state: &AppState, form: &Fields, add: bool) -> anyhow::Result<()> {
     let tags = split_list(form.get("tags").map(String::as_str).unwrap_or(""));
     let hashes = qbit_hashes(state, form);
-    let store = state.store.lock().unwrap();
+    if add {
+        state.store.lock().unwrap().register_tags(&tags)?;
+    }
 
-    store.in_one_commit(|store| {
-        if add {
-            store.register_tags(&tags)?;
-        }
-        for prefix in hashes {
-            let Some(hash) = store.resolve_hash(&prefix) else {
+    in_packets(state, &hashes, |store, packet| {
+        for prefix in packet {
+            let Some(hash) = store.resolve_hash(prefix) else {
                 continue;
             };
             store.edit_tags_each(&hash, |current| {
@@ -9659,21 +9693,28 @@ fn apply_pause_everywhere(state: &AppState, hash: &str, paused: bool) {
 
 fn set_paused(state: &AppState, form: &Fields, paused: bool) -> anyhow::Result<()> {
     let hashes = qbit_hashes(state, form);
-    let resolved: Vec<String> = {
-        let store = state.store.lock().unwrap();
-        let resolved: Vec<String> = hashes
-            .iter()
-            .filter_map(|prefix| store.resolve_hash(prefix))
-            .collect();
-        // One transaction: `hashes=all` is every torrent.
-        store.set_paused_everywhere_batch(&resolved, paused)?;
-        resolved
-    };
-    // Outside the store lock: stopping a torrent touches the engine and the
-    // DHT, and holding the database while doing it would serialise every other
-    // request behind a bulk pause.
-    for hash in resolved {
-        apply_pause_everywhere(state, &hash, paused);
+    // `hashes=all` is every torrent: a packet at a time, one transaction each,
+    // and the engine follows each packet, so what the store says and what the
+    // engine does never part for long.
+    for (i, packet) in hashes.chunks(crate::selection::BULK_TX).enumerate() {
+        if i > 0 {
+            std::thread::sleep(PACKET_PAUSE);
+        }
+        let resolved: Vec<String> = {
+            let store = state.store.lock().unwrap();
+            let resolved: Vec<String> = packet
+                .iter()
+                .filter_map(|prefix| store.resolve_hash(prefix))
+                .collect();
+            store.set_paused_everywhere_batch(&resolved, paused)?;
+            resolved
+        };
+        // Outside the store lock: stopping a torrent touches the engine and
+        // the DHT, and holding the database while doing it would serialise
+        // every other request behind a bulk pause.
+        for hash in resolved {
+            apply_pause_everywhere(state, &hash, paused);
+        }
     }
     Ok(())
 }
