@@ -274,7 +274,7 @@ Bodies: [Workflows](https://github.com/Kheopsian/Hydranos/wiki/Workflows), [Jobs
 | Route | Method | Purpose | Status |
 |---|---|---|---|
 | `/api/drain/{status,history,graduations}` | GET | Volumes, past drains, graduations in progress. | ✓ |
-| `/api/drain/now?volume=` | POST | Drain now. Without `volume`: every volume over its high watermark whose drain is on. | ✓ |
+| `/api/drain/now?volume=` | POST | Drain now. Without `volume`: every volume over its high watermark whose drain is on. 503 when the settings saved for the volume cannot be read (nothing is drained). | ✓ |
 | `/api/drain/policy` | POST | `{"volume","enabled","high_watermark","low_watermark"}` or `{"volume","inherit":true}`; optional `"quota_gb"` (declared capacity in GB of 10^9 bytes, `0` removes it) and `"trim_after_drain"` (bool), each on its own or with either form. | ✓ |
 
 A **quota** is for a volume shared with other data (a seedbox slot): with one, the volume's `used` is what Hydranos torrents wrote there and `free` is the smaller of the quota left and the disk's free space; the drain, the add refusal and the panel all use it. Each volume in `GET /api/drain/status` carries `quota` (bytes, or `null`), `basis` (`"quota"` or `"disk"`: what `total`/`used`/`free`/`used_pct` are measured against) and the disk underneath as `disk_total`, `disk_used`, `disk_free`.

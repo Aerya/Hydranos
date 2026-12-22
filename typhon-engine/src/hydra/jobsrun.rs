@@ -151,13 +151,20 @@ pub struct Leaving {
 ///
 /// Under a quota the volume counts what `engine` holds: a torrent already out
 /// of it is no longer in the figure, nor is one of another engine.
-pub fn leaving(state: &AppState, volume: &crate::volumes::Volume, engine: &str) -> Leaving {
+///
+/// An error when the jobs cannot be read: "nothing is leaving" would have the
+/// drain take that much more.
+pub fn leaving(
+    state: &AppState,
+    volume: &crate::volumes::Volume,
+    engine: &str,
+) -> anyhow::Result<Leaving> {
     let jobs = {
         let store = match state.store.lock() {
             Ok(s) => s,
             Err(e) => e.into_inner(),
         };
-        store.pending_move_jobs().unwrap_or_default()
+        store.pending_move_jobs()?
     };
     let mut out = Leaving::default();
     for job in jobs.into_iter().filter(|j| j.kind == "graduate") {
@@ -186,7 +193,7 @@ pub fn leaving(state: &AppState, volume: &crate::volumes::Volume, engine: &str) 
             out.hashes.insert(job.info_hash);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Record what a queued job will copy, for `reserved_copy_bytes`.

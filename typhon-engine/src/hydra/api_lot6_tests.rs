@@ -1883,3 +1883,25 @@ async fn without_a_volume_the_button_skips_a_volume_kept_out_of_the_drain() {
     let v = press(&s, Some(&format!("volume={}", enc(&mount(&s))))).await;
     assert_eq!(v["deleted"], 1, "{v}");
 }
+
+/// A volume whose saved settings cannot be read is not drained by the button
+/// either, and the answer is an error, not "nothing to do".
+#[tokio::test]
+async fn the_button_refuses_a_volume_whose_settings_cannot_be_read() {
+    let s = st("dnow-unread", FREE_TRACKER);
+    quota_of_one_torrent(&s);
+    let (hash, file) = seed(&s, "race", "rh", "", 100);
+    s.store
+        .lock()
+        .unwrap()
+        .put_meta(&format!("volume_policy:{}", mount(&s)), "{")
+        .unwrap();
+    let resp = drain_now(
+        State(s.state.clone()),
+        RawQuery(Some(format!("volume={}", enc(&mount(&s))))),
+        keyed(KEY),
+    )
+    .await;
+    assert!(file.exists() && in_store(&s, &hash), "nothing is drained");
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+}

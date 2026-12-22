@@ -6361,7 +6361,22 @@ async fn set_volume_policy(
         }
         return Json(serde_json::json!({"status": "ok", "inherited": true, "quota": quota, "trim_after_drain": trim})).into_response();
     }
-    let mut p = crate::volumes::policy_for(&state, &body.volume, &cfg.race_drain);
+    let mut p = match crate::volumes::policy_checked(&state, &body.volume, &cfg.race_drain) {
+        Ok(p) => p,
+        // All of it is replaced: what could not be read does not matter.
+        Err(_)
+            if body.enabled.is_some()
+                && body.high_watermark.is_some()
+                && body.low_watermark.is_some() =>
+        {
+            crate::volumes::Policy::global(&cfg.race_drain)
+        }
+        Err(e) => {
+            return bad_request(&format!(
+                "the policy saved for this volume cannot be read ({e}): send enabled, high_watermark and low_watermark together"
+            ))
+        }
+    };
     if let Some(v) = body.enabled {
         p.enabled = v;
     }
@@ -14289,7 +14304,8 @@ async fn race_dial_limits(
 /// Scoped to one volume through `?volume=`, because that is the whole point of
 /// the panel: pressing the button on the full SSD must not touch the other one.
 /// Without the parameter it passes over every volume that is over its mark,
-/// except those whose drain is turned off.
+/// except those whose drain is turned off. A volume whose saved settings
+/// cannot be read is not drained, named or not.
 async fn drain_now(
     State(state): State<AppState>,
     RawQuery(query): RawQuery,
@@ -14309,12 +14325,17 @@ async fn drain_now(
     let out = tokio::task::spawn_blocking(move || {
         let mut total = crate::workers::DrainOutcome::default();
         let mut touched: Vec<String> = Vec::new();
+        let mut unread: Vec<String> = Vec::new();
         for engine in st.engines.engines().iter() {
             if engine.role != "race" {
                 continue;
             }
             for volume in crate::volumes::discover(&st, &engine.manager, &cfg.race_drain) {
                 if !want.is_empty() && volume.id != want {
+                    continue;
+                }
+                if volume.unread.is_some() {
+                    unread.push(volume.id.clone());
                     continue;
                 }
                 if want.is_empty()
@@ -14330,12 +14351,21 @@ async fn drain_now(
                 touched.push(volume.id.clone());
             }
         }
-        (total, touched)
+        (total, touched, unread)
     })
     .await;
-    let Ok((total, touched)) = out else {
+    let Ok((total, touched, unread)) = out else {
         return bad_request("drain panicked");
     };
+    if touched.is_empty() && !unread.is_empty() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": format!("the drain settings saved for {} cannot be read: nothing was drained", unread.join(", ")),
+            })),
+        )
+            .into_response();
+    }
     if touched.is_empty() {
         return Json(serde_json::json!({"status": "no_volume", "volumes": touched}))
             .into_response();

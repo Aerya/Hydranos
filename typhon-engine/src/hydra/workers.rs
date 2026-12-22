@@ -1545,13 +1545,29 @@ pub fn drain_once(
     cfg: &crate::config::Config,
     engine_id: &str,
 ) -> DrainOutcome {
+    if let Some(why) = &volume.unread {
+        tracing::error!(
+            volume = %volume.id,
+            "race drain skipped: its saved drain settings cannot be read, and the defaults are not what was set: {why}"
+        );
+        return DrainOutcome::default();
+    }
     // Both ends in the same unit. Triggering on allocation and stopping on
     // occupancy would free NOTHING whenever the disk is committed but not yet
     // written -- the drain would fire and return empty-handed.
     let target = volume.total as f64 * volume.policy.low as f64 / 100.0;
     // Less what is already on its way out: a graduation gives its bytes back
     // only once the whole torrent is copied, many passes after it was queued.
-    let leaving = crate::jobsrun::leaving(state, volume, engine_id);
+    let leaving = match crate::jobsrun::leaving(state, volume, engine_id) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(
+                volume = %volume.id,
+                "race drain skipped: the graduations under way cannot be read: {e}"
+            );
+            return DrainOutcome::default();
+        }
+    };
     let wanted = volume.allocated() as f64 - leaving.bytes as f64 - target;
     // The value that fired this pass, taken before anything moves.
     let alloc_pct = volume.alloc_pct();
@@ -5392,6 +5408,101 @@ mod decision_tests {
             1,
             "still only the first pass's line"
         );
+    }
+
+    /// One pass as the timer makes it: every volume of the race engine that is
+    /// over its own mark.
+    fn timer_pass(s: &TestState, mgr: &Arc<TorrentManager>) {
+        let cfg = s.cfg();
+        for v in crate::volumes::discover(&s.state, mgr, &cfg.race_drain) {
+            if v.policy.enabled && v.alloc_pct() >= v.policy.high as f64 {
+                drain_once(&s.state, mgr, &v, &cfg, "race");
+            }
+        }
+    }
+
+    /// Put `value` (an SQL literal) under `key` in the store, whatever it is.
+    fn raw_meta(s: &TestState, key: &str, value: &str) {
+        s.store.lock().unwrap().execute_batch_for_tests(&format!(
+            "UPDATE meta SET value = {value} WHERE key = '{key}'"
+        ));
+    }
+
+    const GLOBAL_DRAIN: &str =
+        "[race_drain]\nenabled = true\nhigh_watermark_pct = 90\nlow_watermark_pct = 1\n";
+
+    /// A volume kept out of the drain stays out of it when its own policy
+    /// cannot be read (a read that fails, a damaged text, a field of another
+    /// type): the global default is not its policy.
+    #[test]
+    fn a_volume_whose_policy_cannot_be_read_is_not_drained() {
+        // A BLOB in a text column is a read that fails, on that row alone.
+        for (i, broken) in ["x'00'", "'{'", "'{\"enabled\":\"no\"}'"]
+            .iter()
+            .enumerate()
+        {
+            let (s, mgr, h, f, mount) =
+                race_drain_setup(&format!("dec-policy-unread-{i}"), GLOBAL_DRAIN, SIZE, 100);
+            let off = crate::volumes::Policy {
+                enabled: false,
+                high: 90,
+                low: 1,
+                inherited: false,
+            };
+            crate::volumes::save_policy(&s.state, &mount, &off).unwrap();
+            timer_pass(&s, &mgr);
+            assert!(f.exists() && in_store(&s, &h), "witness: it is off");
+
+            raw_meta(&s, &format!("volume_policy:{mount}"), broken);
+            timer_pass(&s, &mgr);
+            assert!(
+                f.exists() && in_store(&s, &h) && mgr.all().len() == 1,
+                "{broken}: drained on the global default"
+            );
+
+            // Given back to the default on purpose, it does follow it.
+            crate::volumes::clear_policy(&s.state, &mount).unwrap();
+            timer_pass(&s, &mgr);
+            assert!(mgr.all().is_empty(), "a cleared policy is the default");
+        }
+    }
+
+    /// The same for the quota: without it the percentages would be of the
+    /// whole disk, with everybody's data. The pass is skipped, and said.
+    #[test]
+    fn a_volume_whose_quota_cannot_be_read_is_not_drained_and_it_is_said() {
+        let log = capture();
+        let (s, mgr, h, f, mount) = race_drain_setup("dec-quota-unread", "", SIZE, 1);
+        raw_meta(&s, &format!("volume_quota:{mount}"), "x'00'");
+        let volumes = crate::volumes::discover(&s.state, &mgr, &s.cfg().race_drain);
+        assert_eq!(volumes.len(), 1);
+        let out = drain_once(&s.state, &mgr, &volumes[0], &s.cfg(), "race");
+        assert_eq!((out.deleted, out.graduated, out.stuck), (0, 0, 0));
+        assert!(f.exists() && in_store(&s, &h));
+        let said = lines(&log, "its saved drain settings cannot be read");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("ERROR"), "{said:?}");
+    }
+
+    /// What is already leaving cannot be read: the pass does not take it for
+    /// nothing and delete that much more.
+    #[test]
+    fn a_pass_that_cannot_read_the_graduations_under_way_deletes_nothing() {
+        let s = graduation_state("dec-leaving-unread", "1", "hoard");
+        let mgr = engine_manager(&s, "race");
+        let (moving, _, _) = put(&s, "race", "xg", "ssd", TRACKER, 60);
+        // 10 000 to free, a torrent is 16 384: the graduation covers it.
+        let v = volume_on(&s, NO_SUCH_MOUNT, 100_000, 90_000, 80);
+        let out = drain_once(&s.state, &mgr, &v, &s.cfg(), "race");
+        assert_eq!((out.deleted, out.graduated), (0, 1));
+        let (paid, _, file) = put(&s, "race", "xh", "ssd", TRACKER, 7200);
+
+        s.store.lock().unwrap().execute_batch_for_tests(&format!(
+            "UPDATE jobs SET params = x'00' WHERE info_hash = '{moving}'"
+        ));
+        let out = drain_once(&s.state, &mgr, &v, &s.cfg(), "race");
+        assert_eq!((out.deleted, out.graduated), (0, 0));
+        assert!(file.exists() && in_store(&s, &paid));
     }
 
     #[test]

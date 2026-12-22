@@ -481,3 +481,38 @@ async fn a_seeding_time_without_its_hours_is_refused_and_changes_nothing() {
         assert_eq!(code, StatusCode::BAD_REQUEST, "{body}: {v}");
     }
 }
+
+/// One mark sent for a volume whose saved ones cannot be read: the others are
+/// not filled in from the global default. All three replace what is damaged.
+#[tokio::test]
+async fn one_mark_is_not_saved_over_marks_that_cannot_be_read() {
+    let s = state_from(
+        "policy-volume-unread",
+        &format!(
+            "[daemon]\napi_key = \"{KEY}\"\n[race_drain]\nenabled = true\nhigh_watermark_pct = 90\nlow_watermark_pct = 80\n"
+        ),
+    );
+    let raw = || s.state.store.lock().unwrap().meta_doc("volume_policy:/u");
+    s.state
+        .store
+        .lock()
+        .unwrap()
+        .put_meta("volume_policy:/u", "{")
+        .unwrap();
+    let (code, v) = volume(
+        &s,
+        serde_json::json!({"volume": "/u", "high_watermark": 95}),
+    )
+    .await;
+    assert_eq!(raw().as_deref(), Some("{"), "left as it was: {v}");
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+
+    let (code, v) = volume(
+        &s,
+        serde_json::json!({"volume": "/u", "enabled": false, "high_watermark": 95, "low_watermark": 85}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let p = policy(&s, "/u");
+    assert_eq!((p.enabled, p.high, p.low), (false, 95, 85));
+}
