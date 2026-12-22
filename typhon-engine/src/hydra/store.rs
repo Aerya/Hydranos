@@ -1291,12 +1291,19 @@ impl StoreLock {
     }
 
     /// The read-only connection when there is one, the shared one otherwise.
+    ///
+    /// Always `Ok`, as `lock`: a request that panics while it reads must not
+    /// make every later reader panic.
     #[track_caller]
     pub fn read(&self) -> std::sync::LockResult<StoreGuard<'_>> {
         let at = std::panic::Location::caller();
-        match &self.reader {
+        let taken = match &self.reader {
             Some(reader) => Self::take(reader, &self.reader_hold, at),
             None => Self::take(&self.inner, &self.inner_hold, at),
+        };
+        match taken {
+            Err(poisoned) => Ok(poisoned.into_inner()),
+            ok => ok,
         }
     }
 
@@ -6558,6 +6565,21 @@ mod tests {
         // The health probe still says the lock was poisoned.
         drop(g);
         assert!(matches!(lock.probe(), Probe::Error(_)));
+    }
+
+    /// The same of a thread that panics while it reads: the next reader is
+    /// answered, not made to panic in turn.
+    #[test]
+    fn a_panic_while_reading_does_not_shut_the_readers_out() {
+        let lock = std::sync::Arc::new(StoreLock::new(Store::open_in_memory().unwrap()));
+        let l = lock.clone();
+        let died = std::thread::spawn(move || {
+            let _g = l.read().unwrap();
+            panic!("a request died reading the store");
+        })
+        .join();
+        assert!(died.is_err());
+        assert!(lock.read().is_ok(), "read refuses everyone after a panic");
     }
     use super::*;
 
