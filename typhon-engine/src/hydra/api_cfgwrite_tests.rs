@@ -281,3 +281,76 @@ async fn a_mistyped_engine_key_is_refused_and_named() {
     .await;
     assert_eq!(r.status(), StatusCode::OK, "{}", body_json(r).await);
 }
+
+/// The reset keeps what protects the operator, and names what it drops.
+#[tokio::test]
+async fn a_settings_reset_keeps_the_protections_and_names_the_rest() {
+    let s = state_from(
+        "cfgw-reset-protections",
+        &format!(
+            "announce_cleartext_passkey = \"refuse\"\n\
+             [daemon]\napi_key = \"{KEY}\"\ntls_cert = \"/tls/cert.pem\"\n\
+             tls_key = \"/tls/key.pem\"\ndns_no_host_fallback = true\n\
+             private_files = true\nexit_probe = false\n\
+             allowed_hosts = [\"hydra.lan\"]\n\
+             [race]\nlisten_port = 26991\ntrusted_proxies = [\"192.0.2.1\"]\n\
+             [hoard]\ntrusted_proxies = []\n\
+             [announce_passkeys]\n\"t.example\" = \"SECRETVALUE\"\n\
+             [[engine]]\nname = \"vpn7\"\nrole = \"race\"\n"
+        ),
+    );
+    let r = post_settings_reset(State(s.state.clone()), RawQuery(None), keyed(KEY)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let answer = body_json(r).await;
+    let text = std::fs::read_to_string(&s.config_path).unwrap();
+    let c = Config::load(&s.config_path).expect("loads");
+    assert_eq!(c.announce_cleartext_passkey, "refuse", "{text}");
+    assert!(c.daemon.tls_enabled(), "https stays on");
+    assert_eq!(c.daemon.tls_cert, "/tls/cert.pem");
+    assert!(c.daemon.dns_no_host_fallback);
+    assert!(c.daemon.private_files);
+    assert_eq!(c.daemon.exit_probe, Some(false));
+    assert_eq!(c.daemon.allowed_hosts, ["hydra.lan"]);
+    assert_eq!(c.race.trusted_proxies, Some(vec!["192.0.2.1".to_string()]));
+    assert_eq!(c.hoard.trusted_proxies, Some(vec![]));
+    let names = |k: &str| -> Vec<String> {
+        answer[k]
+            .as_array()
+            .unwrap_or_else(|| panic!("no {k}: {answer}"))
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    };
+    for k in [
+        "daemon.tls_cert",
+        "daemon.tls_key",
+        "announce_cleartext_passkey",
+        "race.trusted_proxies",
+    ] {
+        assert!(names("preserved").contains(&k.to_string()), "{k}: {answer}");
+    }
+    assert_eq!(
+        names("reset"),
+        ["announce_passkeys", "engine", "race.listen_port"],
+        "{answer}"
+    );
+    assert!(!answer.to_string().contains("SECRETVALUE"), "{answer}");
+}
+
+/// Half a TLS pair, or a list the start refuses, is not carried over: the
+/// file a reset writes always loads.
+#[tokio::test]
+async fn a_settings_reset_writes_a_file_that_loads() {
+    let s = state_from(
+        "cfgw-reset-loads",
+        &format!(
+            "[daemon]\napi_key = \"{KEY}\"\ntls_cert = \"/tls/cert.pem\"\n\
+             [race]\ntrusted_proxies = [\"proxy\"]\n"
+        ),
+    );
+    let r = post_settings_reset(State(s.state.clone()), RawQuery(None), keyed(KEY)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let c = Config::load(&s.config_path).expect("loads");
+    assert_eq!(c.daemon.tls_cert, "");
+    assert_eq!(c.race.trusted_proxies, None);
+}

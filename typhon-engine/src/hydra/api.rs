@@ -16730,6 +16730,58 @@ const RESET_PRESERVED: &[(&str, &str)] = &[
     ("daemon", "data_dir"),
 ];
 
+/// A setting that protects the operator, carried across a reset when it is
+/// set to the value that protects: losing it opens something, and only at the
+/// next start. A value the start would refuse is not carried.
+type Protects = fn(&toml::Value) -> bool;
+const RESET_PROTECTIONS: &[(&str, &str, Protects)] = &[
+    ("", "announce_cleartext_passkey", |v| {
+        v.as_str() == Some("refuse")
+    }),
+    ("daemon", "dns_no_host_fallback", |v| {
+        v.as_bool() == Some(true)
+    }),
+    ("daemon", "private_files", |v| v.as_bool() == Some(true)),
+    ("daemon", "exit_probe", |v| v.as_bool() == Some(false)),
+    ("daemon", "allowed_hosts", |_| true),
+    ("race", "trusted_proxies", |_| true),
+    ("hoard", "trusted_proxies", |_| true),
+];
+
+/// `doc` with these keys of `section` set ("" is the top of the file), if the
+/// daemon would start on the result.
+fn with_kept_keys(doc: &str, section: &str, kv: &[(String, String)]) -> Option<String> {
+    let next = if section.is_empty() {
+        let lines: String = kv.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
+        format!("{lines}\n{doc}")
+    } else {
+        crate::tomledit::set_toml_table(doc, section, kv).ok()?
+    };
+    let cfg = toml::from_str::<Config>(&next).ok()?;
+    cfg.check().ok().map(|()| next)
+}
+
+/// What `before` sets that `after` does not say the same of, by name: the keys
+/// of a section the template has too, any other table by its own name (its
+/// keys are tracker hosts). Never a value.
+fn settings_not_kept(before: &toml::Value, after: &toml::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, value) in before.as_table().into_iter().flatten() {
+        let now = after.get(name);
+        match (value.as_table(), now.and_then(|n| n.as_table())) {
+            (Some(was), Some(now)) => out.extend(
+                was.iter()
+                    .filter(|(k, v)| now.get(*k) != Some(*v))
+                    .map(|(k, _)| format!("{name}.{k}")),
+            ),
+            _ if now != Some(value) => out.push(name.clone()),
+            _ => {}
+        }
+    }
+    out.sort();
+    out
+}
+
 /// Reset the configuration to the shipped template.
 ///
 /// The current file is backed up first, under a name carrying the instant, so
@@ -16825,6 +16877,36 @@ async fn post_settings_reset(
         }
     }
 
+    let tls: Vec<(String, String)> = ["tls_cert", "tls_key"]
+        .iter()
+        .filter_map(|k| {
+            let v = live.get("daemon")?.get(k)?.as_str()?;
+            (!v.trim().is_empty()).then(|| (k.to_string(), crate::tomledit::quote_toml_key(v)))
+        })
+        .collect();
+    // Both or neither: one alone stops the start.
+    if tls.len() == 2 {
+        if let Some(next) = with_kept_keys(&doc, "daemon", &tls) {
+            doc = next;
+            kept.extend(tls.iter().map(|(k, _)| format!("daemon.{k}")));
+        }
+    }
+    for (section, key, protects) in RESET_PROTECTIONS {
+        let value = if section.is_empty() {
+            live.get(key)
+        } else {
+            live.get(section).and_then(|s| s.get(key))
+        };
+        let Some(value) = value.filter(|v| protects(v)) else {
+            continue;
+        };
+        let kv = [(key.to_string(), value.to_string())];
+        if let Some(next) = with_kept_keys(&doc, section, &kv) {
+            doc = next;
+            kept.push(format!("{section}.{key}").trim_start_matches('.').into());
+        }
+    }
+
     // An armed kill switch stays armed. The template is direct mode, where
     // the switch is deduced off, so the reset would otherwise open the way out
     // of the daemon's own requests the moment it is applied. Written
@@ -16868,7 +16950,16 @@ async fn post_settings_reset(
     }
     drop(writer);
 
-    let mut answer = serde_json::json!({"backup": backup, "preserved": kept, "status": "ok"});
+    // Everything else went back to the template: named, so that nothing the
+    // operator relied on goes without a word.
+    let written: toml::Value =
+        toml::from_str(&doc).unwrap_or(toml::Value::Table(Default::default()));
+    let mut answer = serde_json::json!({
+        "backup": backup,
+        "preserved": kept,
+        "reset": settings_not_kept(&live, &written),
+        "status": "ok",
+    });
     if was_armed {
         answer["note"] = serde_json::json!(
             "The kill switch was armed and stays armed ([daemon] kill_switch = true): the engines and the daemon's own requests stay off the network until the network mode is set again."
