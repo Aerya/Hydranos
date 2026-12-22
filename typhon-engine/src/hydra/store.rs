@@ -1885,6 +1885,22 @@ impl Store {
         Ok(())
     }
 
+    /// The spellings one folder has in `save_path`: with no separator at the
+    /// end, and with one. A row keeps the path as it was typed (a category
+    /// folder set to `/x/tv/`), and the lookups compare text: asked under both,
+    /// it is found whichever way it was stored, with nothing to migrate.
+    fn folder_spellings(path: &str, sep: char) -> [String; 3] {
+        let ends = |c: char| c == sep || c == '/';
+        let bare = match path.trim_end_matches(ends) {
+            "" => path,
+            b => b,
+        };
+        if bare.ends_with(ends) {
+            return [bare.to_string(), bare.to_string(), bare.to_string()];
+        }
+        [bare.to_string(), format!("{bare}{sep}"), format!("{bare}/")]
+    }
+
     /// (info_hash, session) of every row whose `save_path` is one of
     /// `exact`, or lies under `root` (a path starting with `root` and the
     /// separator). Compared without case, through `idx_torrents_save_path`.
@@ -1899,10 +1915,11 @@ impl Store {
         let mut out: Vec<(String, String)> = Vec::new();
         {
             let mut q = self.conn.prepare_cached(
-                "SELECT info_hash, session FROM torrents WHERE save_path = ?1 COLLATE NOCASE",
+                "SELECT info_hash, session FROM torrents
+                 WHERE save_path COLLATE NOCASE IN (?1, ?2, ?3)",
             )?;
             for p in exact {
-                let rows = q.query_map([p], |r| {
+                let rows = q.query_map(Self::folder_spellings(p, sep), |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })?;
                 for r in rows {
@@ -1912,6 +1929,7 @@ impl Store {
         }
         // Everything under `root`: from `root/` up to, not including, the
         // character after the separator.
+        let [root, ..] = Self::folder_spellings(root, sep);
         let lo = format!("{root}{sep}");
         let hi = format!("{root}{}", char::from_u32(sep as u32 + 1).unwrap_or(sep));
         let mut q = self.conn.prepare_cached(
@@ -2075,7 +2093,8 @@ impl Store {
         ROWS_BY_SAVE_PATH_CALLS.with(|c| c.set(c.get() + 1));
         let mut out: Vec<(String, String)> = Vec::new();
         let mut all = self.conn.prepare_cached(
-            "SELECT info_hash, session FROM torrents WHERE save_path = ?1 COLLATE NOCASE",
+            "SELECT info_hash, session FROM torrents
+             WHERE save_path COLLATE NOCASE IN (?1, ?2, ?3)",
         )?;
         // CROSS JOIN pins the order: the entry first (few rows), then the
         // torrent by its key. Left to itself the planner may start from the
@@ -2084,12 +2103,13 @@ impl Store {
             "SELECT t.info_hash, t.session
                FROM claim_top c CROSS JOIN torrents t
                  ON t.info_hash = c.info_hash AND t.session = c.session
-              WHERE c.top = ?1 AND t.save_path = ?2 COLLATE NOCASE",
+              WHERE c.top = ?1 AND t.save_path COLLATE NOCASE IN (?2, ?3, ?4)",
         )?;
         for (path, tops) in exact {
+            let [bare, ended, slashed] = Self::folder_spellings(path, sep);
             match tops {
                 None => {
-                    for r in all.query_map([path], |r| {
+                    for r in all.query_map([&bare, &ended, &slashed], |r| {
                         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                     })? {
                         out.push(r?);
@@ -2103,7 +2123,7 @@ impl Store {
                         .map(|t| Self::claim_key(t))
                         .chain(std::iter::once(String::new()));
                     for top in keys {
-                        for r in narrow.query_map([top.as_str(), path.as_str()], |r| {
+                        for r in narrow.query_map([&top, &bare, &ended, &slashed], |r| {
                             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                         })? {
                             out.push(r?);
@@ -2112,6 +2132,7 @@ impl Store {
                 }
             }
         }
+        let [root, ..] = Self::folder_spellings(root, sep);
         let lo = format!("{root}{sep}");
         let hi = format!("{root}{}", char::from_u32(sep as u32 + 1).unwrap_or(sep));
         let mut q = self.conn.prepare_cached(

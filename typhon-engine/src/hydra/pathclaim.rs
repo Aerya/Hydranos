@@ -6108,6 +6108,103 @@ mod tests {
         assert!(rows() - before <= 4, "{} rows", rows() - before);
     }
 
+    /// The files of `hash` other torrents read, as a delete asks it.
+    fn spared(s: &crate::api::testing::TestState, hash: &str) -> HashSet<PathBuf> {
+        crate::jobsrun::files_read_by_others(&s.state, &held(s, hash))
+    }
+
+    /// The claim index as it is before the boot pass has run.
+    fn unindex(s: &crate::api::testing::TestState) {
+        let store = s.state.store.lock().unwrap();
+        store
+            .conn_for_test("DELETE FROM claim_top; DELETE FROM meta WHERE key = 'claim_top_ready'");
+        store.forget_claim_ready_for_test();
+        assert!(!store.claim_index_ready());
+    }
+
+    /// A save path stored with a trailing separator (a category folder typed
+    /// so) is the same folder: two torrents there see each other, and so does
+    /// one saved without it, with the claim index and before it is built.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_path_with_a_trailing_separator_is_the_same_folder() {
+        for indexed in [true, false] {
+            let s = crate::api::testing::state(&format!("pathclaim-trailing-{indexed}"));
+            let tv = s.dir.join("tv");
+            std::fs::create_dir_all(&tv).unwrap();
+            std::fs::write(tv.join("e.mkv"), [5u8; 100]).unwrap();
+            let slashed = PathBuf::from(format!("{}/", tv.to_string_lossy()));
+            let a = add(
+                &s,
+                &single_over("e.mkv", &[5u8; 100], "a"),
+                &slashed,
+                true,
+                true,
+            )
+            .unwrap();
+            let b = add(
+                &s,
+                &single_over("e.mkv", &[5u8; 100], "b"),
+                &slashed,
+                true,
+                true,
+            )
+            .unwrap();
+            let c = add(&s, &single_over("e.mkv", &[5u8; 100], "c"), &tv, true, true).unwrap();
+            {
+                let store = s.state.store.lock().unwrap();
+                let row = store.facts_for_session("hoard").unwrap()[&a]
+                    .save_path
+                    .clone();
+                assert!(row.ends_with('/'), "stored as typed: {row}");
+                assert!(store.claim_index_ready());
+            }
+            if !indexed {
+                unindex(&s);
+            }
+            let sessions = ["hoard".to_string()];
+            let file = tv.join("e.mkv");
+            assert!(
+                !spared(&s, &c).is_empty(),
+                "c does not see a and b ({indexed})"
+            );
+            crate::api::remove_one_torrent(&s.state, &c, &sessions, "", true).unwrap();
+            assert!(file.exists(), "a and b still read it ({indexed})");
+            assert!(!spared(&s, &a).is_empty(), "a does not see b ({indexed})");
+            crate::api::remove_one_torrent(&s.state, &a, &sessions, "", true).unwrap();
+            assert!(file.exists(), "b still reads it ({indexed})");
+            crate::api::remove_one_torrent(&s.state, &b, &sessions, "", true).unwrap();
+            assert!(!file.exists(), "nobody reads it any more ({indexed})");
+        }
+    }
+
+    /// The same at the add: another torrent of that name and other bytes gets
+    /// a folder of its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_add_sees_a_torrent_saved_with_a_trailing_separator() {
+        let s = crate::api::testing::state("pathclaim-trailing-add");
+        let tv = s.dir.join("tv");
+        std::fs::create_dir_all(&tv).unwrap();
+        std::fs::write(tv.join("e.mkv"), [5u8; 100]).unwrap();
+        let slashed = PathBuf::from(format!("{}/", tv.to_string_lossy()));
+        add(
+            &s,
+            &single_over("e.mkv", &[5u8; 100], "a"),
+            &slashed,
+            true,
+            true,
+        )
+        .unwrap();
+        let b = add(
+            &s,
+            &single_over("e.mkv", &[6u8; 200], "b"),
+            &slashed,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_ne!(engine_save_path(&s, &b), tv, "not isolated");
+    }
+
     /// A torrent moved to another engine, as a move job does it (the engine,
     /// then the store row), is still found by the narrowed lookup.
     #[tokio::test(flavor = "multi_thread")]
