@@ -7862,6 +7862,9 @@ async fn get_qbit_import_events(
     };
     let stream = async_stream::stream! {
         loop {
+            if !stream_stands(&state, &headers, &query) {
+                break;
+            }
             // Read `finished` BEFORE the snapshot: the last frame sent must
             // carry the final counts, never a "finished" over stale ones.
             let finished = !progress.running();
@@ -8121,6 +8124,14 @@ async fn get_logs(
     .into_response()
 }
 
+/// Whether a stream may go on: the daemon is not stopping, and the session or
+/// the key that opened it still stands. A new password, a new key or a logout
+/// closes the streams already open, not only the requests that follow. An open
+/// stream counts as a use of its session, like the requests of a page do.
+fn stream_stands(state: &AppState, headers: &HeaderMap, query: &str) -> bool {
+    !crate::shutdown::stopping() && authorised(state, headers, query)
+}
+
 /// The Logs tab's live feed, and the generic event stream.
 ///
 /// 3.x opens with a `: connected` comment and then pushes the same payload
@@ -8219,6 +8230,9 @@ async fn stream_events(
                 continue;
             }
             for (i, slice) in torrents.chunks(CHUNK).enumerate() {
+                if !stream_stands(&state, &headers, &query) {
+                    return;
+                }
                 let batch: Vec<serde_json::Value> = slice
                     .iter()
                     .map(typhon_engine::rpc::dispatch::torrent_to_json)
@@ -8437,6 +8451,10 @@ async fn stream_events(
                 Some(update) = rx.recv() => update,
                 else => break,
             };
+            // After the wait: the credentials may have changed during it.
+            if !stream_stands(&state, &headers, &query) {
+                break;
+            }
             let is_status =
                 payload.get("event").and_then(|v| v.as_str()) == Some("status_snapshot");
             yield Ok::<_, std::convert::Infallible>(
@@ -8540,7 +8558,7 @@ async fn stream_logs(
         loop {
             // Ends on its own when the daemon stops, so the bounded drain in
             // main is not spent waiting for a tab that is still open.
-            if crate::shutdown::stopping() {
+            if !stream_stands(&state, &headers, &query) {
                 break;
             }
             // Read BEFORE the query: lines that do not match still move the
