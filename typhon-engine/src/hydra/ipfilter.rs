@@ -22,7 +22,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
-use typhon_engine::ipfilter::IpFilter;
+use typhon_engine::ipfilter::{IpFilter, ParseStats};
 
 use crate::api::AppState;
 
@@ -259,6 +259,22 @@ fn allowed_local(state: &AppState, path: &str) -> Result<String, String> {
         .ok_or_else(|| UNREADABLE.to_string())
 }
 
+/// A list's ranges from its bytes. `remote`: what a server answered.
+///
+/// A text with no range in it is not a list: an "expired subscription" page,
+/// a captive portal, an empty answer. Taking it would open the filter. A list
+/// whose entries all allow is one, and so is a file on this node its owner
+/// emptied.
+fn read_list(bytes: Vec<u8>, remote: bool) -> Result<(IpFilter, ParseStats), String> {
+    let text = decompress(bytes)?;
+    let (list, st) = IpFilter::parse(&text);
+    let nothing = st.ranges == 0 && st.allowed == 0 && (remote || st.unreadable > 0);
+    if nothing || text.trim_start().starts_with('<') {
+        return Err("no address range in it: not a block list".into());
+    }
+    Ok((list, st))
+}
+
 /// Load every source again, keeping the last good copy of any that fails.
 pub async fn reload(state: &AppState) {
     let s = settings(state);
@@ -280,11 +296,12 @@ pub async fn reload(state: &AppState) {
                 Err(e) => Err(e),
             };
             let parsed = match fetched {
-                Ok(bytes) => tokio::task::spawn_blocking(move || {
-                    decompress(bytes).map(|text| IpFilter::parse(&text))
-                })
-                .await
-                .unwrap_or_else(|e| Err(e.to_string())),
+                Ok(bytes) => {
+                    let remote = is_url(&src);
+                    tokio::task::spawn_blocking(move || read_list(bytes, remote))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                }
                 Err(e) => Err(e),
             };
             match parsed {
@@ -599,9 +616,9 @@ mod tests {
 
     const KEY: &str = "0123456789abcdef0123456789abcdef";
     /// The filter is one per process: these tests take turns.
-    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(super) static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    fn st(tag: &str) -> TestState {
+    pub(super) fn st(tag: &str) -> TestState {
         st_with(tag, "").0
     }
 
@@ -620,7 +637,7 @@ mod tests {
     }
 
     /// The folder meant for list files.
-    fn lists(s: &TestState) -> std::path::PathBuf {
+    pub(super) fn lists(s: &TestState) -> std::path::PathBuf {
         s.state.boot_roots.data_dir.join("ipfilter")
     }
 
@@ -628,7 +645,7 @@ mod tests {
         s.parse().unwrap()
     }
 
-    async fn put(s: &TestState, body: serde_json::Value) -> Response {
+    pub(super) async fn put(s: &TestState, body: serde_json::Value) -> Response {
         put_settings(
             State(s.state.clone()),
             RawQuery(None),
@@ -914,5 +931,116 @@ mod bounds {
             "270 MiB of output must be refused, got {:?}",
             r.map(|s| s.len())
         );
+    }
+}
+
+/// What a source's server answers, and what the filter then holds.
+#[cfg(test)]
+mod source_tests {
+    use super::tests::{lists, put, st, SERIAL};
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+
+    fn blocked(s: &str) -> bool {
+        typhon_engine::ipfilter::blocked(s.parse().unwrap())
+    }
+
+    /// A server on `ip` whose answer the test changes.
+    struct Server {
+        port: u16,
+        reply: Arc<Mutex<String>>,
+    }
+
+    impl Server {
+        fn start(ip: &str, reply: String) -> Server {
+            let l = std::net::TcpListener::bind((ip, 0)).unwrap();
+            let port = l.local_addr().unwrap().port();
+            let reply = Arc::new(Mutex::new(reply));
+            let r = reply.clone();
+            std::thread::spawn(move || {
+                while let Ok((mut sock, _)) = l.accept() {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let text = r.lock().unwrap().clone();
+                    let _ = sock.write_all(text.as_bytes());
+                }
+            });
+            Server { port, reply }
+        }
+        fn answer(&self, reply: String) {
+            *self.reply.lock().unwrap() = reply;
+        }
+        fn url(&self) -> String {
+            format!("http://127.0.0.1:{}/list.p2p", self.port)
+        }
+    }
+
+    fn ok(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    async fn off(s: &crate::api::testing::TestState) {
+        put(s, serde_json::json!({"enabled": false, "sources": []})).await;
+    }
+
+    /// An answer that holds no range is not a list: the last copy stays.
+    #[tokio::test]
+    async fn an_answer_without_a_range_keeps_the_last_copy() {
+        let _one = SERIAL.lock().await;
+        let s = st("ipf-norange");
+        let srv = Server::start("127.0.0.1", ok("x:198.51.100.0-198.51.100.9\n"));
+        put(
+            &s,
+            serde_json::json!({"enabled": true, "sources": [srv.url()]}),
+        )
+        .await;
+        assert!(blocked("198.51.100.4"), "loaded");
+        for body in ["<html>subscription expired</html>", "", "# nothing here\n"] {
+            srv.answer(ok(body));
+            reload(&s.state).await;
+            assert!(blocked("198.51.100.4"), "{body:?} opened the filter");
+            let v = status_json(&s.state);
+            let e = v["sources"][0]["error"].as_str().unwrap();
+            assert!(e.contains("kept the last copy"), "{body:?}: {v}");
+            assert_eq!(v["sources"][0]["ranges"], 1, "{body:?}: {v}");
+        }
+        off(&s).await;
+    }
+
+    /// A list file on this node that its owner emptied, or one whose entries
+    /// all allow, blocks nothing and is no error; a file of another kind is.
+    #[tokio::test]
+    async fn an_emptied_local_list_is_accepted_and_another_file_is_not() {
+        let _one = SERIAL.lock().await;
+        let s = st("ipf-localempty");
+        let f = lists(&s).join("own.txt");
+        std::fs::write(&f, "198.51.100.21\n").unwrap();
+        put(&s, serde_json::json!({"enabled": true, "sources": [f]})).await;
+        assert!(blocked("198.51.100.21"));
+        for text in [
+            "# none for now\n",
+            "198.51.100.21 - 198.51.100.21 , 200 , ok\n",
+        ] {
+            std::fs::write(&f, text).unwrap();
+            reload(&s.state).await;
+            assert!(!blocked("198.51.100.21"), "{text:?}");
+            assert_eq!(status_json(&s.state)["sources"][0]["error"], "", "{text:?}");
+        }
+        std::fs::write(&f, "198.51.100.21\n").unwrap();
+        reload(&s.state).await;
+        std::fs::write(&f, "not a list\n").unwrap();
+        reload(&s.state).await;
+        assert!(blocked("198.51.100.21"), "a page is not an emptied list");
+        off(&s).await;
     }
 }
