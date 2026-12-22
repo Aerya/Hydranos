@@ -1812,3 +1812,74 @@ fn the_tls_settings_are_read_from_the_daemon_section() {
     .unwrap();
     assert!(exposure_warning(&tls).is_none());
 }
+
+/// A session cookie does not set the key under another spelling of its name:
+/// the editor finds a key quoted or padded, so the refusal reads it the same.
+#[tokio::test]
+async fn a_cookie_does_not_set_the_key_however_its_name_is_written() {
+    for (i, name) in [
+        "\"api_key\"",
+        "'api_key'",
+        " api_key ",
+        "\" api_key \"",
+        "\"'api_key'\"",
+        "\"\"api_key\"\"",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let s = state_from(
+            &format!("cookie-key-name-{i}"),
+            &format!("[daemon]\napi_key = \"{KEY}\"\n"),
+        );
+        let cookie = cookie_of(&s.state);
+        let r = call(
+            &s.state,
+            "10.0.0.7",
+            json_post(
+                "/api/settings",
+                &[("cookie", cookie.as_str())],
+                serde_json::json!({"changes": [{
+                    "section": "daemon", "key": name,
+                    "value": "another-key-0123456789abcdef012345",
+                }]}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            s.state.cfg().daemon.api_key,
+            KEY,
+            "the key was replaced by {name:?}"
+        );
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{name:?}");
+    }
+}
+
+/// The same with the key written as a dotted name at the top of the file, and
+/// for the account: what counts is what the edited file would say.
+#[tokio::test]
+async fn a_cookie_does_not_set_a_credential_written_as_a_dotted_key() {
+    let s = state_from(
+        "cookie-key-dotted",
+        &format!("daemon.api_key = \"{KEY}\"\nauth.username = \"admin\"\n"),
+    );
+    let cookie = cookie_of(&s.state);
+    for (key, value) in [
+        ("daemon.api_key", "another-key-0123456789abcdef012345"),
+        ("auth.username", "someone"),
+    ] {
+        let r = call(
+            &s.state,
+            "10.0.0.7",
+            json_post(
+                "/api/settings",
+                &[("cookie", cookie.as_str())],
+                serde_json::json!({"changes": [{"section": "", "key": key, "value": value}]}),
+            ),
+        )
+        .await;
+        assert_eq!(s.state.cfg().daemon.api_key, KEY);
+        assert_eq!(s.state.cfg().auth.username, "admin");
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{key}");
+    }
+}

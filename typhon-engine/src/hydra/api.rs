@@ -12746,6 +12746,14 @@ struct SettingsBody {
     changes: Vec<SettingChange>,
 }
 
+/// What the text of a config sets as credentials: the API key, and the account.
+/// `None` when it is not TOML.
+fn credentials_in(doc: &str) -> Option<(Option<toml::Value>, Option<toml::Value>)> {
+    let t = toml::from_str::<toml::Value>(doc).ok()?;
+    let key = t.get("daemon").and_then(|d| d.get("api_key")).cloned();
+    Some((key, t.get("auth").cloned()))
+}
+
 /// Apply a batch of edits to default.toml.
 ///
 /// Every change goes through set_toml_value, which REFUSES a key that is not
@@ -12762,7 +12770,7 @@ async fn post_settings(
     let cfg = state.cfg();
     let _ = cfg;
 
-    let Ok(req) = serde_json::from_str::<SettingsBody>(&body) else {
+    let Ok(mut req) = serde_json::from_str::<SettingsBody>(&body) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "invalid body"})),
@@ -12777,10 +12785,24 @@ async fn post_settings(
             .into_response();
     }
 
+    // One spelling of a key from here on: the editor finds a key whether it is
+    // quoted or not, so every check by name below has to see the bare one.
+    for c in &mut req.changes {
+        c.key = crate::tomledit::bare_key(&c.key);
+    }
+
     // The credentials are the key's to change. A session cookie reads the
     // settings and edits the rest of them, but sets neither the control-plane
     // key nor the login: that takes the key, or the password route.
-    if !key_authorised(&state, &headers, &query)
+    let by_key = key_authorised(&state, &headers, &query);
+    let credentials_refused = || {
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "credentials are changed with the API key"})),
+        )
+            .into_response()
+    };
+    if !by_key
         && req.changes.iter().any(|c| {
             !is_kept_secret(&c.key, &c.value)
                 && ((c.section == "daemon" && c.key == "api_key")
@@ -12788,11 +12810,7 @@ async fn post_settings(
                     || c.section.starts_with("auth."))
         })
     {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error": "credentials are changed with the API key"})),
-        )
-            .into_response();
+        return credentials_refused();
     }
 
     let writer = crate::cfgfile::lock();
@@ -12807,6 +12825,7 @@ async fn post_settings(
     let unreadable_before = toml::from_str::<Config>(&doc)
         .map(|c| c.unreadable_engine_keys())
         .unwrap_or_default();
+    let before = credentials_in(&doc);
 
     for change in &req.changes {
         if is_kept_secret(&change.key, &change.value)
@@ -12888,6 +12907,12 @@ async fn post_settings(
                     .into_response()
             }
         }
+    }
+
+    // The same refusal on the result: a file may spell a key in ways the names
+    // above do not (`daemon.api_key = ...` at its top).
+    if !by_key && credentials_in(&doc).is_some_and(|after| Some(after) != before) {
+        return credentials_refused();
     }
 
     // Never commit a config that no longer parses: the next restart would fail
