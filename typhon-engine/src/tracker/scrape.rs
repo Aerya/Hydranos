@@ -46,13 +46,28 @@ pub fn scrape_url(announce: &str) -> Option<String> {
     ))
 }
 
-/// Scrape an HTTP tracker for up to `BATCH` torrents.
+/// [`http_scrape_in`] from whichever family the system picks.
 pub async fn http_scrape_on(
     scrape_url: &str,
     hashes: &[InfoHash],
     user_agent: &str,
     device: &str,
     proxy: &str,
+) -> Result<Vec<ScrapeEntry>, String> {
+    let any = super::http::IpMode::Auto;
+    http_scrape_in(scrape_url, hashes, user_agent, device, proxy, any).await
+}
+
+/// Scrape an HTTP tracker for up to `BATCH` torrents, from the address family
+/// its announces are pinned to (`mode`): the tracker must not see an address
+/// the announces keep from it.
+pub async fn http_scrape_in(
+    scrape_url: &str,
+    hashes: &[InfoHash],
+    user_agent: &str,
+    device: &str,
+    proxy: &str,
+    mode: super::http::IpMode,
 ) -> Result<Vec<ScrapeEntry>, String> {
     crate::i2p::validate_tracker_on(scrape_url, proxy)?;
     let mut url = scrape_url.to_string();
@@ -82,7 +97,15 @@ pub async fn http_scrape_on(
         device,
     )?;
     if let Some(px) = super::http::proxy_for(proxy)? {
+        // The tracker sees the proxy's exit: our own family says nothing.
         builder = builder.proxy(px);
+    } else {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        builder = match mode {
+            super::http::IpMode::V4 => builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            super::http::IpMode::V6 => builder.local_address(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+            super::http::IpMode::Auto => builder,
+        };
     }
     let client = builder.build().map_err(|e| format!("http client: {e}"))?;
     // The error names the host, never the URL: it carries the passkey.
