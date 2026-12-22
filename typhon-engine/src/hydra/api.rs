@@ -18497,7 +18497,12 @@ async fn post_network_mode(
     guard!(state, headers, query);
     let cfg = state.cfg();
 
-    let mut parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    // A save confirms the mode (`mode_unconfirmed` below): a body that cannot
+    // be read must not pass for one that changes nothing.
+    let mut parsed = match serde_json::from_str::<serde_json::Value>(&body) {
+        Ok(v) if v.is_object() => v,
+        _ => return bad_request("expected {mode, fields, extra_engines}"),
+    };
     if let Err(e) = interface_pin_allowed(typhon_engine::netpin::DEVICE_PIN_SUPPORTED, &parsed) {
         return bad_request(&e);
     }
@@ -18530,9 +18535,7 @@ async fn post_network_mode(
             m.insert(k.clone(), v.clone());
         }
     }
-    if parsed.is_object() || parsed.is_null() {
-        parsed["fields"] = merged;
-    }
+    parsed["fields"] = merged;
     let race_port = parsed
         .get("fields")
         .and_then(|f| f.get("race_listen_port"))
