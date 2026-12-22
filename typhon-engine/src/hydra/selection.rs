@@ -804,26 +804,56 @@ fn enc(s: &str) -> String {
     out
 }
 
+/// The declared node a label names, as an index in `names`: the longest name
+/// the label starts with, followed by a hyphen.
+fn labelled_node<'a>(names: impl Iterator<Item = &'a str>, agent: &str) -> Option<usize> {
+    names
+        .enumerate()
+        .filter_map(|(i, name)| {
+            let label = node_label(name);
+            (agent.len() > label.len() + 1
+                && agent.starts_with(&label)
+                && agent.as_bytes()[label.len()] == b'-')
+                .then_some((i, label.len()))
+        })
+        .max_by_key(|(_, len)| *len)
+        .map(|(i, _)| i)
+}
+
+/// The `agent` of a row that node `name` sent, `engine` being what the node
+/// calls its engine (`None`: it did not say).
+///
+/// The engine is the node's word, and joined to its name it can read as
+/// another declared node's label: `nas` with an engine `2-hoard` is `nas-2`'s
+/// `hoard`. An action on that row would go to the other node, on its copy of
+/// the same torrent. Such a label starts with a `/`, which no node name may
+/// hold: the row stays listed, and names no node.
+pub(crate) fn remote_label(
+    nodes: &[crate::store::Node],
+    name: &str,
+    engine: Option<&str>,
+) -> String {
+    let label = match engine {
+        Some(e) => format!("{}-{e}", node_label(name)),
+        None => node_label(name),
+    };
+    match labelled_node(nodes.iter().map(|n| n.name.as_str()), &label) {
+        Some(i) if nodes[i].name != name => format!("/{label}"),
+        _ => label,
+    }
+}
+
 /// The node and engine a remote row's `agent` names.
 ///
 /// Matched against the declared node names, longest first: `agent` is
 /// `<node>-<engine>` and either part may itself contain a hyphen. 4.3 split
 /// on the first one, so a node named `nas-2` was looked up as `nas`.
 fn split_remote(state: &AppState, agent: &str) -> Option<(crate::store::Node, String)> {
-    let nodes = state.store.lock().ok()?.nodes().ok()?;
-    nodes
-        .into_iter()
-        .filter(|n| {
-            let label = node_label(&n.name);
-            agent.len() > label.len() + 1
-                && agent.starts_with(&label)
-                && agent.as_bytes()[label.len()] == b'-'
-        })
-        .max_by_key(|n| node_label(&n.name).len())
-        .map(|n| {
-            let engine = agent[node_label(&n.name).len() + 1..].to_string();
-            (n, engine)
-        })
+    let mut nodes = state.store.lock().ok()?.nodes().ok()?;
+    let i = labelled_node(nodes.iter().map(|n| n.name.as_str()), agent)?;
+    let node = nodes.swap_remove(i);
+    let engine = agent[node_label(&node.name).len() + 1..].to_string();
+    Some((node, engine))
 }
 
 /// One remote row's action, sent to the node that holds it, on its own
@@ -4202,5 +4232,81 @@ mod remote_tests {
             assert_eq!((n.name.as_str(), e.as_str()), (name, "hoard"));
         }
         assert_eq!(node_label("nas"), "nas");
+    }
+
+    /// A node says which engine a row is in, never which node: a row whose
+    /// engine name would read as another declared node's reaches neither that
+    /// node nor its copy of the torrent.
+    #[tokio::test]
+    async fn a_row_of_one_node_never_acts_on_another() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hash = "ab".repeat(20);
+        let mut deletes = Vec::new();
+        let s = state_from("remote-crossed", "");
+        for (name, agent) in [("nas", "local-2-hoard"), ("nas-2", "local-hoard")] {
+            let seen = std::sync::Arc::new(AtomicUsize::new(0));
+            deletes.push(seen.clone());
+            let page = json!({
+                "total": 1, "filtered": 1,
+                "rows": [{"info_hash": hash, "agent": agent}],
+                "hashes": [hash], "copies": [{"hash": hash, "agent": agent}],
+            });
+            let app = axum::Router::new()
+                .route(
+                    "/api/hoard/page",
+                    axum::routing::get(move || async move { Json(page) }),
+                )
+                .route(
+                    "/api/torrents/:hash",
+                    axum::routing::delete(move || async move {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"status": "ok"}))
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            s.state
+                .store
+                .lock()
+                .unwrap()
+                .put_node(&crate::store::Node {
+                    name: name.into(),
+                    url,
+                    api_key: "k".into(),
+                    enabled: true,
+                    added_at: 0,
+                    fingerprint: String::new(),
+                })
+                .unwrap();
+        }
+        for (query, list) in [("limit=50", "rows"), ("fields=hash", "copies")] {
+            let page = crate::api::fleet_page(&s.state, "hoard", query).await;
+            let rows = page[list].as_array().unwrap();
+            assert_eq!(rows.len(), 2, "both copies stay listed: {page}");
+            let mut reached = 0;
+            for row in rows {
+                let t = Target {
+                    hash: hash.clone(),
+                    agent: row["agent"].as_str().unwrap().into(),
+                    mode: "hoard".into(),
+                };
+                assert!(!t.is_local(), "{row}");
+                if let Some((n, _)) = split_remote(&s.state, &t.agent) {
+                    assert_eq!(n.name, "nas-2", "{row}");
+                    reached += 1;
+                }
+                let _ = remote_action(&s.state, &t, &Action::Remove { delete_files: true }).await;
+            }
+            assert_eq!(reached, 1, "only nas-2's own row names nas-2: {page}");
+        }
+        assert_eq!(deletes[0].load(Ordering::SeqCst), 0);
+        assert_eq!(
+            deletes[1].load(Ordering::SeqCst),
+            2,
+            "one per list, for its own row"
+        );
     }
 }

@@ -5355,13 +5355,13 @@ pub(crate) async fn fleet_page(
         }
         return serde_json::json!({"total":0,"filtered":0,"rows":[],"hashes":[],"copies":[],"facets":{}});
     }
-    let nodes: Vec<crate::store::Node> = {
+    // Every declared node, for the labels (an action is resolved against all of
+    // them); only the enabled ones are asked.
+    let declared: Vec<crate::store::Node> = {
         let store = state.store.lock().unwrap();
         store.nodes().unwrap_or_default()
-    }
-    .into_iter()
-    .filter(|n| n.enabled)
-    .collect();
+    };
+    let nodes: Vec<&crate::store::Node> = declared.iter().filter(|n| n.enabled).collect();
 
     // `fields=hash` answers the SELECTION universe, not a page, and merging it
     // would mean pulling every matching hash off every node just to hand the
@@ -5448,7 +5448,7 @@ pub(crate) async fn fleet_page(
                     Some(a) => a.strip_prefix("local-").unwrap_or(a),
                     None => engine_id,
                 };
-                let label = format!("{}-{engine}", crate::selection::node_label(&name));
+                let label = crate::selection::remote_label(&declared, &name, Some(engine));
                 copies.push(serde_json::json!({"hash": hash, "agent": label}));
                 hashes.push(serde_json::Value::String(hash));
             }
@@ -5479,6 +5479,7 @@ pub(crate) async fn fleet_page(
     let remote = futures::future::join_all(nodes.iter().map(|n| {
         let (url, key, name) = (n.url.clone(), n.api_key.clone(), n.name.clone());
         let path = format!("api/{engine_id}/page?{windowed}");
+        let declared = &declared;
         async move {
             match crate::nodes::forward(&url, &key, reqwest::Method::GET, &path, Vec::new()).await {
                 Ok((status, body, _)) if status.is_success() => {
@@ -5499,12 +5500,9 @@ pub(crate) async fn fleet_page(
                                 let here =
                                     o.get("agent").and_then(|a| a.as_str()).unwrap_or("local");
                                 let engine = here.strip_prefix("local-").unwrap_or(here);
-                                let node = crate::selection::node_label(&name);
-                                let label = if engine == "local" || engine.is_empty() {
-                                    node
-                                } else {
-                                    format!("{node}-{engine}")
-                                };
+                                let engine =
+                                    (engine != "local" && !engine.is_empty()).then_some(engine);
+                                let label = crate::selection::remote_label(declared, &name, engine);
                                 o.insert("agent".into(), serde_json::Value::String(label));
                             }
                         }
