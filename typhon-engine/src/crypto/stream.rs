@@ -151,10 +151,10 @@ impl AsyncWrite for CryptoStream {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         // Drain the pending_write queue before flushing the inner socket.
-        // Single non-blocking attempt per call — if the kernel buffer is
-        // full we yield Pending and the runtime will wake us when the
-        // underlying socket becomes writable again.
-        if !this.pending_write.is_empty() {
+        // Until it is empty or the transport itself says `Pending`: only that
+        // answer arms a wake-up. A write that took part of the queue arms
+        // none, and returning `Pending` on it left the task asleep.
+        while !this.pending_write.is_empty() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.pending_write) {
                 Poll::Ready(Ok(0)) => {
                     return Poll::Ready(Err(io::Error::new(
@@ -168,14 +168,96 @@ impl AsyncWrite for CryptoStream {
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
             }
-            if !this.pending_write.is_empty() {
-                return Poll::Pending;
-            }
         }
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::peer::message::Message;
+    use crate::wire::codec::BtCodec;
+    use futures::SinkExt;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpSocket, TcpStream};
+
+    /// A loopback TCP pair with small buffers, the sending side first.
+    async fn narrow_pair() -> (TcpStream, TcpStream) {
+        let l = TcpSocket::new_v4().unwrap();
+        l.set_send_buffer_size(4096).unwrap();
+        l.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let l = l.listen(1).unwrap();
+        let c = TcpSocket::new_v4().unwrap();
+        c.set_recv_buffer_size(4096).unwrap();
+        let (c, s) = tokio::join!(c.connect(l.local_addr().unwrap()), l.accept());
+        (s.unwrap().0, c.unwrap())
+    }
+
+    fn encrypted(t: PeerTransport) -> CryptoStream {
+        CryptoStream::new(t, Some(Rc4::new(b"to")), Some(Rc4::new(b"from")))
+    }
+
+    /// Read `want` bytes a little at a time, writing nothing back. Returns the
+    /// stream, so that it is not closed under a writer waiting for its last ack.
+    async fn sip<R: tokio::io::AsyncRead + Unpin>(mut from: R, want: usize) -> R {
+        let (mut got, mut buf) = (0, [0u8; 2048]);
+        while got < want {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let n = from.read(&mut buf).await.unwrap();
+            assert!(n > 0, "closed after {got} of {want} bytes");
+            got += n;
+        }
+        from
+    }
+
+    /// An encrypted block goes out whole to a peer that reads slowly and says
+    /// nothing, although the socket takes it in several writes.
+    #[tokio::test]
+    async fn an_encrypted_block_reaches_a_slow_silent_tcp_reader() {
+        let (s, c) = narrow_pair().await;
+        let mut framed =
+            tokio_util::codec::Framed::new(encrypted(PeerTransport::Tcp(s)), BtCodec::new());
+        let reader = tokio::spawn(sip(c, 4 * (16384 + 13)));
+        let sent = tokio::time::timeout(Duration::from_secs(60), async {
+            for index in 0..4 {
+                let data = vec![7u8; 16384].into();
+                let piece = Message::Piece {
+                    index,
+                    begin: 0,
+                    data,
+                };
+                framed.send(piece).await.unwrap();
+            }
+            let _open = reader.await.unwrap();
+        });
+        assert!(sent.await.is_ok(), "the write was never woken again");
+    }
+
+    /// The same over uTP, for a write larger than its send buffer.
+    #[tokio::test]
+    async fn an_encrypted_write_reaches_a_slow_silent_utp_reader() {
+        let new = || librqbit_utp::UtpSocketUdp::new_udp("127.0.0.1:0".parse().unwrap());
+        let (a, b) = (new().await.unwrap(), new().await.unwrap());
+        let (c, s) = tokio::join!(a.connect(b.bind_addr()), b.accept());
+        // The dialer speaks first, as in the protocol: until then the other
+        // side has not seen the connection through.
+        let (mut c, mut s) = (c.unwrap(), s.unwrap());
+        c.write_all(&[0]).await.unwrap();
+        s.read_exact(&mut [0]).await.unwrap();
+        let mut w = encrypted(PeerTransport::Utp(s));
+        const LEN: usize = 512 * 1024;
+        let reader = tokio::spawn(sip(c, LEN));
+        let sent = tokio::time::timeout(Duration::from_secs(60), async {
+            w.write_all(&vec![7u8; LEN]).await.unwrap();
+            w.flush().await.unwrap();
+            let _open = reader.await.unwrap();
+        });
+        assert!(sent.await.is_ok(), "the write was never woken again");
     }
 }
