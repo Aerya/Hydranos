@@ -45,6 +45,15 @@ const MAX_PIPELINE: usize = 32; // max in-flight requests (was 16; bumped — MA
 /// whatever its peers sent.
 pub const PIECE_STALL_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long a piece taken back from a session for a stall is not given to it
+/// again: long enough for every other session to have asked first (they look
+/// at least once per choke tick, 10 s), short enough to cost little where this
+/// peer is the only one with the piece.
+const STALL_COOLDOWN: Duration = Duration::from_secs(30);
+/// In the endgame a piece can open to one more peer with the clock alone, when
+/// those fetching it crawl: how often "nothing to ask" is looked at again then.
+const ENDGAME_RECHECK: Duration = Duration::from_secs(10);
+
 /// Most pieces one session may hold started at once. An honest peer needs
 /// about `MAX_PIPELINE` blocks in flight, so even single-block pieces fit; a
 /// peer that answers requests with blocks that are refused (a slot freed
@@ -116,6 +125,11 @@ pub struct DownloadState {
     /// is O(pieces) under the torrent's picker mutex, and a peer sets how
     /// often it is asked by how often it sends a message.
     empty_pick_epoch: Option<u64>,
+    /// When that was.
+    empty_pick_at: Instant,
+    /// Pieces taken back from this session for a stall, and until when each is
+    /// left to the others.
+    cooling: Vec<(u32, Instant)>,
     /// The picker's `epoch` when a piece found for this peer could not be
     /// started for want of memory, and that piece's size: not looked for again
     /// until the epoch has moved or a piece of that size may be started.
@@ -146,6 +160,8 @@ impl DownloadState {
             addr_told: false,
             peer_has_any: false,
             empty_pick_epoch: None,
+            empty_pick_at: Instant::now(),
+            cooling: Vec::new(),
             refused_pick: None,
         }
     }
@@ -388,6 +404,8 @@ impl DownloadState {
             .copied()
             .collect();
         self.release(&stalled);
+        let until = now + STALL_COOLDOWN;
+        self.cooling.extend(stalled.into_iter().map(|p| (p, until)));
         cancels
     }
 
@@ -472,6 +490,7 @@ impl DownloadState {
         if !self.is_downloading() {
             return false;
         }
+        self.end_cooldowns();
         let Some(picker) = self.torrent.picker.get() else {
             return false;
         };
@@ -479,11 +498,11 @@ impl DownloadState {
         if self.nothing_to_pick(&p) {
             return false;
         }
-        let found = p
-            .pick_piece_for(&self.peer_bitfield, Some(self.owner))
-            .is_some();
+        let offered = without_cooling(&self.peer_bitfield, &self.cooling);
+        let found = p.pick_piece_for(&offered, Some(self.owner)).is_some();
         if !found {
             self.empty_pick_epoch = Some(p.epoch());
+            self.empty_pick_at = Instant::now();
         }
         found
     }
@@ -494,8 +513,24 @@ impl DownloadState {
     fn nothing_to_pick(&self, picker: &piece_picker::PiecePicker) -> bool {
         !self.peer_has_any
             || (self.empty_pick_epoch == Some(picker.epoch())
-                // This one comes free with the clock, which moves no epoch.
-                && !picker.parole_takeover_for(&self.peer_bitfield, self.owner))
+                // These two come free with the clock, which moves no epoch.
+                && !picker.parole_takeover_for(
+                    &without_cooling(&self.peer_bitfield, &self.cooling),
+                    self.owner,
+                )
+                && (self.empty_pick_at.elapsed() < ENDGAME_RECHECK || picker.has_free_piece()))
+    }
+
+    /// Take back the pieces whose `STALL_COOLDOWN` is over.
+    fn end_cooldowns(&mut self) {
+        if self.cooling.is_empty() {
+            return;
+        }
+        let (now, before) = (Instant::now(), self.cooling.len());
+        self.cooling.retain(|(_, until)| *until > now);
+        if self.cooling.len() != before {
+            self.empty_pick_epoch = None;
+        }
     }
 
     /// Would one more piece of `size` take this session past what it may hold?
@@ -568,6 +603,7 @@ impl DownloadState {
             return Vec::new();
         }
 
+        self.end_cooldowns();
         let picker = match self.torrent.picker.get() {
             Some(p) => p,
             None => return Vec::new(),
@@ -587,6 +623,8 @@ impl DownloadState {
                     continue;
                 }
                 if !admit(req.2) {
+                    // Our own cap makes it wait: its rate says nothing of it.
+                    picker.excuse_fetch(req.0, self.owner);
                     self.pending_block_queue.push_front(req);
                     break;
                 }
@@ -615,12 +653,14 @@ impl DownloadState {
             // of several peers at once, never of the same peer twice. Passing
             // our identity makes it skip what we already hold, so we get
             // another piece, or nothing and the loop ends.
-            let piece = match picker.pick_piece_for(&self.peer_bitfield, Some(self.owner)) {
+            let offered = without_cooling(&self.peer_bitfield, &self.cooling);
+            let piece = match picker.pick_piece_for(&offered, Some(self.owner)) {
                 Some(p) if self.started.contains_key(&p) => {
                     if picker.holds(p, self.owner) {
                         // Not reachable now that the picker skips our own
                         // pieces; never loop on it if it ever is.
                         self.empty_pick_epoch = Some(picker.epoch());
+                        self.empty_pick_at = now;
                         break;
                     }
                     // Our record outlived the reservation: another peer
@@ -632,6 +672,7 @@ impl DownloadState {
                 Some(p) => p,
                 None => {
                     self.empty_pick_epoch = Some(picker.epoch());
+                    self.empty_pick_at = now;
                     break;
                 }
             };
@@ -833,6 +874,20 @@ fn answered(inflight: &mut VecDeque<(u32, u32, u32)>, index: u32, begin: u32) {
     if let Some(i) = inflight.iter().position(|r| r.0 == index && r.1 == begin) {
         inflight.remove(i);
     }
+}
+
+/// What a peer offers, less the pieces in `cooling`.
+fn without_cooling<'a>(
+    offered: &'a [u8],
+    cooling: &[(u32, Instant)],
+) -> std::borrow::Cow<'a, [u8]> {
+    let mut offered = std::borrow::Cow::Borrowed(offered);
+    for &(p, _) in cooling {
+        if piece_picker::peer_has_piece(&offered, p) {
+            offered.to_mut()[p as usize / 8] &= !(1 << (7 - p % 8));
+        }
+    }
+    offered
 }
 
 /// Release reserved pieces however the session ends.
@@ -2329,6 +2384,155 @@ mod release_tests {
         assert!(scans <= 2, "{scans} walks for 1000 messages");
         drop(spent);
         assert!(!a.get_requests().is_empty(), "memory came back");
+    }
+
+    /// The last piece, held by four peers that send none of it: once it is
+    /// taken back from them they are not given it again before others.
+    #[test]
+    fn a_piece_taken_back_for_a_stall_goes_to_another_peer() {
+        let t = torrent(1, 16 * BLOCK_SIZE);
+        let mut held: Vec<_> = (0..4).map(|_| peer(&t)).collect();
+        for a in &mut held {
+            assert!(!a.get_requests().is_empty());
+        }
+        let mut e = peer(&t);
+        assert!(e.get_requests().is_empty(), "four fetchers already");
+        let later = Instant::now() + PIECE_STALL_TIMEOUT + Duration::from_secs(1);
+        for a in &mut held {
+            a.release_stalled(later);
+            a.get_requests();
+        }
+        assert!(!e.get_requests().is_empty(), "the four took it again");
+    }
+
+    /// The same with four peers that send a block of it now and again, which
+    /// is never a stall: they do not count against the limit of fetchers.
+    #[test]
+    fn four_crawling_fetchers_do_not_keep_the_last_piece() {
+        let t = torrent(1, 64 * BLOCK_SIZE);
+        let mut held: Vec<_> = (0..4).map(|_| peer(&t)).collect();
+        for a in &mut held {
+            a.get_requests();
+        }
+        let (rt, picker) = (rt(), t.picker.get().unwrap());
+        for round in 0..5u32 {
+            picker
+                .lock()
+                .unwrap()
+                .age_fetch(0, Duration::from_secs(100));
+            for (n, a) in held.iter_mut().enumerate() {
+                rt.block_on(a.on_piece(0, (round * 4 + n as u32) * BLOCK_SIZE, &block()));
+            }
+        }
+        let mut e = peer(&t);
+        assert_eq!(
+            e.get_requests().len(),
+            MAX_PIPELINE,
+            "a fifth peer is asked for what is missing"
+        );
+        assert!(held.iter().all(|a| holds(&t, 0, a)), "nobody lost it");
+    }
+
+    /// A piece on parole has one fetcher. One that sends a block now and
+    /// again gives way to another peer, which fetches the piece whole.
+    #[test]
+    fn a_crawling_fetcher_does_not_keep_a_piece_on_parole() {
+        let t = torrent(1, 64 * BLOCK_SIZE);
+        let picker = t.picker.get().unwrap();
+        picker.lock().unwrap().put_on_parole(0);
+        let mut a = peer(&t);
+        a.get_requests();
+        let mut b = peer(&t);
+        assert!(b.get_requests().is_empty(), "one fetcher at a time");
+        let rt = rt();
+        for round in 0..5u32 {
+            picker
+                .lock()
+                .unwrap()
+                .age_fetch(0, Duration::from_secs(100));
+            rt.block_on(a.on_piece(0, round * BLOCK_SIZE, &block()));
+        }
+        assert_eq!(b.get_requests().len(), MAX_PIPELINE, "B takes over");
+        assert!(holds(&t, 0, &b) && !holds(&t, 0, &a), "still one fetcher");
+        assert_eq!(in_flight(&t), (1, 0), "nothing kept of what A sent");
+    }
+
+    /// Where every peer is slow, each in turn is given longer than the last on a
+    /// piece on parole, so that one of them finishes it.
+    #[test]
+    fn slow_fetchers_of_a_piece_on_parole_get_longer_each_time() {
+        let t = torrent(1, 64 * BLOCK_SIZE);
+        let picker = t.picker.get().unwrap();
+        picker.lock().unwrap().put_on_parole(0);
+        let mut turn = peer(&t);
+        turn.get_requests();
+        for grace in [120, 240, 480] {
+            rt().block_on(turn.on_piece(0, 0, &block()));
+            let age = |s| {
+                let mut p = picker.lock().unwrap();
+                p.age_fetch(0, Duration::from_secs(s));
+            };
+            let mut next = peer(&t);
+            age(grace - 1);
+            assert!(next.get_requests().is_empty(), "before {grace} s");
+            age(1);
+            assert!(!next.get_requests().is_empty(), "after {grace} s");
+            turn = next;
+        }
+    }
+
+    /// Fetchers that are slow because our own download cap holds their requests
+    /// back do not crawl: no further peer is asked for the same blocks.
+    #[test]
+    fn a_fetcher_held_back_by_our_own_cap_does_not_crawl() {
+        for parole in [false, true] {
+            let t = torrent(1, 64 * BLOCK_SIZE);
+            let picker = t.picker.get().unwrap();
+            if parole {
+                picker.lock().unwrap().put_on_parole(0);
+            }
+            let mut held: Vec<_> = (0..if parole { 1 } else { 4 }).map(|_| peer(&t)).collect();
+            for a in &mut held {
+                let mut room = 1;
+                let asked = a.get_requests_gated(|_| {
+                    room -= 1;
+                    room >= 0
+                });
+                assert_eq!(asked.len(), 1);
+            }
+            // One block in, so that a piece on parole is not merely idle.
+            rt().block_on(held[0].on_piece(0, 0, &block()));
+            let age = Duration::from_secs(121);
+            picker.lock().unwrap().age_fetch(0, age);
+            for a in &mut held {
+                assert!(a.get_requests_gated(|_| false).is_empty());
+            }
+            assert!(peer(&t).get_requests().is_empty(), "parole {parole}");
+            // Without the cap in the way, the same rate is a crawl.
+            picker.lock().unwrap().age_fetch(0, age);
+            assert!(!peer(&t).get_requests().is_empty(), "parole {parole}");
+        }
+    }
+
+    /// What was "nothing to ask" in the endgame is looked at again with time:
+    /// the fetchers it was full of may have turned out to crawl.
+    #[test]
+    fn a_full_piece_is_looked_at_again_once_its_fetchers_crawl() {
+        let t = torrent(1, 64 * BLOCK_SIZE);
+        let mut held: Vec<_> = (0..4).map(|_| peer(&t)).collect();
+        for a in &mut held {
+            a.get_requests();
+        }
+        let mut e = peer(&t);
+        assert!(e.get_requests().is_empty(), "four fetchers already");
+        let picker = t.picker.get().unwrap();
+        picker
+            .lock()
+            .unwrap()
+            .age_fetch(0, Duration::from_secs(121));
+        assert!(e.get_requests().is_empty(), "looked at a moment ago");
+        e.empty_pick_at -= ENDGAME_RECHECK;
+        assert!(!e.get_requests().is_empty());
     }
 
     /// A paused torrent asks for nothing new; the stall delay is what lets

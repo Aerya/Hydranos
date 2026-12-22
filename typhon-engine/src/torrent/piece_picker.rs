@@ -460,7 +460,9 @@ struct PendingPiece {
     /// Everyone fetching it. Usually one; several in endgame, where the same
     /// piece is asked of several peers on purpose. The piece and its blocks go
     /// when the last of them lets go.
-    owners: Vec<Owner>,
+    owners: Vec<Fetcher>,
+    /// Times it was taken from a fetcher that crawled, on parole.
+    takeovers: u32,
     /// Who delivered its blocks. One name means a failed hash is that peer's
     /// doing; several (endgame) leave it open which of them sent the bad
     /// bytes, so the piece goes on parole (see `put_on_parole`).
@@ -479,7 +481,70 @@ struct PendingPiece {
 /// went on starting it again as soon as it was freed.
 pub const PAROLE_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long a fetcher may take to show its rate on a piece, and the average
+/// rate, bytes per second of that piece, below which it is crawling: it then
+/// no longer keeps the piece from others. It is not made to stop. Counted from
+/// the start of the piece, so what was still queued before it counts too.
+const CRAWL_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
+const CRAWL_RATE: u64 = 4096;
+
+/// One of those fetching a piece.
+struct Fetcher {
+    owner: Owner,
+    since: std::time::Instant,
+    /// Bytes of the piece it has delivered.
+    bytes: u64,
+}
+
+impl Fetcher {
+    fn new(owner: Owner) -> Self {
+        Self {
+            owner,
+            since: std::time::Instant::now(),
+            bytes: 0,
+        }
+    }
+
+    fn crawls(&self, now: std::time::Instant, grace: std::time::Duration) -> bool {
+        let held = now.saturating_duration_since(self.since);
+        held >= grace && self.bytes < held.as_secs() * CRAWL_RATE
+    }
+}
+
 impl PendingPiece {
+    fn has_owner(&self, owner: Owner) -> bool {
+        self.owners.iter().any(|f| f.owner == owner)
+    }
+
+    /// Are as many fetching it as may? Those that crawl do not count.
+    fn is_crowded(&self, now: std::time::Instant) -> bool {
+        self.owners.len() >= MAX_PIECE_OWNERS
+            && self
+                .owners
+                .iter()
+                .filter(|f| !f.crawls(now, CRAWL_GRACE))
+                .count()
+                >= MAX_PIECE_OWNERS
+    }
+
+    /// On parole: does its one fetcher crawl? The time it is given doubles each
+    /// time the piece has changed hands for that, so that where every peer is
+    /// slow one of them still gets to finish it.
+    fn crawled_on_parole(&self) -> bool {
+        let grace = CRAWL_GRACE * (1u32 << self.takeovers.min(10));
+        let now = std::time::Instant::now();
+        self.owners.iter().all(|f| f.crawls(now, grace))
+    }
+
+    /// Forget the blocks received, and who sent them. Returns the bytes freed.
+    fn discard_blocks(&mut self) -> u64 {
+        self.blocks.fill(None);
+        self.block_src.fill(None);
+        self.sources.clear();
+        self.received = 0;
+        std::mem::take(&mut self.bytes)
+    }
+
     /// Has nothing been delivered, and nothing happened, for `PAROLE_IDLE`?
     fn idle(&self) -> bool {
         self.received == 0 && self.last_progress.elapsed() >= PAROLE_IDLE
@@ -680,13 +745,13 @@ impl PiecePicker {
     /// Is this piece in flight and not free for `owner` to take? The free
     /// pass only: sharing a piece in flight is the endgame pass's
     /// (`pick_shared`). A piece on parole has a single fetcher -- unless that
-    /// one has delivered nothing for `PAROLE_IDLE`: it is then free to take
-    /// over, by anyone but that same fetcher.
+    /// one has delivered nothing for `PAROLE_IDLE`, or crawls: it is then free
+    /// to take over, by anyone but that same fetcher.
     fn held_back_from_pick(&self, piece: u32, owner: Option<Owner>) -> bool {
         match self.pending.get(&piece) {
             None => self.writing.contains(&piece),
             Some(p) if self.parole.contains(&piece) => {
-                !p.idle() || owner.is_some_and(|o| p.owners.contains(&o))
+                !(p.idle() || p.crawled_on_parole()) || owner.is_some_and(|o| p.has_owner(o))
             }
             Some(_) => true,
         }
@@ -713,7 +778,7 @@ impl PiecePicker {
     /// even asked: stragglers must not be able to hold the end of a download.
     ///
     /// The endgame prefers the piece with the fewest owners and stops at
-    /// `MAX_PIECE_OWNERS`; a piece `owner` already holds, and a piece on
+    /// `MAX_PIECE_OWNERS`, not counting owners that crawl; a piece `owner` already holds, and a piece on
     /// parole, are never handed out (an idle one is taken over by the free
     /// pass, see `held_back_from_pick`).
     pub fn pick_piece_for(&self, peer_has: &[u8], owner: Option<Owner>) -> Option<u32> {
@@ -744,7 +809,7 @@ impl PiecePicker {
     /// memory budget) to leave out reservations on pieces held anyway. Paid
     /// only after `pick_free` found nothing for the peer, never on the hot
     /// path of a download with plenty to fetch.
-    fn has_free_piece(&self) -> bool {
+    pub fn has_free_piece(&self) -> bool {
         let lacking = (self.num_pieces - self.have_count) as usize;
         if lacking > self.pending.len() + self.writing.len() {
             return true;
@@ -840,12 +905,13 @@ impl PiecePicker {
         let mut best: Option<(i32, usize, u32, u32)> = None;
         let mut best_count = 0u32;
         let mut rng = rand::thread_rng();
+        let now = std::time::Instant::now();
 
         for (&piece, pp) in &self.pending {
             if self.have[piece as usize]
-                || pp.owners.len() >= MAX_PIECE_OWNERS
+                || pp.is_crowded(now)
                 || self.parole.contains(&piece)
-                || owner.is_some_and(|o| pp.owners.contains(&o))
+                || owner.is_some_and(|o| pp.has_owner(o))
                 || !peer_has_piece(peer_has, piece)
             {
                 continue;
@@ -900,7 +966,7 @@ impl PiecePicker {
         self.epoch += 1;
         let last = match self.pending.get_mut(&piece) {
             Some(p) => {
-                p.owners.retain(|&o| o != owner);
+                p.owners.retain(|f| f.owner != owner);
                 p.owners.is_empty()
             }
             None => false,
@@ -987,22 +1053,29 @@ impl PiecePicker {
         gated: bool,
     ) -> Option<Vec<(u32, u32, u32)>> {
         if let Some(p) = self.pending.get_mut(&piece) {
-            if !p.owners.contains(&owner) {
+            let mut freed = 0;
+            if !p.has_owner(owner) {
                 // A piece on parole has one fetcher: a second would make a
                 // bad hash unattributable again.
                 if self.parole.contains(&piece) {
                     if !p.idle() {
-                        return Some(Vec::new());
+                        if !p.crawled_on_parole() {
+                            return Some(Vec::new());
+                        }
+                        p.takeovers += 1;
                     }
-                    // The one fetcher has delivered nothing: the piece changes
-                    // hands whole, so it still has one.
+                    // The piece changes hands whole, without what the last
+                    // fetcher sent of it: it still has one, and one sender.
+                    freed = p.discard_blocks();
                     p.owners.clear();
                     p.last_progress = std::time::Instant::now();
                     self.epoch += 1;
                 }
-                p.owners.push(owner);
+                p.owners.push(Fetcher::new(owner));
             }
-            return Some(p.missing(piece));
+            let requests = p.missing(piece);
+            self.account(0, -(freed as i64));
+            return Some(requests);
         }
         if block_size == 0 {
             return Some(Vec::new());
@@ -1023,7 +1096,8 @@ impl PiecePicker {
             bytes: 0,
             block_size,
             piece_size,
-            owners: vec![owner],
+            owners: vec![Fetcher::new(owner)],
+            takeovers: 0,
             sources: Vec::new(),
             block_src: vec![None; num_blocks],
             last_progress: std::time::Instant::now(),
@@ -1060,6 +1134,9 @@ impl PiecePicker {
         let b = self.store_block(piece, offset, data);
         if matches!(b, Block::Stored | Block::Complete) {
             if let Some(p) = self.pending.get_mut(&piece) {
+                if let Some(f) = p.owners.iter_mut().find(|f| f.owner == from) {
+                    f.bytes += data.len() as u64;
+                }
                 if !p.sources.contains(&from) {
                     p.sources.push(from);
                 }
@@ -1282,7 +1359,8 @@ impl PiecePicker {
     }
 
     /// Has a piece on parole that this peer holds come free for `owner` to take
-    /// over? It does so with the clock (`PAROLE_IDLE`), which moves no `epoch`.
+    /// over? It does so with the clock (`PAROLE_IDLE`, a fetcher that crawls),
+    /// which moves no `epoch`.
     /// Walks the pieces on parole, not the torrent.
     pub fn parole_takeover_for(&self, peer_has: &[u8], owner: Owner) -> bool {
         self.parole.iter().any(|&piece| {
@@ -1299,6 +1377,28 @@ impl PiecePicker {
         if let Some(p) = self.pending.get_mut(&piece) {
             p.last_progress =
                 std::time::Instant::now() - PAROLE_IDLE - std::time::Duration::from_secs(1);
+        }
+    }
+
+    /// Test hook: let `by` go by for everything that is timed on `piece`.
+    #[cfg(test)]
+    pub(crate) fn age_fetch(&mut self, piece: u32, by: std::time::Duration) {
+        if let Some(p) = self.pending.get_mut(&piece) {
+            p.last_progress = p.last_progress.checked_sub(by).unwrap();
+            for f in &mut p.owners {
+                f.since = f.since.checked_sub(by).unwrap();
+            }
+        }
+    }
+
+    /// Our own download cap holds back what `owner` would be asked of `piece`:
+    /// measure its rate afresh. Otherwise a low cap makes every fetcher crawl,
+    /// and ever more peers are asked for the same blocks out of that same cap.
+    pub fn excuse_fetch(&mut self, piece: u32, owner: Owner) {
+        if let Some(p) = self.pending.get_mut(&piece) {
+            if let Some(f) = p.owners.iter_mut().find(|f| f.owner == owner) {
+                *f = Fetcher::new(owner);
+            }
         }
     }
 
@@ -1378,7 +1478,7 @@ impl PiecePicker {
     /// endgame, or from this one after a choke voided the request.
     pub fn wants_block(&self, piece: u32, offset: u32, owner: Owner) -> bool {
         match self.pending.get(&piece) {
-            Some(p) if p.owners.contains(&owner) && p.block_size > 0 => {
+            Some(p) if p.has_owner(owner) && p.block_size > 0 => {
                 let i = (offset / p.block_size) as usize;
                 i < p.blocks.len() && p.blocks[i].is_none()
             }
@@ -1388,9 +1488,7 @@ impl PiecePicker {
 
     /// Does `owner` hold a reservation on this piece?
     pub fn holds(&self, piece: u32, owner: Owner) -> bool {
-        self.pending
-            .get(&piece)
-            .is_some_and(|p| p.owners.contains(&owner))
+        self.pending.get(&piece).is_some_and(|p| p.has_owner(owner))
     }
 
     #[cfg(test)]
