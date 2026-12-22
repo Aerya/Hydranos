@@ -1,11 +1,14 @@
 //! Transparent RC4 encryption wrapper over a peer transport.
 //! Implements AsyncRead + AsyncWrite so it works with tokio Framed codec.
 
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::{Instant, Sleep};
 
 use super::rc4::Rc4;
 use crate::peer::transport::PeerTransport;
@@ -33,6 +36,66 @@ pub struct CryptoStream {
     encrypt: Option<Mutex<Rc4>>,
     decrypt: Option<Mutex<Rc4>>,
     pending_write: Vec<u8>,
+    stall: WriteStall,
+}
+
+/// Notices a peer that has stopped taking what we write. Counted from the last
+/// byte the transport took, never over a whole message, so a slow peer that
+/// keeps reading is not affected however long a message takes it.
+#[derive(Default)]
+struct WriteStall {
+    /// How long a write may wait without progress. `None`: for ever.
+    limit: Option<Duration>,
+    /// Since when the transport has taken nothing; `None` while it does.
+    since: Option<Instant>,
+    /// Kept across waits and only moved when it fires, so that a transfer
+    /// that waits at every block does not touch the timer wheel each time.
+    timer: Option<Pin<Box<Sleep>>>,
+    /// The limit was reached. Final: the stream reads and writes no more.
+    expired: bool,
+}
+
+impl WriteStall {
+    fn error() -> io::Error {
+        io::Error::new(io::ErrorKind::TimedOut, "the peer stopped reading")
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.expired {
+            return Err(Self::error());
+        }
+        Ok(())
+    }
+
+    /// Pass on what the transport answered to a write or a flush, as an error
+    /// once it has been `Pending` for `limit` on end.
+    fn watch<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        answer: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        if answer.is_ready() {
+            self.since = None;
+            return answer;
+        }
+        let Some(limit) = self.limit else {
+            return answer;
+        };
+        let now = Instant::now();
+        let end = *self.since.get_or_insert(now) + limit;
+        let timer = self
+            .timer
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(end)));
+        while timer.as_mut().poll(cx).is_ready() {
+            // Read again: `now` may be from just before the end.
+            if Instant::now() >= end {
+                self.expired = true;
+                return Poll::Ready(Err(Self::error()));
+            }
+            timer.as_mut().reset(end);
+        }
+        Poll::Pending
+    }
 }
 
 impl CryptoStream {
@@ -43,6 +106,7 @@ impl CryptoStream {
             encrypt: encrypt.map(Mutex::new),
             decrypt: decrypt.map(Mutex::new),
             pending_write: Vec::new(),
+            stall: WriteStall::default(),
         }
     }
 
@@ -53,7 +117,14 @@ impl CryptoStream {
             encrypt: None,
             decrypt: None,
             pending_write: Vec::new(),
+            stall: WriteStall::default(),
         }
+    }
+
+    /// Fail the stream once the peer has taken no byte of a write for `limit`:
+    /// that write, and every read and write after it, returns `TimedOut`.
+    pub fn set_write_stall(&mut self, limit: Duration) {
+        self.stall.limit = Some(limit);
     }
 
     /// I2P has no Internet listening port to publish in BEP 10.
@@ -88,6 +159,7 @@ impl AsyncRead for CryptoStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        this.stall.check()?;
         let before = buf.filled().len();
         let result = Pin::new(&mut this.inner).poll_read(cx, buf);
 
@@ -111,11 +183,13 @@ impl AsyncWrite for CryptoStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        this.stall.check()?;
 
         // Plaintext path: forward as-is — keystream desync isn't possible
         // when there's no keystream.
         if this.encrypt.is_none() {
-            return Pin::new(&mut this.inner).poll_write(cx, buf);
+            let wrote = Pin::new(&mut this.inner).poll_write(cx, buf);
+            return this.stall.watch(cx, wrote);
         }
 
         // Encrypted path: append the just-encrypted bytes to our internal
@@ -131,7 +205,8 @@ impl AsyncWrite for CryptoStream {
         // Try to push the queue out. Partial inner writes are fine — what's
         // not consumed stays in pending_write for the next poll, no
         // re-encryption.
-        match Pin::new(&mut this.inner).poll_write(cx, &this.pending_write) {
+        let wrote = Pin::new(&mut this.inner).poll_write(cx, &this.pending_write);
+        match this.stall.watch(cx, wrote) {
             Poll::Ready(Ok(n)) => {
                 this.pending_write.drain(..n);
                 // Tell the caller we accepted the entire input. Their buf
@@ -150,12 +225,14 @@ impl AsyncWrite for CryptoStream {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        this.stall.check()?;
         // Drain the pending_write queue before flushing the inner socket.
         // Until it is empty or the transport itself says `Pending`: only that
         // answer arms a wake-up. A write that took part of the queue arms
         // none, and returning `Pending` on it left the task asleep.
         while !this.pending_write.is_empty() {
-            match Pin::new(&mut this.inner).poll_write(cx, &this.pending_write) {
+            let wrote = Pin::new(&mut this.inner).poll_write(cx, &this.pending_write);
+            match this.stall.watch(cx, wrote) {
                 Poll::Ready(Ok(0)) => {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -169,7 +246,8 @@ impl AsyncWrite for CryptoStream {
                 Poll::Pending => return Poll::Pending,
             }
         }
-        Pin::new(&mut this.inner).poll_flush(cx)
+        let flushed = Pin::new(&mut this.inner).poll_flush(cx);
+        this.stall.watch(cx, flushed)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -237,6 +315,68 @@ mod tests {
             let _open = reader.await.unwrap();
         });
         assert!(sent.await.is_ok(), "the write was never woken again");
+    }
+
+    /// The limit counts the time without progress, not the length of a write:
+    /// a peer that takes something just before each end is never cut.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_reader_that_stops_ends_a_long_write() {
+        use std::future::poll_fn;
+        const LIMIT: Duration = Duration::from_secs(120);
+        let mut stall = WriteStall {
+            limit: Some(LIMIT),
+            ..Default::default()
+        };
+        for _ in 0..5 {
+            let wait = poll_fn(|cx| stall.watch(cx, Poll::<io::Result<()>>::Pending));
+            let waited = tokio::time::timeout(LIMIT - Duration::from_secs(1), wait).await;
+            assert!(waited.is_err(), "cut although the peer still reads");
+            poll_fn(|cx| stall.watch(cx, Poll::Ready(Ok(()))))
+                .await
+                .unwrap();
+        }
+        let start = Instant::now();
+        let end = poll_fn(|cx| stall.watch(cx, Poll::<io::Result<()>>::Pending)).await;
+        assert_eq!(end.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let took = start.elapsed();
+        assert!(
+            took >= LIMIT && took < LIMIT + Duration::from_secs(1),
+            "{took:?}"
+        );
+        assert!(stall.check().is_err(), "final");
+    }
+
+    /// Encrypted or not, a stream whose peer reads nothing fails, and then
+    /// neither writes nor reads any more.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_whose_peer_never_reads_fails_for_good() {
+        for encrypt in [false, true] {
+            let (s, _open) = narrow_pair().await;
+            let mut w = if encrypt {
+                encrypted(PeerTransport::Tcp(s))
+            } else {
+                CryptoStream::plain(PeerTransport::Tcp(s))
+            };
+            w.set_write_stall(Duration::from_secs(120));
+            let more = vec![7u8; 16 * 1024];
+            let writes = async {
+                loop {
+                    if let Err(e) = w.write_all(&more).await {
+                        break e;
+                    }
+                    if let Err(e) = w.flush().await {
+                        break e;
+                    }
+                }
+            };
+            let end = tokio::time::timeout(Duration::from_secs(3600), writes)
+                .await
+                .expect("still waiting for the peer after an hour");
+            assert_eq!(end.kind(), io::ErrorKind::TimedOut);
+            assert!(w.write_all(&more).await.is_err());
+            let read = w.read(&mut [0u8; 16]).await;
+            assert_eq!(read.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        }
     }
 
     /// The same over uTP, for a write larger than its send buffer.

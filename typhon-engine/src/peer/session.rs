@@ -351,6 +351,13 @@ fn write_window(len: u32, idle: Duration) -> Duration {
         .min(idle)
 }
 
+/// Longest any write of a session may wait on a peer that takes nothing at
+/// all, blocks aside (`write_window` is shorter). The loop sees a removal, a
+/// pause, an eviction or the idle deadline only between two writes, so a write
+/// without an end is a session without one. Four times what a whole block is
+/// given at least: a peer slow enough to meet this has met that before.
+const WRITE_STALL: Duration = Duration::from_secs(120);
+
 /// Time a session may spend writing blocks before its service rate is judged.
 const METER_WINDOW: Duration = Duration::from_secs(60);
 /// Least average rate, bytes per second of time spent writing, a session must
@@ -603,6 +610,8 @@ pub async fn run_noting_seed(
     remote_seed: Option<Arc<AtomicBool>>,
 ) {
     let listen_port = framed.get_ref().advertised_port(listen_port);
+    let write_stall = WRITE_STALL.min(peer_idle_timeout(&torrent));
+    framed.get_mut().set_write_stall(write_stall);
     let client = choking::client_from_peer_id(&remote_peer_id);
     tracing::debug!("[peer-debug] {} SESSION-START remote_peer_id={:02x?} client={:?} encrypted={} fast_ext={} lt_ext={}", addr, remote_peer_id, client, is_encrypted, fast_ext, lt_ext);
     // Cut off on this torrent for sending pieces that failed their hash.
@@ -2112,5 +2121,108 @@ mod checked_before_upload_tests {
         );
         assert_eq!(shelf.ask(&a, &first, &[0, 1, 2]).await, [true; 3]);
         assert_eq!(shelf.ask(&b, &second, &[0, 2]).await, [true; 2]);
+    }
+}
+
+#[cfg(test)]
+mod stalled_write_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpSocket;
+
+    fn seeding() -> Arc<TorrentState> {
+        let bytes = b"d4:infod6:lengthi16384e4:name1:x12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaaee";
+        let meta = crate::torrent::metainfo::parse_torrent_bytes(bytes).unwrap();
+        let t = TorrentState::new(meta, std::path::PathBuf::from("/tmp"), true);
+        t.status
+            .store(TorrentStatus::Seeding as u8, Ordering::Relaxed);
+        t.files_checked.store(2, Ordering::SeqCst);
+        Arc::new(t)
+    }
+
+    /// A session whose peer asks for refused blocks without ever reading the
+    /// answers, until it is blocked on writing one. Returns its task and the
+    /// peer's end, still open.
+    async fn blocked(
+        t: &Arc<TorrentState>,
+    ) -> (tokio::task::JoinHandle<()>, tokio::net::TcpStream) {
+        let l = TcpSocket::new_v4().unwrap();
+        l.set_send_buffer_size(4096).unwrap();
+        l.set_recv_buffer_size(4096).unwrap();
+        l.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let l = l.listen(1).unwrap();
+        let c = TcpSocket::new_v4().unwrap();
+        c.set_recv_buffer_size(4096).unwrap();
+        c.set_send_buffer_size(4096).unwrap();
+        let (c, s) = tokio::join!(c.connect(l.local_addr().unwrap()), l.accept());
+        let (mut c, (s, addr)) = (c.unwrap(), s.unwrap());
+        let framed = Framed::new(
+            CryptoStream::plain(crate::peer::transport::PeerTransport::Tcp(s)),
+            BtCodec::new(),
+        );
+        let task = tokio::spawn(run(
+            framed,
+            addr,
+            t.clone(),
+            Arc::new(DiskManager::new(4)),
+            [7u8; 20],
+            [9u8; 20],
+            false,
+            true,
+            false,
+            None,
+            0,
+            false,
+        ));
+        // Request { 0, 0, 0 }: an empty block, always refused.
+        let mut ask = [0u8; 17];
+        (ask[3], ask[4]) = (13, 6);
+        // What went out of the current one: a write given up on is resumed.
+        let (mut quiet, mut out) = (0, 0);
+        while quiet < 5 {
+            match tokio::time::timeout(Duration::from_secs(1), c.write(&ask[out..])).await {
+                Ok(n) => {
+                    out = (out + n.unwrap()) % ask.len();
+                    quiet = 0;
+                }
+                Err(_) => {
+                    quiet += 1;
+                    // The kernel runs on real time, the test does not.
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+        assert!(!task.is_finished());
+        (task, c)
+    }
+
+    /// ⭐ A peer that stops reading cannot keep its session: blocked on any
+    /// answer, it still ends when the torrent is removed or paused, when it is
+    /// evicted, and when nothing happens at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_blocked_on_a_write_still_ends() {
+        type Act = fn(&Arc<TorrentState>);
+        let cases: [(&str, Act); 4] = [
+            ("removed", |t| t.is_removed.store(true, Ordering::Relaxed)),
+            ("paused", |t| t.is_paused.store(true, Ordering::Relaxed)),
+            ("evicted", |t| {
+                t.peers.for_each(|p| assert!(p.evict(t)));
+            }),
+            ("left alone", |_| {}),
+        ];
+        let mut kept = Vec::new();
+        for (name, act) in cases {
+            let t = seeding();
+            let (task, _open) = blocked(&t).await;
+            act(&t);
+            let end = tokio::time::timeout(Duration::from_secs(900), task).await;
+            if end.is_err() || !t.peers.is_empty() {
+                kept.push(name);
+            }
+        }
+        assert!(
+            kept.is_empty(),
+            "sessions still there after 15 min: {kept:?}"
+        );
     }
 }
