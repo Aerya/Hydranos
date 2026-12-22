@@ -2337,6 +2337,42 @@ mod tests {
         files.iter().map(|(p, l)| (PathBuf::from(p), *l)).collect()
     }
 
+    /// ⭐ A torrent that would write other files than the one held is never
+    /// taken for the same torrent: not when it repeats a key, the held one's
+    /// name first, nor when its names differ only by bytes that are not UTF-8.
+    #[test]
+    fn a_torrent_that_writes_other_files_is_not_identical() {
+        let torrent = |entries: [&[u8]; 2]| {
+            let mut v = b"d4:infod5:filesl".to_vec();
+            v.extend_from_slice(&entries.concat());
+            v.extend_from_slice(b"e4:name4:pack12:piece lengthi16384e6:pieces20:");
+            v.extend_from_slice(&[7u8; 20]);
+            v.extend_from_slice(b"ee");
+            v
+        };
+        let held = torrent([
+            b"d6:lengthi5000e4:pathl5:a.binee",
+            b"d6:lengthi5000e4:pathl5:b.binee",
+        ]);
+        let swapped = torrent([
+            b"d6:lengthi5000e4:pathl5:a.bine4:pathl5:b.binee",
+            b"d6:lengthi5000e4:pathl5:b.bine4:pathl5:a.binee",
+        ]);
+        assert!(identical(&held, &held.clone()), "control: the same torrent");
+        assert!(!identical(&held, &swapped), "a repeated path");
+
+        let held = torrent([
+            b"d6:lengthi5000e4:pathl5:\xe8.binee",
+            b"d6:lengthi5000e4:pathl5:\xe9.binee",
+        ]);
+        let swapped = torrent([
+            b"d6:lengthi5000e4:pathl5:\xe9.binee",
+            b"d6:lengthi5000e4:pathl5:\xe8.binee",
+        ]);
+        assert!(identical(&held, &held.clone()), "control: the same torrent");
+        assert!(!identical(&held, &swapped), "names that are not UTF-8");
+    }
+
     #[test]
     fn nobody_naming_the_paths_is_clear() {
         let ov = overlap(

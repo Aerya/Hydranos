@@ -10,7 +10,7 @@ use super::meta::{FileEntry, InfoHash, TorrentMeta};
 /// `filter_map(as_string)` DROPPED non-UTF-8 path parts, leaving an empty PathBuf, so
 /// the engine wrote to the parent dir -> `Is a directory` retry-storm (saturated the
 /// RPC semaphore, blocked all adds). See feedback_typhon_latin1_path_ddos.
-fn decode_path_str(bytes: &[u8]) -> String {
+pub fn decode_path_str(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(s) => s.to_string(),
         Err(_) => bytes.iter().map(|&b| b as char).collect(),
