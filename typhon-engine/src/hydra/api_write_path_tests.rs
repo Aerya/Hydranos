@@ -367,6 +367,37 @@ async fn settings_create_read_cache_mb_and_refuse_one_out_of_range() {
     assert_eq!(s.state.cfg().daemon.read_cache_bytes(), 512 << 20);
 }
 
+/// `verify_on_upload` from the settings tab: absent from the file, created;
+/// anything but a yes or no, refused; no restart asked for. The value written
+/// is the default: the switch is the whole process's, and the tests next door
+/// rely on it.
+#[tokio::test]
+async fn settings_create_verify_on_upload_and_refuse_what_is_not_a_yes_or_no() {
+    let s = state_from("set-verify", &format!("[daemon]\napi_key = \"{KEY}\"\n"));
+    let post = |value: serde_json::Value| {
+        super::post_settings(
+            State(s.state.clone()),
+            RawQuery(None),
+            keyed(KEY),
+            serde_json::json!({"changes":[{"section":"daemon","key":"verify_on_upload","value":value}]})
+                .to_string(),
+        )
+    };
+    let resp = post(serde_json::json!("sometimes")).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let file = std::fs::read_to_string(&s.state.config_path).unwrap();
+    assert!(!file.contains("verify_on_upload"), "written: {file}");
+
+    let resp = post(serde_json::json!(true)).await;
+    assert!(resp.status().is_success(), "got {:?}", resp.status());
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["restart_required"], false, "applied live: {v}");
+    assert_eq!(s.state.cfg().daemon.verify_on_upload, Some(true));
+}
+
 /// A settings document that is not valid TOML is refused rather than
 /// written -- writing it would make the daemon unstartable.
 #[tokio::test]

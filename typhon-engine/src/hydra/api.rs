@@ -12984,6 +12984,7 @@ const LIVE_DAEMON_KEYS: &[&str] = &[
     "recheck_per_disk",
     "recheck_pieces",
     "read_cache_mb",
+    "verify_on_upload",
 ];
 
 /// Put the stored client-wide caps back on the engines. Called once at boot.

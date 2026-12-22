@@ -106,6 +106,12 @@ create_torrent_folder = false
 # again. 0 = no cache. Absent = 256. 0 to 65536. Applied live: a smaller value
 # frees memory at once.
 # read_cache_mb = 256
+# Check a piece against its hash before sending it, when nothing says it is
+# good: the torrent was added without a check, or the file's size or date
+# changed since. The piece is read whole once, then sent as any other. One that
+# does not match is not sent, and the torrent goes in error until a recheck.
+# Absent = true. Applied live.
+# verify_on_upload = true
 # Interface the daemon's own requests are bound to when they go "direct" or
 # through "proxy". The engines have their own, in [race]/[hoard].
 # bind_interface = "wg0"

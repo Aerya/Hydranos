@@ -517,6 +517,7 @@ impl EngineHost {
         // One set for the whole daemon: two engines can read the same disk.
         config.daemon.apply_recheck_limits();
         config.daemon.apply_read_cache();
+        config.daemon.apply_verify_on_upload();
         let mut n = 0;
         for local in config.local_engines() {
             if let Some(e) = self.get(&local.id) {

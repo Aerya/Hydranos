@@ -188,6 +188,12 @@ fn copy_loop(src: &mut std::fs::File, dst: &mut std::fs::File) -> std::io::Resul
         dst.write_all(&buf[..n])?;
         copied += n as u64;
     }
+    // The date goes with the file, as `mv` does: it is what says the file is
+    // still the one whose pieces were checked. A filesystem that keeps none
+    // costs a new check, not the move.
+    if let Ok(date) = src.metadata().and_then(|m| m.modified()) {
+        let _ = dst.set_modified(date);
+    }
     dst.sync_all()?;
     Ok(copied)
 }
@@ -333,6 +339,26 @@ mod tests {
         assert_eq!(copy_only(&a, &b).unwrap(), 7);
         assert_eq!(std::fs::read(&b).unwrap(), b"payload");
         assert!(a.exists(), "a copy must not remove its source");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The date is part of what says a file is still the one that was checked:
+    /// a copy with a new date would have every piece read again.
+    #[test]
+    fn a_copy_keeps_the_date_of_its_source() {
+        let dir = std::env::temp_dir().join(format!("hydra-jobs-date-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::write(&a, b"payload").unwrap();
+        let date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&a)
+            .unwrap()
+            .set_modified(date)
+            .unwrap();
+        copy_only(&a, &b).unwrap();
+        assert_eq!(std::fs::metadata(&b).unwrap().modified().unwrap(), date);
         std::fs::remove_dir_all(&dir).ok();
     }
 

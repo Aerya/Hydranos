@@ -3,6 +3,7 @@ pub mod merkle;
 pub mod meta;
 pub mod metainfo;
 pub mod piece_picker;
+pub mod proof;
 pub mod rate;
 pub mod ratelimit;
 pub mod statedb;
@@ -1519,6 +1520,7 @@ impl TorrentManager {
             // Set by the recheck the caller queues next, if it does.
             recheck_pending: false,
             peer_id_tail: state.own_peer_id_tail(),
+            proofs: String::new(),
         };
         // The record first, then the torrent: a store that refuses it refuses
         // the add, with nothing inserted and the error going back to the
@@ -2661,6 +2663,7 @@ impl TorrentManager {
             // million rows dirtied at once); `peer_id_or` draws it at the
             // torrent's first announce (the restart's `started`) or handshake.
             state.restore_own_peer_id(&rd.peer_id_tail);
+            state.proofs.restore(&state.meta, &rd.proofs);
             // Its own rate caps, if it had any. Nothing is allocated for the
             // (nearly all) torrents that have none.
             state.set_rate_limits(Some(rd.up_limit), Some(rd.down_limit));
@@ -3388,6 +3391,7 @@ impl TorrentManager {
             data_vol: t.data_vol.load(Ordering::Relaxed),
             recheck_pending: t.recheck_owed.load(Ordering::Relaxed),
             peer_id_tail: t.own_peer_id_tail(),
+            proofs: t.proofs.save(&t.meta),
         }
     }
 
@@ -3702,6 +3706,7 @@ impl TorrentManager {
         // new one (and a move that is undone is a move too).
         t.forget_write_verdicts();
         t.forget_cached_reads();
+        t.proofs.moved();
         if was != new {
             // Nor does the filesystem they were on: the next good verdict
             // records the new one.
@@ -3869,6 +3874,8 @@ impl TorrentManager {
         // Its peer id travels too: the torrent stays the same peer to its
         // trackers and its swarm after a move.
         state.restore_own_peer_id(&rd.peer_id_tail);
+        // What was checked stays checked: the files move with their dates.
+        state.proofs.restore(&state.meta, &rd.proofs);
         // A cap set on the torrent travels with it, like its tracker edits.
         state.set_rate_limits(Some(rd.up_limit), Some(rd.down_limit));
         // And so does its download order.
@@ -4004,6 +4011,7 @@ fn fingerprint_of(t: &TorrentState) -> statedb::Fingerprint {
         data_lost: t.data_lost.load(Ordering::Relaxed),
         data_vol: t.data_vol.load(Ordering::Relaxed),
         recheck_pending: t.recheck_owed.load(Ordering::Relaxed),
+        proofs: t.proofs.generation(),
         edits: edits_hash(t),
     }
 }
@@ -5171,6 +5179,16 @@ impl TorrentManager {
             .buffer_unordered(width)
             .filter_map(|r| async move { r })
             .collect::<Vec<u32>>();
+        // The files' dates before the first read: a file changed while it is
+        // read no longer has the one its pieces are proven against.
+        let scan = {
+            let (t, pieces) = (t.clone(), pieces.clone());
+            async move {
+                let stamps =
+                    tokio::task::spawn_blocking(move || proof::stamps_for(&t, pieces)).await;
+                (stamps.unwrap_or_default(), scan.await)
+            }
+        };
         // A stop leaves at once, not when the reads in flight end: those
         // could be stuck on a slow disk, and the check holds that disk's
         // turn until it returns. Reads already handed to the blocking pool
@@ -5200,7 +5218,7 @@ impl TorrentManager {
             }
             false
         };
-        let Some(mut verified) = scanned else {
+        let Some((stamps, mut verified)) = scanned else {
             if !removed() {
                 off(&t);
             }
@@ -5328,6 +5346,16 @@ impl TorrentManager {
             }
             p.num_have()
         };
+
+        // Those this check read itself: a piece it was told is good was not
+        // read here, and is checked before it is sent.
+        let read_here: Vec<u32> = verified
+            .iter()
+            .copied()
+            .filter(|p| !known.contains(p))
+            .collect();
+        t.proofs
+            .rechecked(&t.meta, pieces.clone(), &read_here, &stamps);
 
         // Pieces found where they were looked for: the filesystem they are
         // on is the one to tell an unmounted disk by (see `data_vol`).
@@ -6315,6 +6343,29 @@ mod lifecycle_tests {
         wait_recheck_end(&t).await;
         assert_eq!(have(&t), 1, "read this time: piece 0 is bad");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A full check proves what it read, and that goes with the torrent to
+    /// another engine: nothing is read again before the first piece is sent.
+    /// The pieces a check was told are good were not read by it.
+    #[tokio::test]
+    async fn what_a_check_read_is_proven_and_moves_with_the_torrent() {
+        let (mgr, root, ih, t) = whole_two_piece_torrent("checkproves");
+        mgr.recheck_knowing(&ih, vec![0]).expect("recheck starts");
+        wait_recheck_end(&t).await;
+        assert!(!t.proofs.is_proven(0) && t.proofs.is_proven(1));
+
+        mgr.recheck(&ih).expect("recheck starts");
+        wait_recheck_end(&t).await;
+        assert_eq!(t.proofs.count(), 2);
+
+        let record = mgr.export_state(&ih).expect("exported");
+        let blob = t.metainfo_bytes().expect("in the store");
+        let (dst, dst_root) = manager("checkproves-dst");
+        dst.import_state_bytes(&record, &blob).expect("adopted");
+        assert_eq!(dst.get(&ih).unwrap().proofs.count(), 2);
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&dst_root).ok();
     }
 
     /// Three files over three 16 KiB pieces, each piece across a boundary:

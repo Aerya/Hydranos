@@ -415,6 +415,21 @@ async fn serve_block(
     // at no less than `MIN_SERVE_RATE` (floor `MIN_WRITE_WINDOW`, cap the idle
     // timeout), so a trickling reader loses its slot as a silent one does.
     let write_deadline = write_window(length, peer_idle_timeout(torrent));
+    // Before either path below: a piece never checked since it was added, or
+    // since its file changed, is checked before its first byte goes out.
+    if !crate::torrent::proof::may_send(torrent, index).await {
+        if fast_ext {
+            framed
+                .send(Message::Reject {
+                    index,
+                    begin,
+                    length,
+                })
+                .await
+                .ok();
+        }
+        return true;
+    }
     let in_order = walk.step(index, begin, length);
     // Zero-copy sendfile fast-path: plaintext TCP peer whose
     // block lives in a single file. Splices from the page cache
@@ -1859,5 +1874,135 @@ mod outgoing_pex_tests {
             told("192.168.50.2:5000", crowd()),
             ["1.1.1.1:6881", "192.168.50.7:7777", "8.8.8.8:25"]
         );
+    }
+}
+
+#[cfg(test)]
+mod checked_before_upload_tests {
+    use super::*;
+    use crate::torrent::TorrentManager;
+    use futures::{SinkExt, StreamExt};
+    use sha1::{Digest, Sha1};
+
+    const PIECE: usize = 32 * 1024;
+
+    fn plain(s: tokio::net::TcpStream) -> Framed<CryptoStream, BtCodec> {
+        Framed::new(
+            CryptoStream::plain(crate::peer::PeerTransport::Tcp(s)),
+            BtCodec::new(),
+        )
+    }
+
+    /// Ask a real session, over a real socket, for the first block of each of
+    /// `pieces` of a torrent added without a check over `on_disk`. True for a
+    /// piece that came, with the right bytes; false for one refused.
+    async fn answers(tag: &str, on_disk: impl Fn(&mut Vec<u8>), pieces: &[u32]) -> Vec<bool> {
+        let content: Vec<u8> = (0..3 * PIECE).map(|i| (i % 249) as u8).collect();
+        let hashes: Vec<u8> = content
+            .chunks(PIECE)
+            .flat_map(|c| Sha1::digest(c).to_vec())
+            .collect();
+        let mut bytes = format!(
+            "d4:infod6:lengthi{}e4:name5:p.bin12:piece lengthi{PIECE}e6:pieces{}:",
+            content.len(),
+            hashes.len()
+        )
+        .into_bytes();
+        bytes.extend_from_slice(&hashes);
+        bytes.extend_from_slice(b"ee");
+
+        let root =
+            std::env::temp_dir().join(format!("typhon-upcheck-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let mut disk_bytes = content.clone();
+        on_disk(&mut disk_bytes);
+        std::fs::write(data.join("p.bin"), &disk_bytes).unwrap();
+        let disk = Arc::new(DiskManager::new(16));
+        let mgr = Arc::new(TorrentManager::new(
+            data.to_string_lossy().into_owned(),
+            root.join("resume").to_string_lossy().into_owned(),
+            disk.clone(),
+        ));
+        let blob = bytes.clone();
+        mgr.set_blob_source(Arc::new(move |_: &str| Some(blob.clone())));
+        let (ih, _) = mgr
+            .add_torrent_bytes(&bytes, data.to_str().unwrap(), false, true)
+            .unwrap();
+        let t = mgr.get(&ih).unwrap();
+        t.status
+            .store(TorrentStatus::Seeding as u8, Ordering::Relaxed);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let served = t.clone();
+        let server = tokio::spawn(async move {
+            let (s, addr) = listener.accept().await.unwrap();
+            run(
+                plain(s),
+                addr,
+                served,
+                disk,
+                [7u8; 20],
+                [9u8; 20],
+                false,
+                true,
+                false,
+                None,
+                0,
+                false,
+            )
+            .await;
+        });
+        let mut c = plain(tokio::net::TcpStream::connect(at).await.unwrap());
+        c.send(Message::Interested).await.unwrap();
+        let mut out = Vec::new();
+        for index in pieces {
+            c.send(Message::Request {
+                index: *index,
+                begin: 0,
+                length: 16384,
+            })
+            .await
+            .unwrap();
+            let came = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match c.next().await.expect("the session ended").unwrap() {
+                        Message::Piece { index: i, data, .. } if i == *index => {
+                            let from = i as usize * PIECE;
+                            assert!(
+                                data[..] == content[from..from + 16384],
+                                "piece {i} was sent with bytes that are not the torrent's"
+                            );
+                            return true;
+                        }
+                        Message::Reject { index: i, .. } if i == *index => return false,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("no answer to a request");
+            out.push(came);
+        }
+        drop(c);
+        let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+        let _ = std::fs::remove_dir_all(&root);
+        out
+    }
+
+    #[tokio::test]
+    async fn a_whole_file_is_served() {
+        let got = answers("good", |_| {}, &[0, 1, 2, 0]).await;
+        assert_eq!(got, [true, true, true, true]);
+    }
+
+    /// The false byte is past the block asked for: the block alone looks
+    /// right, the piece is not.
+    #[tokio::test]
+    async fn a_piece_that_does_not_match_is_refused_and_the_others_served() {
+        let got = answers("bad", |d| d[2 * PIECE - 1] ^= 1, &[0, 1, 2]).await;
+        assert_eq!(got, [true, false, true]);
     }
 }

@@ -9714,6 +9714,7 @@ const _SETTINGS_DESC = {
     recheck_per_disk: "Rechecks reading ONE disk at once. 0 = by the kind of disk: 1 on a hard drive (two make it seek between them for every read: measured 64 MiB/s with one, 32.7 with four), 4 on an SSD (measured on NVMe: 4 checks of 8 pieces read the most). Only Linux tells them apart: on Windows and macOS every disk counts as a hard drive, so set it by hand for an SSD there. A USB adapter can also report an SSD as a hard drive. The log says once per disk what it was taken for. 0 to 64, default 0. Applied live.",
     read_cache_mb: "Memory for the data read to serve peers, in MiB, one budget for every engine. A peer asks for 16 KiB at a time: the 128 KiB around it is read once and kept a minute for the next requests. 0 = no cache, every request read from disk. 0 to 65536, default 256. Applied live: a smaller value frees memory at once.",
     recheck_pieces: "Pieces one recheck reads at once. 0 = by the kind of disk: 4 on a hard drive, 8 on an SSD (Linux only, as above). 0 to 64, default 0. Applied live, from the next check on.",
+    verify_on_upload: "Check a piece against its hash before sending it, when it was not checked since the torrent was added or its file changed since. Each piece is read whole once. One that does not match is not sent, and the torrent goes in error until a recheck. Default on. Applied live.",
     create_torrent_folder: "Create a per-torrent subfolder for single-file torrents (like qBittorrent's subfolder option). Off = single files saved directly in the category folder; multi-file torrents always keep their own folder. Applies to newly added torrents only.",
     // session (race/hoard)
     listen_port: "TCP/UDP port this session listens on for incoming peers.",
@@ -9773,7 +9774,7 @@ const _SETTINGS_DESC = {
 const _SETTINGS_COMMON = new Set([
     // WebUI / general (mirrors qBittorrent's everyday Options)
     "daemon::api_host", "daemon::api_port", "daemon::api_key", "daemon::create_torrent_folder",
-    "daemon::recheck_torrents", "daemon::recheck_per_disk", "daemon::recheck_pieces",
+    "daemon::recheck_torrents", "daemon::recheck_per_disk", "daemon::recheck_pieces", "daemon::verify_on_upload",
     "auth::username", "auth::password_hash",
     // Connection + Speed + Queueing, per engine (race & hoard)
     "race::listen_port", "race::bind_interface", "race::enable_ipv6", "race::max_connections", "race::max_uploads_per_torrent", "race::max_uploads",
@@ -9816,7 +9817,7 @@ const _SETTINGS_DEFAULT = {
     "daemon::data_dir": "/config",
     "daemon::create_torrent_folder": false,
     "daemon::recheck_torrents": 0, "daemon::recheck_per_disk": 0, "daemon::recheck_pieces": 0,
-    "daemon::read_cache_mb": 256,
+    "daemon::read_cache_mb": 256, "daemon::verify_on_upload": true,
     "race::enable_dht": true, "race::enable_pex": true,
     "hoard::enable_dht": true, "hoard::enable_pex": true,
     "race::enable_lsd": true, "hoard::enable_lsd": false,
@@ -9865,7 +9866,7 @@ const _LIVE_ENGINE_KEY_DEFAULTS = {
 };
 // [daemon] keys applied live and created when absent (LIVE_DAEMON_KEYS in
 // api.rs): commented out in the template, so shown at their default.
-const _LIVE_DAEMON_KEY_DEFAULTS = { recheck_torrents: 0, recheck_per_disk: 0, recheck_pieces: 0, read_cache_mb: 256 };
+const _LIVE_DAEMON_KEY_DEFAULTS = { recheck_torrents: 0, recheck_per_disk: 0, recheck_pieces: 0, read_cache_mb: 256, verify_on_upload: true };
 function _withLiveEngineKeys(cfg) {
     if (_isObj(cfg.daemon)) {
         for (const [k, d] of Object.entries(_LIVE_DAEMON_KEY_DEFAULTS)) {

@@ -789,6 +789,10 @@ impl Drop for PeerGuard {
         if !self.stats.closing.swap(true, Ordering::AcqRel) {
             self.torrent.peers_connected.fetch_sub(1, Ordering::Relaxed);
         }
+        // Nobody left to check a piece for.
+        if self.torrent.peers_connected.load(Ordering::Relaxed) == 0 {
+            super::proof::try_release_hashes(&self.torrent);
+        }
         self.torrent.limiter().connection_closed();
         if self.was_interested.load(Ordering::Relaxed) {
             self.torrent
@@ -1585,6 +1589,9 @@ pub struct TorrentState {
     /// Behind an `Arc` so a verification already in flight keeps the table it
     /// is reading even if another thread releases it mid-check.
     piece_hashes: Mutex<Option<Arc<Vec<[u8; 20]>>>>,
+    /// Which pieces are known to match their hash, and what their files
+    /// looked like then: the others are checked before they are sent.
+    pub proofs: super::proof::Proofs,
     /// The same, for a v2 torrent: a merkle hash per piece. Loaded and
     /// released on the same terms.
     v2_checks: Mutex<Option<Arc<Vec<crate::torrent::merkle::PieceCheck>>>>,
@@ -2341,6 +2348,17 @@ impl TorrentState {
         self.forget_write_verdicts();
     }
 
+    /// `release_piece_hashes` from the async runtime: a table being loaded or
+    /// read right now is left to whoever is at it.
+    pub fn try_release_piece_hashes(&self) {
+        if let Ok(mut slot) = self.piece_hashes.try_lock() {
+            *slot = None;
+        }
+        if let Ok(mut slot) = self.v2_checks.try_lock() {
+            *slot = None;
+        }
+    }
+
     /// Whether a whole piece -- alignment padding included, as `map_block`
     /// reads it -- is the piece the metainfo describes. None when it cannot
     /// be told: no metainfo to check against, which a caller must treat as a
@@ -2467,6 +2485,7 @@ impl TorrentState {
             write_state: RwLock::new(WriteState::default()),
             recheck_note: AtomicBool::new(false),
             piece_hashes: Mutex::new(None),
+            proofs: super::proof::Proofs::default(),
             v2_checks: Mutex::new(None),
             picker,
             have_tx: RwLock::new(None),
@@ -3453,7 +3472,10 @@ mod tests {
         // Raised by 16: the torrent's own peer id tail (`own_peer_tail`, 12
         // bytes and its `Once`), so each torrent presents its own id. The
         // eight bytes of fingerprint are the engine's, not stored again.
-        let bound = if cfg!(windows) { 1000 } else { 992 };
+        //
+        // Raised by 16: which pieces were checked (`proofs`), a lock and one
+        // pointer, null until a piece is. 16 MB at a million torrents.
+        let bound = if cfg!(windows) { 1016 } else { 1008 };
         assert!(state <= bound, "TorrentState grew to {state} bytes");
         let meta = size_of::<TorrentMeta>();
         assert!(meta <= 160, "TorrentMeta grew to {meta} bytes");

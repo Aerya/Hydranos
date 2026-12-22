@@ -1393,6 +1393,25 @@ impl DiskManager {
             }
         };
 
+        // The first write into a file whose date is known: hashed before the
+        // date is given up, since a false piece writes nothing. Only this one
+        // is hashed twice.
+        let (check, data) = if torrent.proofs.dated(&torrent.meta, piece).is_empty() {
+            (check, data)
+        } else {
+            let (check, data, good) = tokio::task::spawn_blocking(move || {
+                let good = check.matches(&data);
+                (check, data, good)
+            })
+            .await
+            .map_err(|e| format!("spawn_blocking: {}", e))?;
+            if !good {
+                return Ok(false);
+            }
+            crate::torrent::proof::before_write(torrent, piece).await;
+            (check, data)
+        };
+
         let guard = torrent.guarded();
         let verdicts = torrent.write_verdicts();
         let probe = self.claim_probe.get().cloned();
@@ -1586,6 +1605,10 @@ impl DiskManager {
         .map_err(|e| format!("spawn_blocking: {}", e))?;
         // Asked again: what was cached since the write began is under this.
         let copy = torrent.read_copy();
+        // Hashed above, before it went down: not read again to be sent.
+        if matches!(outcome, Ok(true)) {
+            torrent.proofs.wrote(&torrent.meta, piece);
+        }
         // A piece that went down passed the reservation: remember it, in the
         // state, so only a new state (or a new set of wanted files) redoes it.
         if prealloc_planned && matches!(outcome, Ok(true)) {
@@ -2377,7 +2400,7 @@ pub async fn check_piece_on_disk(torrent: &TorrentState, piece: u32) -> Option<b
 }
 
 #[cfg(test)]
-mod disk_tests {
+pub(crate) mod disk_tests {
     use super::*;
     use crate::torrent::TorrentManager;
     use std::sync::Arc;
@@ -2416,11 +2439,35 @@ mod disk_tests {
         out
     }
 
-    pub(super) struct Fixture {
+    pub(crate) struct Fixture {
         _mgr: Arc<TorrentManager>,
-        pub(super) torrent: Arc<crate::torrent::meta::TorrentState>,
-        pub(super) disk: Arc<DiskManager>,
+        pub(crate) torrent: Arc<crate::torrent::meta::TorrentState>,
+        pub(crate) disk: Arc<DiskManager>,
         root: std::path::PathBuf,
+        /// Reads of the metainfo, and whether the store has lost it.
+        loads: Arc<std::sync::atomic::AtomicUsize>,
+        lost: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Fixture {
+        /// A path below the folder the torrent saves to.
+        pub(crate) fn file(&self, rel: &str) -> std::path::PathBuf {
+            self.root.join("data").join(rel)
+        }
+
+        /// Count the reads of the metainfo from now on: one per load of the
+        /// hash table.
+        pub(crate) fn count_metainfo_loads(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+            self.loads.store(0, std::sync::atomic::Ordering::SeqCst);
+            self.loads.clone()
+        }
+
+        /// The store has no metainfo for this torrent from now on.
+        pub(crate) fn lose_metainfo(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+            self.lost.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.torrent.release_piece_hashes();
+            self.count_metainfo_loads()
+        }
     }
 
     impl Drop for Fixture {
@@ -2433,7 +2480,7 @@ mod disk_tests {
         fixture_in_pieces(tag, content, content.len())
     }
 
-    fn fixture_in_pieces(tag: &str, content: &[u8], piece_len: usize) -> Fixture {
+    pub(crate) fn fixture_in_pieces(tag: &str, content: &[u8], piece_len: usize) -> Fixture {
         fixture_from(
             tag,
             torrent_bytes_in_pieces("payload.bin", content, piece_len),
@@ -2464,6 +2511,10 @@ mod disk_tests {
         out
     }
 
+    pub(crate) fn multi_fixture(tag: &str, files: &[(&str, &[u8])], piece_len: usize) -> Fixture {
+        fixture_from(tag, multi_torrent_bytes(files, piece_len))
+    }
+
     fn fixture_from(tag: &str, torrent_file: Vec<u8>) -> Fixture {
         let root = std::env::temp_dir().join(format!(
             "typhon-disk-{tag}-{}-{:?}",
@@ -2489,7 +2540,13 @@ mod disk_tests {
         // write look like a hash mismatch. Set before the add: the state
         // copies the source when it is built.
         let blob = torrent_file.clone();
-        mgr.set_blob_source(Arc::new(move |_hash: &str| Some(blob.clone())));
+        let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (counted, gone) = (loads.clone(), lost.clone());
+        mgr.set_blob_source(Arc::new(move |_hash: &str| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (!gone.load(std::sync::atomic::Ordering::SeqCst)).then(|| blob.clone())
+        }));
 
         let (ih, _) = mgr
             .add_torrent_bytes(&torrent_file, data.to_string_lossy().as_ref(), true, false)
@@ -2500,6 +2557,8 @@ mod disk_tests {
             torrent,
             disk,
             root,
+            loads,
+            lost,
         }
     }
 

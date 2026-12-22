@@ -197,6 +197,11 @@ pub struct Daemon {
     /// the coldest slices at once.
     #[serde(default)]
     pub read_cache_mb: Option<i64>,
+    /// Check a piece against its hash before sending it, when it was not
+    /// checked since the torrent was added or its file changed since. Each
+    /// piece is read whole once. Absent = true. Applied live.
+    #[serde(default)]
+    pub verify_on_upload: Option<bool>,
 }
 
 /// The echo service asked when `[daemon] exit_probe_url` is empty.
@@ -278,6 +283,11 @@ impl Daemon {
     /// Put the read cache budget in force, now.
     pub fn apply_read_cache(&self) {
         typhon_engine::disk::ReadCache::process().set_budget(self.read_cache_bytes());
+    }
+
+    /// Put `verify_on_upload` in force, now.
+    pub fn apply_verify_on_upload(&self) {
+        typhon_engine::torrent::proof::set_verify_on_upload(self.verify_on_upload.unwrap_or(true));
     }
 
     /// The API is served over https (`tls_cert` and `tls_key`).
