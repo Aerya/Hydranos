@@ -1,6 +1,6 @@
 # Vendored crates: provenance
 
-Both crates are published on crates.io and substituted here through
+These crates are published on crates.io and substituted here through
 `[patch.crates-io]` in `typhon-engine/Cargo.toml`. `Cargo.toml.orig` in each
 directory is the upstream manifest, untouched. Every local change is listed
 below; anything a diff shows beyond this list is not ours.
@@ -37,19 +37,26 @@ below; anything a diff shows beyond this list is not ours.
 - `src/socket.rs`: `SIO_UDP_CONNRESET` off on new UDP sockets (Windows).
 - `src/socket.rs`: `recv_from` skips a datagram longer than the buffer instead of failing (Windows, error 10040).
 
+## librqbit-utp 0.7.0
+
+- Upstream: https://static.crates.io/crates/librqbit-utp/librqbit-utp-0.7.0.crate
+- sha256 of the .crate: `4f3bfdc73944bc76cab24d5690a98816770040a654c449edf5ff2b9ba22626aa`
+- `src/stream_tx_segments.rs`: an MTU probe taken off the send queue gives its bytes back, so the next segment starts with them.
+- `src/stream_tx_segments.rs`: `calc_pipe` never looks past the end of the send queue.
+
 ## Checking it
 
 From the repository root:
 
 ```sh
-mkdir -p /tmp/prov && for p in librqbit-dht-5.3.1 librqbit-dualstack-sockets-0.7.0; do
+mkdir -p /tmp/prov && for p in librqbit-dht-5.3.1 librqbit-dualstack-sockets-0.7.0 librqbit-utp-0.7.0; do
   curl -fsSL "https://static.crates.io/crates/${p%-*}/$p.crate" -o "/tmp/prov/$p.crate"
   sha256sum "/tmp/prov/$p.crate" && tar xzf "/tmp/prov/$p.crate" -C /tmp/prov
   diff -ru -x target -x .git "/tmp/prov/$p" "third_party/${p%-*}"
 done
 ```
 
-A change to either crate updates this file in the same commit. CI checks it
+A change to any of them updates this file in the same commit. CI checks it
 (`.github/scripts/vendored_guard.py`, job `vendored`): the `.crate` must have the
 sha256 above, a file that differs from it must be listed here, and the files
 that differ are pinned by content in `third_party/vendored.sha256`
