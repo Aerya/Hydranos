@@ -3161,7 +3161,7 @@ async function saveTrackerEditor() {
     out.textContent = t("Saving...");
     try {
         const q = _trkEditAgent && _trkEditAgent !== "local" ? `?agent=${encodeURIComponent(_trkEditAgent)}` : "";
-        const res = await api(`/api/torrents/${_trkEditHash}/trackers${q}`, {
+        const res = await api(`/api/torrents/${encodeURIComponent(_trkEditHash)}/trackers${q}`, {
             method: "POST",
             body: JSON.stringify({ op: "set", tiers }),
         });
@@ -14689,7 +14689,7 @@ async function rssSaveFeed() {
     };
     try {
         const editing = _rssEditingFeed !== null;
-        await api(editing ? `/api/rss/feeds/${_rssEditingFeed}` : "/api/rss/feeds", {
+        await api(editing ? `/api/rss/feeds/${encodeURIComponent(_rssEditingFeed)}` : "/api/rss/feeds", {
             method: editing ? "PATCH" : "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(body),
@@ -14703,7 +14703,7 @@ async function rssSaveFeed() {
 
 async function rssRefresh(id, btn) {
     if (btn) btn.disabled = true;
-    try { await api(`/api/rss/feeds/${id}/refresh`, { method: "POST" }); }
+    try { await api(`/api/rss/feeds/${encodeURIComponent(id)}/refresh`, { method: "POST" }); }
     catch (e) { alert(e.message); }
     updateRss();
 }
@@ -14718,7 +14718,7 @@ async function rssRefreshAll() {
 async function rssDeleteFeed(id) {
     const f = ((_rssState && _rssState.feeds) || []).find(x => x.id === id);
     if (!confirm(t("Delete the feed {name} and its articles?", { name: f ? f.path : id }))) return;
-    try { await api(`/api/rss/feeds/${id}`, { method: "DELETE" }); } catch (e) { alert(e.message); }
+    try { await api(`/api/rss/feeds/${encodeURIComponent(id)}`, { method: "DELETE" }); } catch (e) { alert(e.message); }
     if (_rssOpenFeed === id) rssCloseArticles();
     updateRss();
 }
@@ -14733,7 +14733,7 @@ async function rssOpenArticles(id) {
     document.getElementById("rss-articles-title").textContent = t("Articles of {name}", { name: f.path });
     const body = document.getElementById("rss-articles");
     try {
-        _rssArticles = await api(`/api/rss/feeds/${id}/articles`);
+        _rssArticles = await api(`/api/rss/feeds/${encodeURIComponent(id)}/articles`);
     } catch (e) {
         body.innerHTML = `<tr><td colspan="5">${esc(e.message)}</td></tr>`;
         return;
@@ -14774,7 +14774,7 @@ async function rssDownload(i, btn) {
     const category = document.getElementById("rss-dl-category").value;
     if (btn) btn.disabled = true;
     try {
-        const d = await api(`/api/rss/feeds/${_rssOpenFeed}/download`, {
+        const d = await api(`/api/rss/feeds/${encodeURIComponent(_rssOpenFeed)}/download`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ guid: a.guid, category: category }),
@@ -14789,7 +14789,7 @@ async function rssDownload(i, btn) {
 async function rssMarkAllRead() {
     if (_rssOpenFeed === null) return;
     try {
-        await api(`/api/rss/feeds/${_rssOpenFeed}/read`, {
+        await api(`/api/rss/feeds/${encodeURIComponent(_rssOpenFeed)}/read`, {
             method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
         });
     } catch (e) { alert(e.message); }
