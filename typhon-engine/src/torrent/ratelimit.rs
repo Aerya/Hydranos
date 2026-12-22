@@ -134,25 +134,25 @@ impl RateBucket {
         self.generation.load(Ordering::Relaxed)
     }
 
-    /// Book `n` bytes no earlier than `not_before` (ns since `BASE`), and
-    /// answer when they may go. Unlimited answers `not_before`.
+    /// Book `n` bytes at `now` (ns since `BASE`), and answer when they may go.
+    /// Unlimited answers `now`.
     ///
-    /// GCRA: the bytes may go at `max(not_before, TAT - tau)`, and the TAT then
-    /// moves `n / rate` past whichever is later of itself and that instant.
-    /// `tau` is the burst, in time.
-    fn reserve(&self, n: u64, not_before: u64) -> u64 {
+    /// GCRA: the bytes may go at `max(now, TAT - tau)`, and the TAT then moves
+    /// `n / rate` past whichever is later of itself and that instant. `tau` is
+    /// the burst, in time.
+    fn reserve(&self, n: u64, now: u64) -> u64 {
         let rate = self.rate() as u128;
         if rate == 0 {
-            return not_before;
+            return now;
         }
         let cost = (n as u128 * 1_000_000_000 / rate) as u64;
         let burst = (rate * BURST_WINDOW_NS / 1_000_000_000).max(MIN_BURST_BYTES);
         let tau = (burst * 1_000_000_000 / rate) as u64;
-        let mut send = not_before;
+        let mut send = now;
         let _ = self
             .tat
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |tat| {
-                let s = not_before.max(tat.saturating_sub(tau));
+                let s = now.max(tat.saturating_sub(tau));
                 send = s;
                 Some(tat.max(s).saturating_add(cost))
             });
@@ -264,17 +264,16 @@ impl<'a> Chain<'a> {
 
     /// Book `n` bytes through every limited level, and answer when they may go.
     ///
-    /// Each level books no earlier than the one before it allows: a block held
-    /// by its torrent's cap must not take an engine slot NOW and use it later,
-    /// or the engine would see bytes arrive in a bunch it believes it spread.
+    /// Each level books at `now`, and the latest answer holds. A bucket is one
+    /// date: booked at the end of its torrent's queue, a block would move the
+    /// engine's past everything the other torrents could send until then. Its
+    /// bytes are paid early instead, and go at their torrent's pace.
     fn reserve(&self, n: u64, now: u64) -> u64 {
-        let mut at = now;
-        for b in self.buckets() {
-            if b.is_limited() {
-                at = b.reserve(n, at);
-            }
-        }
-        at
+        self.buckets()
+            .filter(|b| b.is_limited())
+            .map(|b| b.reserve(n, now))
+            .max()
+            .unwrap_or(now)
     }
 
     /// Put back `n` booked bytes that will not move, on every limited level:
@@ -519,6 +518,32 @@ mod tests {
         assert!(
             took >= Duration::from_millis(1600),
             "the engine's 256 KiB/s: {took:?}"
+        );
+    }
+
+    /// A torrent far behind its own cap does not hold the others back: what it
+    /// books is taken from the engine and the client now, not when its turn
+    /// comes.
+    #[tokio::test]
+    async fn a_torrent_behind_its_cap_leaves_the_engine_to_the_others() {
+        let engine = EngineRates::default();
+        let client = Arc::new(RatePair::default());
+        engine.set_client(client.clone());
+        engine.engine.down.set_rate(10 * 1024 * 1024);
+        client.down.set_rate(10 * 1024 * 1024);
+        let (slow, other) = (RatePair::default(), RatePair::default());
+        slow.down.set_rate(100 * 1024);
+        let chain = Chain::new(Some(&slow), &engine, Dir::Down);
+        // Two minutes of its own cap, one and a quarter second of the engine's.
+        chain.settle(0, 12 * 1024 * 1024);
+        assert!(matches!(
+            Gate::default().admit(16384, &chain),
+            Admit::Wait(_)
+        ));
+        let behind = Chain::new(Some(&other), &engine, Dir::Down).behind();
+        assert!(
+            behind < Duration::from_secs(2),
+            "another torrent of the engine would wait {behind:?}"
         );
     }
 
