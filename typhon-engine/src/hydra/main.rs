@@ -700,6 +700,7 @@ async fn async_main(workers: usize) -> anyhow::Result<()> {
     config.daemon.apply_recheck_limits();
     config.daemon.apply_read_cache();
     config.daemon.apply_verify_on_upload();
+    bootstrap::protect_log_for_setup_code(&config, &log_path(&config_path));
     bootstrap::announce_setup_code(&config);
     // Keys the file holds and nothing reads: said once, never fatal -- an old
     // config must still start, but its owner must not believe it acts.
