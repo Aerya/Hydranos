@@ -1620,6 +1620,9 @@ impl TorrentManager {
         // kept on the old path pins the old inode once the move unlinks it.
         let mut kept: Vec<std::path::PathBuf> = Vec::new();
         let mut unverified: Vec<std::path::PathBuf> = Vec::new();
+        // The files of `to_delete` the .torrent lists with no length.
+        let mut listed_empty: std::collections::HashSet<std::path::PathBuf> =
+            std::collections::HashSet::new();
         let to_delete: Option<(Vec<std::path::PathBuf>, LeftFolders)> = if let Some(t) = entry {
             t.is_removed.store(true, Ordering::Relaxed);
             // Its pieces in flight go now, not when the last session
@@ -1640,8 +1643,11 @@ impl TorrentManager {
                 // not proof that the file was ever written by this torrent.
                 let verified = verified_files(&t);
                 let mut owned = Vec::with_capacity(files.len());
-                for (f, own) in files.into_iter().zip(verified) {
+                for (i, (f, own)) in files.into_iter().zip(verified).enumerate() {
                     if own {
+                        if t.meta.files[i].length == 0 {
+                            listed_empty.insert(f.clone());
+                        }
                         owned.push(f);
                     } else {
                         unverified.push(f);
@@ -1693,6 +1699,17 @@ impl TorrentManager {
                 let before = files.len();
                 files.retain(|f| !spare.contains(f));
                 tm.spared = before - files.len();
+                // Listed as empty, and not empty on the disk: not this
+                // torrent's. Looked at here, not above: the disk is not asked
+                // anything while the map is held.
+                files.retain(|f| {
+                    let foreign = listed_empty.contains(f) && holds_bytes(f);
+                    if foreign {
+                        unverified.push(f.clone());
+                    }
+                    !foreign
+                });
+                tm.unverified = unverified.len();
                 let stage = Instant::now();
                 for f in &files {
                     if let Err(e) = std::fs::remove_file(f) {
@@ -4184,8 +4201,19 @@ fn data_files(t: &TorrentState) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+/// Whether `f` is there and is anything but an empty file. A file that cannot
+/// be looked at counts as holding something: it is not known to be empty.
+/// A link is judged by what it leads to.
+fn holds_bytes(f: &std::path::Path) -> bool {
+    match std::fs::metadata(f) {
+        Ok(m) => !m.is_file() || m.len() > 0,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// For each file of the torrent, whether it is the torrent's own to delete:
-/// empty, or carrying at least one piece the torrent has verified. A torrent
+/// listed as empty (the removal then checks that it is, `holds_bytes`), or
+/// carrying at least one piece the torrent has verified. A torrent
 /// with no piece map is whole (added with skip_checking, or loaded complete),
 /// so every one of its files counts.
 fn verified_files(t: &TorrentState) -> Vec<bool> {
@@ -6484,6 +6512,45 @@ mod lifecycle_tests {
             assert!(!dir.join(n).exists(), "{n} is the seed's own");
         }
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A name the .torrent lists with no length is no proof of anything: a
+    /// removal with its data takes such a file only when it is empty, and a
+    /// file with bytes in it -- which this engine never wrote -- stays.
+    #[tokio::test]
+    async fn a_removal_keeps_a_file_with_bytes_the_torrent_lists_as_empty() {
+        for seed_mode in [false, true] {
+            let (mgr, root) = manager(&format!("listed-empty-{seed_mode}"));
+            let dir = root.join("data").join("S");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("a"), [7u8; 100]).unwrap();
+            std::fs::write(dir.join("b"), b"ten bytes!").unwrap();
+            std::fs::write(dir.join("c"), b"").unwrap();
+            let mut bytes = b"d4:infod5:filesl".to_vec();
+            for (name, len) in [("a", 100), ("b", 0), ("c", 0)] {
+                bytes.extend_from_slice(format!("d6:lengthi{len}e4:pathl1:{name}ee").as_bytes());
+            }
+            bytes.extend_from_slice(b"e4:name1:S12:piece lengthi16384e6:pieces20:");
+            bytes.extend_from_slice(&Sha1::digest([7u8; 100]));
+            bytes.extend_from_slice(b"ee");
+            let save = root.join("data").to_string_lossy().into_owned();
+            let ih = mgr
+                .add_torrent_bytes(&bytes, &save, true, seed_mode)
+                .expect("added")
+                .0;
+            if let Some(p) = mgr.get(&ih).unwrap().picker.get() {
+                p.lock().unwrap().set_have(0);
+            }
+            mgr.remove_torrent(&ih, false).expect("removed");
+            assert!(!dir.join("a").exists(), "its own verified file goes");
+            assert_eq!(
+                std::fs::read(dir.join("b")).ok().as_deref(),
+                Some(&b"ten bytes!"[..]),
+                "a file with bytes, listed as empty, was deleted (seed_mode {seed_mode})"
+            );
+            assert!(!dir.join("c").exists(), "an empty file goes");
+            std::fs::remove_dir_all(&root).ok();
+        }
     }
 
     /// ⭐ A check of one file reads its pieces and judges no other: a piece
