@@ -3301,8 +3301,10 @@ async function _showTagPicker(ev) {
     const hoardOnly = [..._selected.entries()].filter(([, v]) => _selMode(v) === "hoard");
     const n = _selAll ? _selCount() : hoardOnly.length;
     if (n === 0) return;
+    const seq = _selSeq;
     let known = [];
     try { known = await api("/api/tags"); } catch (e) { known = []; }
+    if (seq !== _selSeq) return;
     // The ticks show the first row's tags; over a filter there is no first row.
     const firstRow = _selAll ? null : _hoardAllTorrents.find(t => t.info_hash === _selHash(hoardOnly[0][1]));
     const cur = new Set((firstRow && firstRow.tags) || []);
@@ -3543,6 +3545,7 @@ async function fetchHoardPage(force) {
     // A Ctrl+A means the filter it was typed on. Once the filter changes, it
     // would silently mean a different set: drop it instead.
     if (_selAll && _selAll.filter !== _hoardFilterQuery()) {
+        _selSeq++;
         _selAll = null;
         _updateRowHighlights();
     }
@@ -4142,10 +4145,15 @@ const _selected = new Map();
 // selection is rows picked by hand, which live in `_selected`.
 let _selAll = null;   // { filter, view, count, exclude: Map<selKey, item> }
 
+// Moves with every change of the selection, and when a menu shows its count: a
+// Ctrl+A whose answer comes after that is dropped, the later gesture wins.
+let _selSeq = 0;
+
 function _selCount() {
     return _selAll ? Math.max(0, _selAll.count - _selAll.exclude.size) : _selected.size;
 }
 function _clearSelection() {
+    _selSeq++;
     _selAll = null;
     _selected.clear();
 }
@@ -4604,6 +4612,10 @@ async function _pinSelected(on) {
 // Start `action` on the selection (or on `selection` when given) and wait for
 // it. Returns the finished job, or null if it never started. The progress
 // panel below follows it on the way.
+//
+// An action that asks something first takes `_selectionPayload()` BEFORE it
+// asks and hands it over here: the selection can change under an open dialog,
+// and the answer was about the one it named.
 async function _runSelection(action, params, label, selection) {
     const body = { selection: selection || _selectionPayload(), params: params || {} };
     for (;;) {
@@ -5038,16 +5050,20 @@ async function _selectAllFiltered() {
     // Only the COUNT comes back: the daemon resolves the filter itself when an
     // action runs, with the function that answers this very page.
     const filter = _hoardFilterQuery();
+    const seq = ++_selSeq;
     let count = null;
     try {
         const d = await api("/api/hoard/page?" + (filter ? filter + "&" : "") + "limit=1");
         if (d && typeof d.filtered === "number") count = d.filtered;
     } catch (e) { count = null; }
+    if (seq !== _selSeq) return;
     if (count === null) {
         hydraNotify(t("Could not count the torrents this filter matches."));
         return;
     }
     if (!count || filter !== _hoardFilterQuery()) return;
+    // An open menu says how many it acts on, and that was the selection before.
+    _hideCtxMenu();
     _clearSelection();
     _selAll = { filter: filter, view: "hoard", count: count, exclude: new Map() };
     _anchorHash = null;
@@ -5098,6 +5114,7 @@ function _selectAllRace() {
     const torrents = _raceTorrents || [];
     const matched = query ? torrents.filter(t => _searchMatches(t, query)) : torrents;
     if (!matched.length) return;
+    _hideCtxMenu();
     _clearSelection();
     for (const t of matched) {
         const agent = t.agent || "local";
@@ -5174,6 +5191,7 @@ function handleRowClick(e, hash, mode) {
         return;
     }
     if (e.ctrlKey || e.metaKey) {
+        _selSeq++;
         if (_selAll) {
             // Over a Ctrl+A, a Ctrl+click takes a row out, or puts it back.
             if (_selAll.exclude.has(key)) _selAll.exclude.delete(key);
@@ -5215,6 +5233,7 @@ function _updateRowHighlights() {
 
 function _showCtxMenu(x, y) {
     const menu = document.getElementById("ctx-menu");
+    _selSeq++;
     const count = _selCount();
     // Over a filter, the rows are not in the page: offer every action and let
     // the daemon skip what does not apply to a given torrent.
@@ -5755,8 +5774,8 @@ async function _showCategoryPicker(ev, move) {
 // would break hardlinks. Resolves to the first job with the second run's
 // outcomes merged into its counts (still carrying the progress panel to note
 // on), or null when the selection could not start.
-async function _runMoveSelection(action, params, label) {
-    const j = await _runSelection(action, params, label);
+async function _runMoveSelection(action, params, label, selection) {
+    const j = await _runSelection(action, params, label, selection);
     if (!j) return null;
     const tally = Object.assign({}, j.tally || {});
     let failed = j.failed || 0;
@@ -5838,6 +5857,7 @@ async function _setLocationSelected() {
     _hideCtxMenu();
     const count = _selCount();
     if (count === 0) return;
+    const selection = _selectionPayload();
     // One torrent: start from where it is now, the usual edit being a folder
     // next to it. Several: they need not share a folder, so nothing to offer.
     let current = "";
@@ -5856,7 +5876,7 @@ async function _setLocationSelected() {
     if (location === null) return;
     const target = location.trim();
     if (!target || target === current.replace(/\/+$/, "")) return;
-    const j = await _runMoveSelection("location", { location: target, allow_breaking_hardlinks: false }, label);
+    const j = await _runMoveSelection("location", { location: target, allow_breaking_hardlinks: false }, label, selection);
     if (!j) return;
     const moving = (j.tally && j.tally.moving) || 0;
     if (moving > 0) {
@@ -5989,6 +6009,7 @@ async function _limitRateSelected() {
     _hideCtxMenu();
     const count = _selCount();
     if (count === 0) return;
+    const selection = _selectionPayload();
     // One torrent: start from its current caps. Several: they need not share
     // one, so the fields start empty, which leaves each torrent's as it is.
     let up = "", down = "";
@@ -6011,7 +6032,7 @@ async function _limitRateSelected() {
     if (v.up !== "" && Number.isFinite(Number(v.up))) params.up_kib = num(v.up);
     if (v.down !== "" && Number.isFinite(Number(v.down))) params.down_kib = num(v.down);
     if (!("up_kib" in params) && !("down_kib" in params)) return;
-    const j = await _runSelection("limits", params, label);
+    const j = await _runSelection("limits", params, label, selection);
     if (j) _bulkNote(j, "");
 }
 
@@ -6039,6 +6060,7 @@ async function _shareLimitsSelected() {
     _hideCtxMenu();
     const count = _selCount();
     if (count === 0) return;
+    const selection = _selectionPayload();
     let cur = { ratio_limit: "", seeding_time_limit: "", inactive_seeding_time_limit: "" };
     if (!_selAll && count === 1) {
         const h = _selHash([..._selected.values()][0]);
@@ -6085,7 +6107,7 @@ async function _shareLimitsSelected() {
     read(s, "seeding_time_limit", true);
     read(i, "inactive_seeding_time_limit", true);
     if (Object.keys(params).length === 0) return;
-    const j = await _runSelection("share_limits", params, label);
+    const j = await _runSelection("share_limits", params, label, selection);
     if (j) _bulkNote(j, "");
 }
 
@@ -6252,6 +6274,9 @@ async function _pauseSelected(paused) {
     _hideCtxMenu();
     const action = paused ? "stop" : "start";
     const n = _selCount();
+    const selection = _selectionPayload();
+    const explicit = !_selAll;
+    const hoard = [..._selected.values()].filter(v => _selMode(v) === "hoard").map(v => _selHash(v));
 
     // Confirm anything big enough to be hard to undo.
     if (n > BULK_CONFIRM_THRESHOLD) {
@@ -6259,9 +6284,7 @@ async function _pauseSelected(paused) {
             ? t("Stop {n} torrents?", { n: fmtInt(n) })
             : t("Start {n} torrents?", { n: fmtInt(n) }))) return;
     }
-    const explicit = !_selAll;
-    const hoard = [..._selected.values()].filter(v => _selMode(v) === "hoard").map(v => _selHash(v));
-    const j = await _runSelection(action, {}, paused ? t("Stop") : t("Start"));
+    const j = await _runSelection(action, {}, paused ? t("Stop") : t("Start"), selection);
     if (!j) return;
     // Rows repaint from what the daemon confirmed: a clean run marks the rows
     // in hand, anything else refetches rather than claim a state it may not have.
@@ -6290,6 +6313,7 @@ async function _recheckSelected() {
 async function _exportSelected(format) {
     _hideCtxMenu();
     if (!_selCount()) return;
+    const selection = _selectionPayload();
     let strip = false;
     if (format === "zip") {
         const choice = await hydraDialog(
@@ -6318,7 +6342,7 @@ async function _exportSelected(format) {
         form.appendChild(i);
     };
     field("format", format);
-    field("selection", JSON.stringify(_selectionPayload()));
+    field("selection", JSON.stringify(selection));
     if (strip) field("strip_trackers", "1");
     document.body.appendChild(form);
     form.submit();
@@ -6367,14 +6391,15 @@ function _exportLoaded(frame) {
 async function _removeSelected(deleteFiles) {
     _hideCtxMenu();
     const n = _selCount();
+    const selection = _selectionPayload();
+    const hashes = new Set([..._selected.values()].map(v => _selHash(v)));
     if (n > BULK_CONFIRM_THRESHOLD) {
         if (!await hydraConfirm(deleteFiles
             ? t("Remove {n} torrents and delete their files?", { n: fmtInt(n) })
             : t("Remove {n} torrents?", { n: fmtInt(n) }), undefined, t("Remove"), true)) return;
     }
-    const hashes = new Set([..._selected.values()].map(v => _selHash(v)));
     const j = await _runSelection("remove", { delete_files: !!deleteFiles },
-        deleteFiles ? t("Remove + delete files") : t("Remove torrent"));
+        deleteFiles ? t("Remove + delete files") : t("Remove torrent"), selection);
     _clearSelection();
     _updateRowHighlights();
     if (!j) return;
