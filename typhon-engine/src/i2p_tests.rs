@@ -587,6 +587,35 @@ async fn i2p_destination_encodings_share_one_handle() {
     session.close();
 }
 
+/// The destination a name is dialled at is the one encoding of its bytes,
+/// whatever spelling of them a tracker listed since.
+#[tokio::test]
+async fn i2p_another_spelling_of_a_destination_does_not_replace_it() {
+    let router = router(vec![]).await;
+    let session = Session::start(&router.at.to_string()).await.unwrap();
+    let full = "A".repeat(516);
+    let addr = session.register(&full).unwrap();
+    // Bytes after the padding, and a last character that adds no byte.
+    for other in [
+        format!("{full}=A"),
+        format!("{full}==="),
+        format!("{full}A"),
+    ] {
+        if let Ok(same) = session.register(&other) {
+            assert_eq!(same, addr);
+        }
+        let _ = connect_handle(&session, addr).await.unwrap();
+        let log = router.log.lock().unwrap();
+        let dialled = log
+            .iter()
+            .rev()
+            .find(|q| q.starts_with("STREAM CONNECT "))
+            .unwrap();
+        assert_eq!(field(dialled, "DESTINATION="), Some(full.as_str()));
+    }
+    session.close();
+}
+
 #[tokio::test]
 async fn i2p_standard_trackers_are_refused_before_dns_including_scrape() {
     for url in [

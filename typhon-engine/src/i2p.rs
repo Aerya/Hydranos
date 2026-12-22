@@ -162,6 +162,24 @@ fn decode_destination(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// The one spelling of a destination's bytes: I2P's base64 alphabet, padded.
+fn encode_destination(raw: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-~";
+    let mut out = String::with_capacity(raw.len().div_ceil(3) * 4);
+    for chunk in raw.chunks(3) {
+        let byte = |i: usize| chunk.get(i).copied().unwrap_or(0) as u32;
+        let value = (byte(0) << 16) | (byte(1) << 8) | byte(2);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[((value >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 /// Shared pre-DNS network boundary for announce, scrape and magnet trackers.
 pub fn validate_tracker(url: &str, i2p: bool) -> Result<(), String> {
     let parsed = url::Url::parse(url).map_err(|_| "invalid tracker URL")?;
@@ -354,8 +372,11 @@ impl Session {
     /// closed: the adapter refuses unknown handles instead of dialling an IP.
     pub fn register(&self, destination: &str) -> Result<SocketAddr, String> {
         let destination = destination.strip_suffix(".i2p").unwrap_or(destination);
+        // Several spellings decode to the same bytes (what follows the padding,
+        // a last character that adds none) and so to the same name. The one
+        // kept for that name is ours, not the one a tracker wrote.
         let target = if b64_destination(destination) {
-            destination.to_string()
+            encode_destination(&decode_destination(destination)?)
         } else if i2p_name(&format!("{destination}.i2p")) && destination.ends_with(".b32") {
             format!("{destination}.i2p")
         } else {
