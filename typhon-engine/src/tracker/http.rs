@@ -129,6 +129,55 @@ pub(crate) fn without_markers(text: &str) -> String {
     text.replace("[retry-", "[retry ")
 }
 
+/// Most characters kept of a tracker's refusal. It is held per torrent, logged
+/// and served by the API for as long as the error lasts.
+const MAX_REASON: usize = 500;
+
+/// Most characters kept of a tracker's warning, which the announcer masks and
+/// cuts further before logging it. Cut between two words, as a refusal is.
+const MAX_WARNING: usize = 4096;
+
+/// A tracker's refusal as it is kept: at most `MAX_REASON` characters, control
+/// characters escaped, unable to pass for one of our markers.
+///
+/// Cut between two words: the announcer masks the keys a refusal quotes, and
+/// would not recognise half of one.
+pub(crate) fn refusal_words(text: &str) -> String {
+    let kept = match cut_at_word(text, MAX_REASON) {
+        None => "(reason too long to show)".to_string(),
+        Some(head) if head.len() == text.len() => escape_controls(head),
+        Some(head) => format!("{}...", escape_controls(head)),
+    };
+    without_markers(&kept)
+}
+
+/// The start of `text`, at most `max` characters, ending between two words.
+/// `None` when it is longer than that and has no space to be cut at.
+fn cut_at_word(text: &str, max: usize) -> Option<&str> {
+    let Some((end, next)) = text.char_indices().nth(max) else {
+        return Some(text);
+    };
+    let head = &text[..end];
+    if next.is_whitespace() {
+        return Some(head);
+    }
+    head.rfind(char::is_whitespace).map(|at| &head[..at])
+}
+
+/// `text` with its control characters escaped: a line break in a tracker's
+/// words would otherwise write a line of its own in a text log.
+fn escape_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// The retry hint carried by an announce error, if any.
 ///
 /// Errors cross the crate boundary as strings -- the runner classifies them,
@@ -448,7 +497,7 @@ pub(crate) fn parse_announce_response(data: &[u8]) -> Result<AnnounceResponse, S
     // sends it as an integer or raw bytes is still refusing us.
     if let Some(reason) = dict.get("failure reason") {
         let msg = text_of(reason).unwrap_or_else(|| "(unreadable failure reason)".into());
-        let msg = without_markers(&msg);
+        let msg = refusal_words(&msg);
         // BEP 31: a refusal may say when to come back, or never to.
         let hint = match dict.get("retry in") {
             Some(v) if v.as_int().is_some() => {
@@ -494,6 +543,11 @@ pub(crate) fn parse_announce_response(data: &[u8]) -> Result<AnnounceResponse, S
     let warning = dict
         .get("warning message")
         .and_then(text_of)
+        .map(|s| {
+            cut_at_word(&s, MAX_WARNING)
+                .unwrap_or("(warning too long to show)")
+                .to_string()
+        })
         .filter(|s| !s.is_empty());
 
     // Parse compact peers (6 bytes each: 4 IP + 2 port)
@@ -810,7 +864,7 @@ async fn http_error(resp: reqwest::Response) -> String {
         .chars()
         .take(200)
         .collect();
-    let snip = without_markers(&snip);
+    let snip = without_markers(&escape_controls(&snip));
     // A page that only repeats the status ("429 Too Many Requests") says
     // nothing the status does not.
     let head = match snip.trim() {
@@ -1752,5 +1806,79 @@ mod forged_marker_tests {
             Some(RetryHint::After(std::time::Duration::from_secs(300))),
             "{e}"
         );
+    }
+}
+
+#[cfg(test)]
+mod refusal_text_tests {
+    use super::*;
+
+    fn refusal(reason: &str) -> String {
+        let body = format!("d14:failure reason{}:{reason}e", reason.len());
+        parse_announce_response(body.as_bytes()).unwrap_err()
+    }
+
+    /// ⭐ A tracker's refusal is kept per torrent, logged and served: it is cut,
+    /// on a word so that half a key is never left, and holds no line break.
+    #[test]
+    fn a_refusal_is_cut_and_holds_no_control_character() {
+        let err = refusal(&"spam\nforged ".repeat(20_000));
+        assert!(err.len() < 1000, "{} bytes", err.len());
+        assert!(!err.chars().any(char::is_control), "{err}");
+        assert!(err.starts_with("tracker: spam\\nforged"), "{err}");
+
+        // A key across the cut goes whole.
+        for pad in 440..520 {
+            let err = refusal(&format!("{} 0123456789abcdef tail", "x".repeat(pad)));
+            assert!(
+                err.contains("0123456789abcdef") || !err.contains("0123"),
+                "half a key at {pad}: {err}"
+            );
+        }
+        assert!(refusal(&"x".repeat(200_000)).len() < 1000);
+        assert_eq!(
+            refusal("unregistered torrent"),
+            "tracker: unregistered torrent"
+        );
+
+        let body = format!(
+            "d8:intervali1800e15:warning message200000:{}e",
+            "w ".repeat(100_000)
+        );
+        let r = parse_announce_response(body.as_bytes()).unwrap();
+        assert!(
+            r.warning.unwrap().len() < 10_000,
+            "a warning is bounded too"
+        );
+
+        // Nor is half a key left at the end of a warning.
+        for pad in 4070..4100 {
+            let text = format!("{} 0123456789abcdef tail", "x".repeat(pad));
+            let body = format!("d8:intervali1800e15:warning message{}:{text}e", text.len());
+            let r = parse_announce_response(body.as_bytes()).unwrap();
+            let kept = r.warning.unwrap();
+            assert!(
+                kept.contains("0123456789abcdef") || !kept.contains("0123"),
+                "half a key at {pad}"
+            );
+        }
+    }
+
+    /// The same words over UDP and from a scrape.
+    #[test]
+    fn a_refusal_over_udp_or_from_a_scrape_is_cleaned_too() {
+        let long = "spam\nforged ".repeat(300);
+        let mut buf = vec![0, 0, 0, 3, 0, 0, 0, 7];
+        buf.extend_from_slice(long.as_bytes());
+        let udp = crate::tracker::udp::reply_body(&buf, 7, 1).unwrap_err();
+        let body = format!("d14:failure reason{}:{long}e", long.len());
+        let scrape = crate::tracker::scrape::parse_http_scrape(body.as_bytes())
+            .map(|v| v.len())
+            .unwrap_err();
+        for err in [udp, scrape] {
+            assert!(err.starts_with("tracker: spam"), "{err}");
+            assert!(err.len() < 1000, "{} bytes", err.len());
+            assert!(!err.chars().any(char::is_control), "{err}");
+        }
     }
 }

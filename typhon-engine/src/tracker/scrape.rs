@@ -147,7 +147,9 @@ pub fn parse_http_scrape(data: &[u8]) -> Result<Vec<ScrapeEntry>, String> {
             }
             b"failure reason" => {
                 let why = p.bytes()?;
-                return Err(format!("tracker: {}", String::from_utf8_lossy(why)));
+                let why = String::from_utf8_lossy(why);
+                let why = crate::tracker::http::refusal_words(&why);
+                return Err(format!("tracker: {why}"));
             }
             _ => p.skip()?,
         }
