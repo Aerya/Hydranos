@@ -1500,6 +1500,13 @@ pub async fn fetch_metainfo(
         NodeBodyError::TooLarge(m) => NodeBodyError::message(m),
         NodeBodyError::Unreadable => "the .torrent could not be read".to_string(),
     })?;
+    // The caller asked for one torrent by its hash: whatever else the node
+    // answers with is not added in its place.
+    let got = typhon_engine::torrent::metainfo::parse_torrent_bytes(&blob)
+        .map_err(|_| "the node's answer is not a .torrent".to_string())?;
+    if !typhon_engine::torrent::hex_encode(&got.info_hash).eq_ignore_ascii_case(info_hash) {
+        return Err("the node answered with another torrent than the one asked for".into());
+    }
 
     // Which port to dial. Read from the node rather than assumed: an engine on
     // its own tunnel listens where its own session says, and guessing 16372
@@ -2276,7 +2283,7 @@ mod relay_tests {
             serde_json::json!([{"id":"hidden", "network":"i2p", "listen_port":1234}]),
         ))
         .await;
-        assert!(fetch_metainfo(&node.url, "k", HASH, "hidden")
+        assert!(fetch_metainfo(&node.url, "k", &metainfo().1, "hidden")
             .await
             .unwrap_err()
             .contains("I2P"));
@@ -2885,11 +2892,21 @@ mod relay_tests {
 
     // ---- fetch_metainfo ----------------------------------------------------------
 
+    /// A small .torrent and its info hash.
+    fn metainfo() -> (Vec<u8>, String) {
+        let mut b =
+            b"d4:infod6:lengthi16384e4:name4:held12:piece lengthi16384e6:pieces20:".to_vec();
+        b.extend_from_slice(&[0xCD; 20]);
+        b.extend_from_slice(b"ee");
+        let meta = typhon_engine::torrent::metainfo::parse_torrent_bytes(&b).unwrap();
+        (b, typhon_engine::torrent::hex_encode(&meta.info_hash))
+    }
+
     fn metainfo_node(engines: serde_json::Value) -> Router {
         Router::new()
             .route(
                 "/api/torrents/:hash/torrent",
-                get(|| async { (axum::http::StatusCode::OK, vec![0x64u8, 0x65, 0x00, 0xff]) }),
+                get(|| async { (axum::http::StatusCode::OK, metainfo().0) }),
             )
             .route(
                 "/api/engines",
@@ -2909,11 +2926,13 @@ mod relay_tests {
             {"id": "vpn1", "listen_port": 16380}
         ])))
         .await;
-        let (blob, port) = fetch_metainfo(&node.url, "k", HASH, "vpn1").await.unwrap();
-        assert_eq!(blob, vec![0x64, 0x65, 0x00, 0xff]);
+        let (blob, port) = fetch_metainfo(&node.url, "k", &metainfo().1, "vpn1")
+            .await
+            .unwrap();
+        assert_eq!(blob, metainfo().0);
         assert_eq!(port, 16380);
         assert_eq!(
-            fetch_metainfo(&node.url, "k", HASH, "race")
+            fetch_metainfo(&node.url, "k", &metainfo().1, "race")
                 .await
                 .unwrap()
                 .1,
@@ -2928,19 +2947,19 @@ mod relay_tests {
         ))
         .await;
         assert_eq!(
-            fetch_metainfo(&node.url, "k", HASH, "vpn9")
+            fetch_metainfo(&node.url, "k", &metainfo().1, "vpn9")
                 .await
                 .unwrap_err(),
             "the node has no engine named vpn9"
         );
         assert_eq!(
-            fetch_metainfo(&node.url, "k", HASH, "race")
+            fetch_metainfo(&node.url, "k", &metainfo().1, "race")
                 .await
                 .unwrap_err(),
             "race has no listening port on that node"
         );
         assert_eq!(
-            fetch_metainfo(&node.url, "k", HASH, "hoard")
+            fetch_metainfo(&node.url, "k", &metainfo().1, "hoard")
                 .await
                 .unwrap_err(),
             "the node has no engine named hoard",
@@ -2948,7 +2967,7 @@ mod relay_tests {
         );
         let node = fake_node(metainfo_node(serde_json::json!({"not": "a list"}))).await;
         assert_eq!(
-            fetch_metainfo(&node.url, "k", HASH, "race")
+            fetch_metainfo(&node.url, "k", &metainfo().1, "race")
                 .await
                 .unwrap_err(),
             "the node has no engine named race"
@@ -2982,11 +3001,14 @@ mod relay_tests {
     #[tokio::test]
     async fn a_fetch_whose_engine_list_is_broken_says_so() {
         let app = Router::new()
-            .route("/api/torrents/:hash/torrent", get(|| async { "bytes" }))
+            .route(
+                "/api/torrents/:hash/torrent",
+                get(|| async { metainfo().0 }),
+            )
             .route("/api/engines", get(|| async { "<html>" }));
         let node = fake_node(app).await;
         assert_eq!(
-            fetch_metainfo(&node.url, "k", HASH, "race")
+            fetch_metainfo(&node.url, "k", &metainfo().1, "race")
                 .await
                 .unwrap_err(),
             "the node's engine list did not parse"

@@ -20983,6 +20983,10 @@ mod api_wireguard_route_tests;
 mod api_release_check_identity_tests;
 
 #[cfg(test)]
+#[path = "api_node_fetch_tests.rs"]
+mod api_node_fetch_tests;
+
+#[cfg(test)]
 #[path = "api_job_view_tests.rs"]
 mod api_job_view_tests;
 
