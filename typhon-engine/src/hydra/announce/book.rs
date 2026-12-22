@@ -21,6 +21,14 @@ use typhon_engine::tracker::http::{retry_hint, AnnounceResponse, RetryHint};
 /// The interval of a tracker that states none: the runner's default wait.
 const DEFAULT_PACE: u32 = 30 * 60;
 
+/// How long a tracker that answered no is left alone: the wait it gets when it
+/// is the torrent's only tracker, less a minute so that a pass coming back
+/// after that very wait finds it open.
+const REFUSED_PACE: i64 = DEFAULT_PACE as i64 - 60;
+/// The same while the torrent downloads in a race: a tracker still taking the
+/// upload in is worth asking sooner.
+const REFUSED_PACE_RACING: i64 = 5 * 60;
+
 /// What to do with one tracker on this pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -193,6 +201,34 @@ pub fn record(
     }
 }
 
+/// Give a tracker that answered no a pace: another tracker's short interval
+/// brings the pass back, not this one's announce with it. Never longer than
+/// the interval it stated itself. Same floor as `min interval`: a person's
+/// re-announce and a new session cross it. One that said itself when to come
+/// back (`retry in`, `Retry-After`) is taken at its word instead.
+pub fn hold_refused(slot: &mut TrackerSlot, now: i64, racing: bool) {
+    if now < slot.hint_until {
+        return;
+    }
+    let own = match slot.pace {
+        0 => REFUSED_PACE,
+        p => i64::from(p).min(REFUSED_PACE),
+    };
+    let hold = if racing {
+        own.min(REFUSED_PACE_RACING)
+    } else {
+        own
+    };
+    slot.not_before = slot.not_before.max(now + hold);
+}
+
+/// Whether the last word of this tracker is a failure, and not a request to
+/// wait (`retry in`, `Retry-After`) still running: its floor is then ours, not
+/// the sign that it has us.
+fn failed_last(slot: &TrackerSlot, now: i64) -> bool {
+    slot.last_class != 0 && now >= slot.hint_until
+}
+
 /// The breaker would not let an announce go to this tracker: it is down as far
 /// as we know, which is not the same as dead. Marked so that a torrent whose
 /// other trackers said "unregistered" is not read as dead on the strength of a
@@ -322,9 +358,10 @@ pub fn registration_pending(book: &[TrackerSlot], max_attempts: u8) -> bool {
 ///
 /// A tracker we are registered with and that asked for quiet is up: moving
 /// to the next tier would register us twice. One that never answered is not
-/// holding us, and the next tier is exactly what it is for.
-pub fn holds_us(slot: &TrackerSlot, why: Why) -> bool {
-    why == Why::Floor && slot.started
+/// holding us, and the next tier is exactly what it is for; neither is one
+/// whose last answer was no.
+pub fn holds_us(slot: &TrackerSlot, why: Why, now: i64) -> bool {
+    why == Why::Floor && slot.started && !failed_last(slot, now)
 }
 
 /// How long before a tracker held back by a floor (`min interval`, `retry
@@ -354,10 +391,11 @@ pub fn earliest_open(book: &[TrackerSlot], now: i64) -> Duration {
 ///
 /// The latest, not the earliest (`earliest_open`): in a hoard the tier that
 /// holds us ends the pass, so a pass sent while the first tracker's floor
-/// still holds tells nobody anything, and comes back an interval later.
+/// still holds tells nobody anything, and comes back an interval later. A
+/// tracker whose last answer was no does not hold the others back.
 pub fn all_open(book: &[TrackerSlot], now: i64) -> Duration {
     book.iter()
-        .filter(|s| !s.disabled && s.started)
+        .filter(|s| !s.disabled && s.started && !failed_last(s, now))
         .map(|s| (s.not_before.max(s.hint_until) - now).max(0) as u64)
         .max()
         .map(Duration::from_secs)
@@ -543,6 +581,40 @@ mod tests {
 
     // --- floors ------------------------------------------------------------
 
+    /// A tracker that answered no waits, at most its own interval, less in a
+    /// race; a forced announce and a new session do not. It does not count as
+    /// holding us, unless it asked for the wait itself.
+    #[test]
+    fn a_refusal_is_paced() {
+        let no: Result<AnnounceResponse, String> = Err("tracker: closed".into());
+        let mut s = TrackerSlot::default();
+        record(&mut s, "started", &no, 1000);
+        hold_refused(&mut s, 1000, false);
+        assert_eq!(step(&s, 1060, false, false, false), Step::Skip(Why::Floor));
+        assert_eq!(step(&s, 1060, false, false, true), Step::Send("started"));
+        assert_eq!(step(&s, 2740, false, false, false), Step::Send("started"));
+
+        let mut racing = TrackerSlot::default();
+        record(&mut racing, "started", &no, 1000);
+        hold_refused(&mut racing, 1000, true);
+        assert_eq!(
+            step(&racing, 1300, false, false, false),
+            Step::Send("started")
+        );
+
+        // Its own interval, when shorter; and it no longer holds the tier, nor
+        // a bump back.
+        let mut had = started();
+        had.pace = 120;
+        record(&mut had, "", &no, 1000);
+        hold_refused(&mut had, 1000, false);
+        assert_eq!(had.not_before, 1120);
+        assert!(!holds_us(&had, Why::Floor, 1060));
+        assert_eq!(all_open(std::slice::from_ref(&had), 1060), Duration::ZERO);
+        had.hint_until = 1100;
+        assert!(holds_us(&had, Why::Floor, 1060), "it asked for the wait");
+    }
+
     /// ⭐ `min interval` is a floor nothing crosses: not the periodic announce,
     /// not a bump, not a race.
     #[test]
@@ -578,7 +650,7 @@ mod tests {
         b.completed_owed = true;
         assert_eq!(step(&b, 1060, false, false, false), Step::Send("completed"));
         // Hoard: a tracker that holds us on its pace still ends the tier.
-        assert!(holds_us(&started(), Why::Floor));
+        assert!(holds_us(&started(), Why::Floor, 100));
         // No interval stated: the default, and a `min interval` above it wins.
         let mut c = TrackerSlot::default();
         record(&mut c, "started", &answer(0), 1000);
@@ -871,8 +943,8 @@ mod tests {
     /// does not, and failing over to the next tier is what tiers are for.
     #[test]
     fn a_quiet_tracker_holds_its_tier_and_a_dead_one_does_not() {
-        assert!(holds_us(&started(), Why::Floor));
-        assert!(!holds_us(&TrackerSlot::default(), Why::Floor));
+        assert!(holds_us(&started(), Why::Floor, 100));
+        assert!(!holds_us(&TrackerSlot::default(), Why::Floor, 100));
         assert_eq!(
             step(&started(), 0, true, false, false),
             Step::Skip(Why::TierDone)

@@ -727,6 +727,8 @@ pub(super) async fn announce_one(
     // Any tracker answered 429: reported to the scheduler's concurrency control.
     let mut throttled = false;
     let mut timed_out = false;
+    // Trackers that answered no on this pass (`book::hold_refused`).
+    let mut refused: Vec<u64> = Vec::new();
     // What each request met, by the host it went to: the scheduler regulates
     // per tracker, and the two flags above cannot say which one asked for less.
     let mut results: Vec<scheduler::HostResult> = Vec::new();
@@ -746,6 +748,10 @@ pub(super) async fn announce_one(
                 .unwrap_or_else(|e| e.into_inner());
             for slot in book.iter_mut() {
                 slot.pace = 0;
+                // So is the wait after a failure (`book::hold_refused`).
+                if slot.last_class != 0 {
+                    slot.not_before = 0;
+                }
             }
         }
     }
@@ -800,7 +806,7 @@ pub(super) async fn announce_one(
                         job.forced,
                     );
                     if let book::Step::Skip(why) = st {
-                        if mode == Mode::Hoard && book::holds_us(slot, why) {
+                        if mode == Mode::Hoard && book::holds_us(slot, why, now) {
                             tier_done = true;
                         }
                         // A tracker left alone for its own pace is due again
@@ -1076,6 +1082,13 @@ pub(super) async fn announce_one(
                         // race's registration retries -- would set the whole
                         // host aside for ten minutes.
                         breaker_record(breaker, &endpoint, tracker_url, Some((kind, e.as_str())));
+                        if event != "stopped"
+                            && (proves_alive(kind)
+                                || book::is_refusal(&e)
+                                || (req.udp.is_none() && server_answered(&e)))
+                        {
+                            refused.push(typhon_engine::torrent::meta::tracker_key(tracker_url));
+                        }
                         if kind == "rate_limited" {
                             throttled = true;
                             tier_rate_limited = true;
@@ -1190,6 +1203,16 @@ pub(super) async fn announce_one(
         };
     if registration_retry {
         next_in = book::REGISTRATION_RETRY;
+    } else if !refused.is_empty() {
+        let now = typhon_engine::torrent::meta::now_secs();
+        let racing = mode == Mode::Race && left > 0;
+        let mut book = torrent
+            .announce_book
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for slot in book.iter_mut().filter(|s| refused.contains(&s.key)) {
+            book::hold_refused(slot, now, racing);
+        }
     }
     // Coming back before any tracker will accept us is a wasted wake-up.
     {
@@ -3535,6 +3558,78 @@ mod announce_one_tests {
             assert_eq!(t.queries().len(), 5, "{tag}");
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    /// ⭐ A tracker that answers no keeps the pace it would have alone: another
+    /// tracker's short interval does not bring it an announce a minute.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_short_interval_does_not_re_announce_a_tracker_that_refuses() {
+        const SHORT: &[u8] = b"d8:intervali60e5:peers0:e";
+        const UNREG: &[u8] = b"d14:failure reason20:unregistered torrente";
+        for (i, b) in [
+            recording_tracker(UNREG).await,
+            status_tracker(404, None).await,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let a = recording_tracker(SHORT).await;
+            let (mgr, root) = manager(&format!("refuse-pace{i}"));
+            let hash = add(&mgr, "refusepace", &a.url);
+            *state(&mgr, &hash).live_trackers.write() =
+                vec![vec![a.url.clone()], vec![b.url.clone()]];
+            let (policy, breaker, cache) = parts();
+            run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+            assert_eq!((a.queries().len(), b.queries().len()), (1, 1));
+            age_book(&mgr, &hash, 60);
+            run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+            assert_eq!(a.queries().len(), 2, "A is due again");
+            assert_eq!(b.queries().len(), 1, "B said no a minute ago");
+            // Due by the default interval, as when it is the only tracker.
+            age_book(&mgr, &hash, 1740);
+            run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+            assert_eq!(b.queries().len(), 2, "B is asked half an hour on");
+            // A person's re-announce crosses it.
+            announce_one(
+                &mgr,
+                &policy,
+                &breaker,
+                &cache,
+                16371,
+                Mode::Hoard,
+                Job {
+                    info_hash: hash.clone(),
+                    first: false,
+                    forced: true,
+                },
+            )
+            .await;
+            assert_eq!(b.queries().len(), 3, "forced");
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    /// While a tracker that had us refuses, the fail-over tier keeps being
+    /// announced to at its own interval.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_fail_over_is_kept_while_the_first_tracker_refuses() {
+        const SHORT: &[u8] = b"d8:intervali60e5:peers0:e";
+        let first = scripted_tracker(&[OPEN_BODY, b"d14:failure reason6:closede"]).await;
+        let second = recording_tracker(SHORT).await;
+        let (mgr, root) = manager("refuse-failover");
+        let hash = add_private(&mgr, "refusefail", &first.url);
+        *state(&mgr, &hash).live_trackers.write() =
+            vec![vec![first.url.clone()], vec![second.url.clone()]];
+        let (policy, breaker, cache) = parts();
+        run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        assert_eq!(second.queries().len(), 0, "the first tier has us");
+        age_book(&mgr, &hash, 1800);
+        run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        assert_eq!(second.queries().len(), 1, "refused: fail over");
+        age_book(&mgr, &hash, 60);
+        run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        assert_eq!(second.queries().len(), 2, "the fail-over is due again");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Nothing is said while the data is being checked.
