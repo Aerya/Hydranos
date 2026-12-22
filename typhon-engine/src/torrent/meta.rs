@@ -1706,6 +1706,33 @@ pub fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Unix seconds that only move at the pace of real time: what an interval is
+/// measured on. The wall clock can be set forward by a month in one go (a
+/// machine with no clock battery, then NTP); this one stays where it was and
+/// goes on from there. A clock set back is followed.
+fn steady_now_secs() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static LEAD: AtomicI64 = AtomicI64::new(i64::MAX);
+    let ran = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as i64;
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    steady_secs(&LEAD, wall, ran)
+}
+
+/// `steady_now_secs` on the clocks given: `wall` and `ran` (time since the
+/// process started) in milliseconds, `lead` the smallest difference between
+/// the two seen so far.
+fn steady_secs(lead: &AtomicI64, wall: i64, ran: i64) -> i64 {
+    let gap = wall - ran;
+    let least = lead.fetch_min(gap, Ordering::Relaxed).min(gap);
+    (least + ran).div_euclid(1000)
+}
+
 /// A number no copy of any torrent in this process has had.
 fn next_read_copy() -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -1737,8 +1764,12 @@ impl TorrentState {
     /// be right. Relying on the sweep alone would credit a torrent paused two
     /// minutes after a sweep with the whole five minutes -- an over-count, and
     /// an over-counted obligation is one deleted too early.
+    ///
+    /// For the same reason `now` counts only as far as real time went
+    /// (`steady_now_secs`): a clock set forward has seeded nothing.
     pub fn fold_seed_time(&self, now: i64) {
         use std::sync::atomic::Ordering;
+        let now = now.min(steady_now_secs());
         let seeding = self.status.load(Ordering::Relaxed)
             == crate::torrent::TorrentStatus::Seeding as u8
             && !self.is_paused.load(Ordering::Relaxed)
@@ -1760,6 +1791,7 @@ impl TorrentState {
     /// What the API should report: folding on a read would make a GET a write.
     pub fn seed_time_now(&self, now: i64) -> i64 {
         use std::sync::atomic::Ordering;
+        let now = now.min(steady_now_secs());
         let base = self.seed_secs.load(Ordering::Relaxed);
         let since = self.seed_since.load(Ordering::Relaxed);
         if since > 0 {
@@ -3843,6 +3875,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// The wall clock is set forward by a month (no battery behind it, then
+    /// NTP): the month was not seeded, and is not credited.
+    #[test]
+    fn a_clock_set_forward_is_not_seeding_time() {
+        let st = seeded_under(scratch("seed-clock"));
+        st.status
+            .store(TorrentStatus::Seeding as u8, Ordering::Relaxed);
+        st.is_paused.store(false, Ordering::Relaxed);
+        let now = now_secs();
+        let later = now + 30 * 86_400;
+        st.fold_seed_time(now);
+        assert!(st.seed_time_now(later) < 60, "the interval still open");
+        st.fold_seed_time(later);
+        assert!(
+            st.seed_secs.load(Ordering::Relaxed) < 60,
+            "the interval closed: {} s",
+            st.seed_secs.load(Ordering::Relaxed)
+        );
+    }
+
+    /// The clock intervals are measured on: real time, whatever the wall clock
+    /// is set to, forward, back, and forward again.
+    #[test]
+    fn the_steady_clock_never_runs_ahead_of_real_time() {
+        let lead = AtomicI64::new(i64::MAX);
+        let at = |wall, ran| steady_secs(&lead, wall, ran);
+        const DAY: i64 = 86_400_000;
+        assert_eq!(at(1_000_000, 0), 1_000);
+        assert_eq!(at(1_010_000, 10_000), 1_010, "ten seconds");
+        assert_eq!(at(1_020_000 + 30 * DAY, 20_000), 1_020, "set forward");
+        assert_eq!(at(1_030_000, 30_000), 1_030, "and corrected");
+        assert_eq!(at(1_040_000 - DAY, 40_000), 1_040 - 86_400, "set back");
+        assert_eq!(at(1_050_000, 50_000), 1_050 - 86_400, "and forward");
+    }
+
+    /// Time that did pass is credited in full.
+    #[test]
+    fn seeding_time_that_passed_is_credited() {
+        let st = seeded_under(scratch("seed-clock-real"));
+        st.status
+            .store(TorrentStatus::Seeding as u8, Ordering::Relaxed);
+        st.is_paused.store(false, Ordering::Relaxed);
+        st.fold_seed_time(1_000);
+        st.fold_seed_time(1_300);
+        assert_eq!(st.seed_secs.load(Ordering::Relaxed), 300);
+        assert_eq!(st.seed_time_now(1_400), 400);
     }
 
     /// A file on disk that is shorter than the saved state claims still takes
