@@ -113,14 +113,26 @@ fn check_file(
 /// - a folder of files with no name is refused: it would make the save path
 ///   itself the torrent's folder, and whatever is done to "the torrent's
 ///   folder" (a removal with data tidying empty folders) is then done to it;
+/// - two files with data under one path are refused: each piece would check,
+///   and the file on disk would hold the one written last;
 /// - with `windows`, names Windows cannot write faithfully are refused
 ///   (`windows_name_problem`).
 pub fn check_new_torrent_with(meta: &TorrentMeta, windows: bool) -> Result<(), String> {
     if meta.multi_file && meta.name.is_empty() {
         return Err("unsafe path in torrent: a folder of files has no name".into());
     }
+    let mut seen = std::collections::HashSet::new();
     for f in &meta.files {
         check_file(&meta.name, &f.path, meta.multi_file, windows)?;
+        // A leading `.` is the one part of a path that names nothing and that
+        // comparing two paths does not skip. An empty file is never written.
+        let path = f.path.strip_prefix(".").unwrap_or(&f.path);
+        if f.length > 0 && !seen.insert(path) {
+            return Err(format!(
+                "two files of this torrent have the same path: {}",
+                path.display()
+            ));
+        }
     }
     Ok(())
 }
@@ -2348,6 +2360,37 @@ mod tests {
             .expect("an unknown key may repeat");
         parse_new_torrent_bytes(&v2("1:ad0:d6:lengthi0eee1:bd0:d6:lengthi0eee"))
             .expect("an ordinary v2");
+    }
+
+    /// ⭐ Two files with data under one path would overwrite each other while
+    /// the torrent reads complete: refused on an add. One already held loads.
+    #[test]
+    fn two_files_of_one_path_are_refused_at_the_add_only() {
+        let pairs: [[&[&str]; 2]; 4] = [
+            [&["a"], &["a"]],
+            [&["a"], &[".", "a"]],
+            [&["sub", "a"], &["sub", "", "a"]],
+            [&["sub", "a"], &["sub/./a"]],
+        ];
+        for files in pairs {
+            let t = with_paths("show", &files);
+            parse_torrent_bytes(&t).expect("a held torrent still loads");
+            let e = parse_new_torrent_bytes(&t)
+                .map(|m| m.files.len())
+                .expect_err("two files, one path");
+            assert!(e.contains("same path"), "{files:?}: {e}");
+        }
+        parse_new_torrent_bytes(&with_paths("show", &[&["a"], &["A"], &["s", "a"]]))
+            .expect("different paths");
+        // An empty file is never written: a repeat of one harms nothing.
+        let mut t = b"d4:infod5:filesl".to_vec();
+        for len in [0, 1, 0] {
+            t.extend(format!("d6:lengthi{len}e4:pathl1:aee").as_bytes());
+        }
+        t.extend(b"e4:name4:show12:piece lengthi16384e6:pieces20:");
+        t.extend([7u8; 20]);
+        t.extend(b"ee");
+        parse_new_torrent_bytes(&t).expect("empty repeats");
     }
 
     /// ⭐ A tracker address longer than any server reads is dropped, the
