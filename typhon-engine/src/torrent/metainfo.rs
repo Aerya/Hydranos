@@ -153,10 +153,10 @@ const MAX_NAME_BYTES: usize = 1023;
 /// gigabytes. Half a million files of 250-byte paths fit.
 const MAX_PATHS_BYTES: usize = 128 * 1024 * 1024;
 
-/// Refused on a torrent being added: one of `INFO_KEYS` given twice,
-/// and a file list no filesystem can hold (`check_new_file_list`).
+/// Refused on a torrent being added: a key that defines the torrent given
+/// twice, and a file list no filesystem can hold (`check_new_file_list`).
 ///
-/// A key given twice: we read the last one, another client or the
+/// One of `INFO_KEYS` twice: we read the last one, another client or the
 /// tracker may read the first, so the same info hash would stand for two
 /// different torrents.
 pub fn check_new_info_keys(data: &[u8]) -> Result<(), String> {
@@ -180,7 +180,8 @@ pub fn check_new_info_keys(data: &[u8]) -> Result<(), String> {
 }
 
 /// Refused on a torrent being added: a name longer than any filesystem holds,
-/// or paths past `MAX_PATHS_BYTES` in all.
+/// paths past `MAX_PATHS_BYTES` in all, or a key given twice in a file's entry
+/// (as in the info dict, two readers would not see the same files).
 fn check_new_file_list(info: &BencodeValue) -> Result<(), String> {
     let info = info.as_dict().ok_or("info is not a dict")?;
     let name = info.get("name").and_then(|n| n.as_bytes()).unwrap_or(&[]);
@@ -190,6 +191,9 @@ fn check_new_file_list(info: &BencodeValue) -> Result<(), String> {
         let list = info.get("files").and_then(|f| f.as_list()).unwrap_or(&[]);
         for file in list {
             files += 1;
+            if let BencodeValue::Dict(entries) = file {
+                no_repeat(entries, |k| matches!(k, "length" | "path" | "attr"))?;
+            }
             let file = file.as_dict().ok_or("file entry not dict")?;
             let parts = file.get("path").and_then(|p| p.as_list()).unwrap_or(&[]);
             for part in parts.iter().filter_map(|p| p.as_bytes()) {
@@ -218,14 +222,35 @@ fn check_new_tree(
     let BencodeValue::Dict(entries) = node else {
         return Err("file tree node is not a dict".into());
     };
+    no_repeat(entries, |_| true)?;
     for (name, child) in entries {
         let path = prefix.saturating_add(name_len(name.as_bytes())? + 1);
         *paths = paths.saturating_add(path);
         let is_file = matches!(child, BencodeValue::Dict(c) if c.iter().any(|(k, _)| k.is_empty()));
         if is_file {
             *files += 1;
+            if let BencodeValue::Dict(c) = child {
+                no_repeat(c, |_| true)?;
+                for (_, leaf) in c {
+                    if let BencodeValue::Dict(leaf) = leaf {
+                        no_repeat(leaf, |k| matches!(k, "length" | "pieces root"))?;
+                    }
+                }
+            }
         } else {
             check_new_tree(child, path, files, paths)?;
+        }
+    }
+    Ok(())
+}
+
+/// Refused: two entries of one dict under the same key, among the keys `of`
+/// picks.
+fn no_repeat(entries: &[(String, BencodeValue)], of: fn(&str) -> bool) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for (key, _) in entries.iter().filter(|(k, _)| of(k)) {
+        if !seen.insert(key.as_str()) {
+            return Err(format!("the file list gives {key:?} twice"));
         }
     }
     Ok(())
@@ -2285,6 +2310,44 @@ mod tests {
             let sizes: Vec<usize> = m.url_list.iter().map(|u| u.len()).collect();
             assert_eq!(sizes, ["http://203.0.113.2/f/".len()]);
         }
+    }
+
+    /// ⭐ A key given twice inside a file entry is refused on an add, as one of
+    /// the info dict is: two readers would not see the same file list. A
+    /// torrent already held keeps loading.
+    #[test]
+    fn a_repeated_key_in_a_file_entry_is_refused_on_an_add_only() {
+        let v1 = |entry: &str| {
+            let mut t = format!("d4:infod5:filesl{entry}e").into_bytes();
+            t.extend(b"4:name4:show12:piece lengthi16384e6:pieces20:");
+            t.extend([7u8; 20]);
+            t.extend(b"ee");
+            t
+        };
+        let v2 = |tree: &str| {
+            format!(
+                "d4:infod9:file treed{tree}e12:meta versioni2e4:name1:x12:piece lengthi16384eee"
+            )
+            .into_bytes()
+        };
+        for (what, t) in [
+            ("path", v1("d6:lengthi1e4:pathl1:ae4:pathl1:bee")),
+            ("length", v1("d6:lengthi2e6:lengthi1e4:pathl1:aee")),
+            ("attr", v1("d4:attr1:p4:attr1:x6:lengthi1e4:pathl1:aee")),
+            ("v2 length", v2("1:ad0:d6:lengthi0e6:lengthi0eee")),
+            ("v2 name", v2("1:ad0:d6:lengthi0eee1:ad0:d6:lengthi0eee")),
+        ] {
+            parse_torrent_bytes(&t).unwrap_or_else(|e| panic!("{what}: held, not loaded: {e}"));
+            let e = parse_new_torrent_bytes(&t)
+                .map(|m| m.files.len())
+                .expect_err(what);
+            assert!(e.contains("twice"), "{what}: {e}");
+        }
+        parse_new_torrent_bytes(&v1("d6:lengthi1e4:pathl1:aee")).expect("an ordinary v1");
+        parse_new_torrent_bytes(&v1("d6:lengthi1e4:pathl1:ae1:z1:a1:z1:be"))
+            .expect("an unknown key may repeat");
+        parse_new_torrent_bytes(&v2("1:ad0:d6:lengthi0eee1:bd0:d6:lengthi0eee"))
+            .expect("an ordinary v2");
     }
 
     /// ⭐ A tracker address longer than any server reads is dropped, the
