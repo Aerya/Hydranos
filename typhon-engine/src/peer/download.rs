@@ -612,6 +612,7 @@ impl DownloadState {
         let mut requests = Vec::new();
         let mut picker = picker.lock().unwrap();
         let now = Instant::now();
+        let source = self.addr.and_then(crate::peer::memory_source);
 
         while self.inflight.len() < MAX_PIPELINE {
             // Drain queue first.
@@ -642,7 +643,7 @@ impl DownloadState {
                     if self.over_share(&picker, size) {
                         break;
                     }
-                    if !picker.may_start(size) {
+                    if !picker.may_start_from(size, source) {
                         self.held_back = true;
                         break;
                     }
@@ -690,7 +691,7 @@ impl DownloadState {
             // The check and the reservation are one step: other torrents start
             // pieces on the same budget under their own locks.
             let Some(piece_requests) =
-                picker.start_piece_within_budget(piece, piece_size, BLOCK_SIZE, self.owner)
+                picker.start_piece_from(piece, piece_size, BLOCK_SIZE, self.owner, source)
             else {
                 self.held_back = true;
                 self.refused_pick = Some((picker.epoch(), piece_size));
@@ -2363,6 +2364,74 @@ mod release_tests {
         );
     }
 
+    /// However many connections one source opens, on however many torrents,
+    /// a peer from elsewhere can still start a piece.
+    #[test]
+    fn one_source_leaves_download_memory_to_the_others() {
+        for many in [
+            (|_| "192.0.2.50".to_string()) as fn(u32) -> String,
+            // One IPv6 allocation, an address of another /64 each time.
+            |n: u32| format!("2001:db8:5:{n:x}::1"),
+        ] {
+            let mem = Arc::new(piece_picker::PieceMem::default());
+            mem.set_budget(64 * MIB2 as u64);
+            let ts = [torrent(400, MIB2), torrent(400, MIB2)];
+            let tb = torrent(8, MIB2);
+            for t in ts.iter().chain([&tb]) {
+                budgeted(t, &mem);
+            }
+            let _held: Vec<_> = (0..200u32)
+                .map(|n| {
+                    let mut a = peer_at(&ts[n as usize % 2], &many(n));
+                    a.get_requests();
+                    a
+                })
+                .collect();
+            let mut b = peer_at(&tb, "198.51.100.9");
+            assert!(
+                !b.get_requests().is_empty(),
+                "{} holds {} of {} bytes",
+                many(1),
+                mem.committed(),
+                mem.budget()
+            );
+        }
+    }
+
+    /// A source alone goes well past the share it is sure of, and one that is
+    /// done gives back all it was charged.
+    #[test]
+    fn a_source_alone_uses_three_quarters_of_the_budget() {
+        let mem = Arc::new(piece_picker::PieceMem::default());
+        mem.set_budget(64 * MIB2 as u64);
+        let t = torrent(400, MIB2);
+        budgeted(&t, &mem);
+        let open = || -> Vec<_> {
+            (0..100)
+                .map(|_| {
+                    let mut a = peer_at(&t, "192.0.2.51");
+                    a.get_requests();
+                    a
+                })
+                .collect()
+        };
+        for _ in 0..2 {
+            let held = open();
+            assert_eq!(mem.committed(), 48 * MIB2 as u64);
+            drop(held);
+            assert_eq!(mem.committed(), 0);
+        }
+        // An address many peers may share has no share of its own.
+        let _held: Vec<_> = (0..100)
+            .map(|_| {
+                let mut a = peer_at(&t, "172.17.0.1");
+                a.get_requests();
+                a
+            })
+            .collect();
+        assert_eq!(mem.committed(), mem.budget());
+    }
+
     /// A message from a peer the budget holds back does not walk the pieces
     /// again while nothing has changed; memory given back is seen at once.
     #[test]
@@ -2751,6 +2820,44 @@ mod poison_tests {
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    /// ⭐ A torrent whose only seeder is one address downloads whole and at
+    /// full pipeline, over one connection or several, on a budget of any size.
+    #[test]
+    fn a_single_address_seeds_a_whole_torrent_at_full_pipeline() {
+        const PIECES: u32 = 256;
+        for (sessions, budget_pieces) in [(1usize, 64u64), (4, 128), (1, 1), (6, 2)] {
+            let t = torrent(PIECES);
+            let mem = Arc::new(piece_picker::PieceMem::default());
+            mem.set_budget(budget_pieces * PIECE as u64);
+            let picker = t.picker.get().unwrap();
+            picker.lock().unwrap().attach_mem(mem.clone());
+            let mut peers: Vec<_> = (0..sessions)
+                .map(|_| {
+                    let mut dl = peer(&t);
+                    dl.set_addr("192.0.2.77".parse().unwrap());
+                    dl
+                })
+                .collect();
+            let (rt, block) = (rt(), vec![0x5A; BLOCK_SIZE as usize]);
+            let mut rounds = 0;
+            while !picker.lock().unwrap().is_complete() {
+                rounds += 1;
+                assert!(rounds <= PIECES * 2, "stuck: {sessions} on {budget_pieces}");
+                let asked: Vec<_> = peers.iter_mut().map(|p| p.get_requests()).collect();
+                for (p, reqs) in peers.iter_mut().zip(asked) {
+                    for (i, b, _) in reqs {
+                        rt.block_on(p.on_piece(i, b, &block));
+                    }
+                }
+            }
+            if budget_pieces >= 64 {
+                let full = PIECES * 2 / (MAX_PIPELINE as u32 * sessions as u32);
+                assert_eq!(rounds, full, "{sessions} sessions: pipeline not full");
+            }
+            assert_eq!(mem.committed(), 0);
+        }
     }
 
     /// A task that panicked holding the picker poisons it. The destructor of

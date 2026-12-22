@@ -175,6 +175,8 @@ pub struct PieceMem {
     /// Bytes `reserved + writing` may reach before no piece is started. 0 =
     /// no limit.
     budget: AtomicU64,
+    /// What each source (see `peer::memory_source`) has reserved of it.
+    by_source: std::sync::Mutex<HashMap<std::net::IpAddr, u64>>,
     /// Woken when a write returns: sessions held back by the budget try again
     /// at once instead of at their next choke tick.
     freed: tokio::sync::Notify,
@@ -230,6 +232,64 @@ impl PieceMem {
                     .then_some(reserved + size)
             })
             .is_ok()
+    }
+
+    /// Share of the budget a source may hold whatever the others do, and the
+    /// share only sources below it may use: a quarter.
+    ///
+    /// A source past its quarter goes on starting pieces as long as a quarter
+    /// of the budget stays free. A download with a single seeder, over however
+    /// many connections, so runs on three quarters of the budget, while a
+    /// source that reserves pieces and does not send them leaves the others
+    /// room to work.
+    fn source_admits(&self, held: u64, size: u64) -> bool {
+        let budget = self.budget();
+        let share = budget / 4;
+        budget == 0
+            || held == 0
+            || held + size <= share
+            || self.committed() + size <= budget - share
+    }
+
+    /// `admits`, for a piece asked of `source`.
+    pub fn admits_from(&self, size: u64, source: Option<std::net::IpAddr>) -> bool {
+        self.admits(size)
+            && source.is_none_or(|ip| {
+                let by_source = self.by_source.lock().unwrap_or_else(|e| e.into_inner());
+                self.source_admits(by_source.get(&ip).copied().unwrap_or(0), size)
+            })
+    }
+
+    /// `admits_from` and the reservation in one step, charged to `source`.
+    fn try_reserve_from(&self, size: u64, source: Option<std::net::IpAddr>) -> bool {
+        let Some(ip) = source else {
+            return self.try_reserve(size);
+        };
+        let mut by_source = self.by_source.lock().unwrap_or_else(|e| e.into_inner());
+        let held = by_source.get(&ip).copied().unwrap_or(0);
+        if !self.source_admits(held, size) || !self.try_reserve(size) {
+            return false;
+        }
+        by_source.insert(ip, held + size);
+        true
+    }
+
+    fn charge(&self, source: Option<std::net::IpAddr>, size: u64) {
+        if let Some(ip) = source {
+            let mut by_source = self.by_source.lock().unwrap_or_else(|e| e.into_inner());
+            *by_source.entry(ip).or_insert(0) += size;
+        }
+    }
+
+    fn uncharge(&self, source: Option<std::net::IpAddr>, size: u64) {
+        let Some(ip) = source else { return };
+        let mut by_source = self.by_source.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(held) = by_source.get_mut(&ip) {
+            *held = held.saturating_sub(size);
+            if *held == 0 {
+                by_source.remove(&ip);
+            }
+        }
     }
 
     /// Count `len` bytes as being written until the hold is dropped.
@@ -470,6 +530,8 @@ struct PendingPiece {
     /// Who sent each block, by slot; `None` for a block nobody here sent (a
     /// webseed's) or not yet in. What a failed piece is remembered by.
     block_src: Vec<Option<Owner>>,
+    /// The source its size is charged to in `PieceMem`: who it was started for.
+    charged: Option<std::net::IpAddr>,
     /// When it was started, or last given a block, or last changed hands.
     last_progress: std::time::Instant,
 }
@@ -571,6 +633,9 @@ impl Drop for PiecePicker {
         if let Some(m) = &self.mem {
             m.add(-(self.pending.len() as i64), -(self.held_bytes as i64));
             m.reserve(-(self.reserved_bytes as i64));
+            for p in self.pending.values() {
+                m.uncharge(p.charged, p.piece_size as u64);
+            }
         }
     }
 }
@@ -617,6 +682,12 @@ impl PiecePicker {
         if let Some(old) = self.mem.take() {
             old.add(-n, -b);
             old.reserve(-r);
+            for p in self.pending.values() {
+                old.uncharge(p.charged, p.piece_size as u64);
+            }
+        }
+        for p in self.pending.values() {
+            mem.charge(p.charged, p.piece_size as u64);
         }
         mem.add(n, b);
         mem.reserve(r);
@@ -632,7 +703,14 @@ impl PiecePicker {
     /// May a new piece of `size` bytes be started under the engine's budget?
     /// Always for a picker outside an engine.
     pub fn may_start(&self, size: u32) -> bool {
-        self.mem.as_ref().is_none_or(|m| m.admits(size as u64))
+        self.may_start_from(size, None)
+    }
+
+    /// `may_start`, for a piece asked of a peer at `source`.
+    pub fn may_start_from(&self, size: u32, source: Option<std::net::IpAddr>) -> bool {
+        self.mem
+            .as_ref()
+            .is_none_or(|m| m.admits_from(size as u64, source))
     }
 
     /// Pieces in flight and the block bytes they hold, for this torrent.
@@ -655,6 +733,7 @@ impl PiecePicker {
         self.reserved_bytes = self.reserved_bytes.saturating_sub(p.piece_size as u64);
         if let Some(m) = &self.mem {
             m.reserve(-(p.piece_size as i64));
+            m.uncharge(p.charged, p.piece_size as u64);
         }
         Some(p)
     }
@@ -1027,7 +1106,7 @@ impl PiecePicker {
         block_size: u32,
         owner: Owner,
     ) -> Vec<(u32, u32, u32)> {
-        self.start_piece_impl(piece, piece_size, block_size, owner, false)
+        self.start_piece_impl(piece, piece_size, block_size, owner, None, false)
             .unwrap_or_default()
     }
 
@@ -1041,7 +1120,20 @@ impl PiecePicker {
         block_size: u32,
         owner: Owner,
     ) -> Option<Vec<(u32, u32, u32)>> {
-        self.start_piece_impl(piece, piece_size, block_size, owner, true)
+        self.start_piece_from(piece, piece_size, block_size, owner, None)
+    }
+
+    /// `start_piece_within_budget`, for a piece asked of a peer at `source`,
+    /// which also has to leave the other sources their share of the budget.
+    pub fn start_piece_from(
+        &mut self,
+        piece: u32,
+        piece_size: u32,
+        block_size: u32,
+        owner: Owner,
+        source: Option<std::net::IpAddr>,
+    ) -> Option<Vec<(u32, u32, u32)>> {
+        self.start_piece_impl(piece, piece_size, block_size, owner, source, true)
     }
 
     fn start_piece_impl(
@@ -1050,6 +1142,7 @@ impl PiecePicker {
         piece_size: u32,
         block_size: u32,
         owner: Owner,
+        source: Option<std::net::IpAddr>,
         gated: bool,
     ) -> Option<Vec<(u32, u32, u32)>> {
         if let Some(p) = self.pending.get_mut(&piece) {
@@ -1083,7 +1176,7 @@ impl PiecePicker {
         let mut reserved = false;
         if gated {
             if let Some(m) = &self.mem {
-                if !m.try_reserve(piece_size as u64) {
+                if !m.try_reserve_from(piece_size as u64, source) {
                     return None;
                 }
                 reserved = true;
@@ -1100,6 +1193,7 @@ impl PiecePicker {
             takeovers: 0,
             sources: Vec::new(),
             block_src: vec![None; num_blocks],
+            charged: source,
             last_progress: std::time::Instant::now(),
         };
         let requests = p.missing(piece);
@@ -1109,6 +1203,7 @@ impl PiecePicker {
         self.reserved_bytes += piece_size as u64;
         if let Some(m) = self.mem.as_ref().filter(|_| !reserved) {
             m.reserve(piece_size as i64);
+            m.charge(source, piece_size as u64);
         }
         Some(requests)
     }

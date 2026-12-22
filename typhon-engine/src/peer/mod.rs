@@ -1294,6 +1294,20 @@ fn established_cap(max_connections: usize) -> u32 {
     ((max_connections / 8).max(8)) as u32
 }
 
+/// Whom a peer's share of the download memory is counted against: its IPv4
+/// address, or its IPv6 /56, the usual allocation of one customer. `None` for
+/// an address many peers may share (`source_is_shared`), which has no share.
+pub(crate) fn memory_source(ip: std::net::IpAddr) -> Option<std::net::IpAddr> {
+    use std::net::IpAddr;
+    if source_is_shared(ip) {
+        return None;
+    }
+    Some(match handshake_source(ip) {
+        IpAddr::V6(v6) => IpAddr::V6((v6.to_bits() & (u128::MAX << 72)).into()),
+        v4 => v4,
+    })
+}
+
 fn source_is_shared(ip: std::net::IpAddr) -> bool {
     match handshake_source(ip) {
         std::net::IpAddr::V4(v4) => {
