@@ -142,9 +142,23 @@ const INFO_KEYS: [&[u8]; 8] = [
     b"private",
 ];
 
-/// Refused on a torrent being added: one of `INFO_KEYS` given twice. We read
-/// the last one, another client or the tracker may read the first, so the same
-/// info hash would stand for two different torrents.
+/// Longest file or folder name taken on an add, in bytes. No filesystem holds
+/// a longer one: 1023 is ZFS with long names on, most stop at 255, and the 255
+/// characters of NTFS are at most 765 bytes.
+const MAX_NAME_BYTES: usize = 1023;
+
+/// Most bytes the paths of one torrent may take once written out in full. A
+/// folder's name is written once in the metainfo and repeated in the path of
+/// every file below it, so a few megabytes could otherwise ask for hundreds of
+/// gigabytes. Half a million files of 250-byte paths fit.
+const MAX_PATHS_BYTES: usize = 128 * 1024 * 1024;
+
+/// Refused on a torrent being added: one of `INFO_KEYS` given twice,
+/// and a file list no filesystem can hold (`check_new_file_list`).
+///
+/// A key given twice: we read the last one, another client or the
+/// tracker may read the first, so the same info hash would stand for two
+/// different torrents.
 pub fn check_new_info_keys(data: &[u8]) -> Result<(), String> {
     let info_raw = find_info_raw(data)?;
     let mut seen: Vec<&[u8]> = Vec::new();
@@ -161,7 +175,83 @@ pub fn check_new_info_keys(data: &[u8]) -> Result<(), String> {
         }
         seen.push(key);
     }
+    let info = bencode_decode(&info_raw)?;
+    check_new_file_list(&info)
+}
+
+/// Refused on a torrent being added: a name longer than any filesystem holds,
+/// or paths past `MAX_PATHS_BYTES` in all.
+fn check_new_file_list(info: &BencodeValue) -> Result<(), String> {
+    let info = info.as_dict().ok_or("info is not a dict")?;
+    let name = info.get("name").and_then(|n| n.as_bytes()).unwrap_or(&[]);
+    let name = name_len(name)?;
+    let (mut files, mut paths) = (0usize, 0usize);
+    if info.get("pieces").is_some() {
+        let list = info.get("files").and_then(|f| f.as_list()).unwrap_or(&[]);
+        for file in list {
+            files += 1;
+            let file = file.as_dict().ok_or("file entry not dict")?;
+            let parts = file.get("path").and_then(|p| p.as_list()).unwrap_or(&[]);
+            for part in parts.iter().filter_map(|p| p.as_bytes()) {
+                paths = paths.saturating_add(name_len(part)? + 1);
+            }
+        }
+    } else if let Some(tree) = info.get("file tree") {
+        check_new_tree(tree, 0, &mut files, &mut paths)?;
+    }
+    if paths.saturating_add(files.saturating_mul(name)) > MAX_PATHS_BYTES {
+        return Err("the file paths of this torrent are too long in all".into());
+    }
     Ok(())
+}
+
+/// `check_new_file_list` for a v2 `file tree`: the files below `node`, whose
+/// own path takes `prefix` bytes, are added to `files` and `paths`. The path of
+/// a folder counts as well, as it does in `PathRoom`: a torrent accepted here
+/// must never be read back with short names in place of its own.
+fn check_new_tree(
+    node: &BencodeValue,
+    prefix: usize,
+    files: &mut usize,
+    paths: &mut usize,
+) -> Result<(), String> {
+    let BencodeValue::Dict(entries) = node else {
+        return Err("file tree node is not a dict".into());
+    };
+    for (name, child) in entries {
+        let path = prefix.saturating_add(name_len(name.as_bytes())? + 1);
+        *paths = paths.saturating_add(path);
+        let is_file = matches!(child, BencodeValue::Dict(c) if c.iter().any(|(k, _)| k.is_empty()));
+        if is_file {
+            *files += 1;
+        } else {
+            check_new_tree(child, path, files, paths)?;
+        }
+    }
+    Ok(())
+}
+
+/// The length of a name from the metainfo, refused if it, or a part of it
+/// between slashes, is past `MAX_NAME_BYTES`.
+fn name_len(name: &[u8]) -> Result<usize, String> {
+    match name.split(|&b| b == b'/').map(<[u8]>::len).max() {
+        Some(n) if n > MAX_NAME_BYTES => Err(format!(
+            "a name in this torrent is too long: {n} bytes, {MAX_NAME_BYTES} at most"
+        )),
+        _ => Ok(name.len()),
+    }
+}
+
+/// The torrent's name as it is held. Whatever lists the files puts it in front
+/// of every path, so one no filesystem holds is cut when `files` copies of it
+/// would pass `MAX_PATHS_BYTES`: a torrent already held keeps loading.
+fn held_name(mut name: String, files: usize) -> String {
+    if name.len() > 255 && name.len().saturating_mul(files) > MAX_PATHS_BYTES {
+        let end = (0..=200).rev().find(|&i| name.is_char_boundary(i));
+        name.truncate(end.unwrap_or(0));
+        name.push_str("-cut");
+    }
+    name
 }
 
 /// `parse_torrent_bytes` plus the checks of a torrent being added.
@@ -282,6 +372,7 @@ pub fn parse_torrent_bytes(data: &[u8]) -> Result<TorrentMeta, String> {
             false,
         )
     };
+    let name = held_name(name, files.len());
 
     // One hash per piece of the stream, no more, no fewer: every offset the
     // engine computes from here on assumes it.
@@ -441,9 +532,35 @@ struct V2File {
     root: Option<[u8; 32]>,
 }
 
+/// What is left of `MAX_PATHS_BYTES` while a file tree is read.
+struct PathRoom {
+    left: usize,
+    stand_ins: usize,
+}
+
+impl PathRoom {
+    /// `prefix/name`, or a short name of its own once the room is spent. A
+    /// torrent already held keeps loading, with every file it has; an add of
+    /// such a torrent is refused by `check_new_file_list`.
+    fn join(&mut self, prefix: &std::path::Path, name: &str) -> PathBuf {
+        let len = prefix.as_os_str().len() + name.len() + 1;
+        match self.left.checked_sub(len) {
+            Some(left) => {
+                self.left = left;
+                prefix.join(name)
+            }
+            None => {
+                self.stand_ins += 1;
+                PathBuf::from(format!("long-path-{}", self.stand_ins))
+            }
+        }
+    }
+}
+
 fn walk_file_tree(
     node: &BencodeValue,
     prefix: &std::path::Path,
+    room: &mut PathRoom,
     out: &mut Vec<V2File>,
 ) -> Result<(), String> {
     let BencodeValue::Dict(entries) = node else {
@@ -451,7 +568,7 @@ fn walk_file_tree(
     };
     for (name, child) in entries {
         let child_dict = child.as_dict().ok_or("file tree entry is not a dict")?;
-        let path = prefix.join(name);
+        let path = room.join(prefix, name);
         match child_dict.get("") {
             // A file: its properties under the empty key.
             Some(leaf) => {
@@ -479,7 +596,7 @@ fn walk_file_tree(
                     root,
                 });
             }
-            None => walk_file_tree(child, &path, out)?,
+            None => walk_file_tree(child, &path, room, out)?,
         }
     }
     Ok(())
@@ -490,7 +607,11 @@ fn v2_files(info: &BencodeDict) -> Result<Vec<V2File>, String> {
         .get("file tree")
         .ok_or("v2 torrent without a file tree")?;
     let mut files = Vec::new();
-    walk_file_tree(tree, std::path::Path::new(""), &mut files)?;
+    let mut room = PathRoom {
+        left: MAX_PATHS_BYTES,
+        stand_ins: 0,
+    };
+    walk_file_tree(tree, std::path::Path::new(""), &mut room, &mut files)?;
     if files.is_empty() {
         return Err("empty file tree".into());
     }
@@ -536,16 +657,18 @@ fn parse_v2(
     );
     let private = is_private(info_raw);
 
-    let tree = v2_files(info)?;
+    let mut tree = v2_files(info)?;
+    let name = held_name(name, tree.len());
     // One file at the top of the tree is a single-file torrent: the file sits
     // at the save path under its own name, as a v1 single-file one does.
     let multi_file = !(tree.len() == 1 && tree[0].path.components().count() == 1);
     let mut files = Vec::with_capacity(tree.len());
     let mut pos = 0u64;
     let mut end = 0u64;
-    for f in &tree {
+    for f in &mut tree {
         files.push(FileEntry {
-            path: f.path.clone(),
+            // Moved, not copied: the paths are what a file list weighs.
+            path: std::mem::take(&mut f.path),
             offset: pos,
             length: f.length,
         });
@@ -576,13 +699,13 @@ fn parse_v2(
     // has no layers to check against; the ceiling bounds that case.
     let layers = piece_layers(data)?;
     if !layers.is_empty() {
-        for f in tree.iter().filter(|f| f.length > pl) {
+        for (f, entry) in tree.iter().zip(&files).filter(|(f, _)| f.length > pl) {
             let want = f.length.div_ceil(pl).saturating_mul(32);
             let have = f.root.and_then(|r| layers.get(&r)).map(|l| l.len() as u64);
             if have != Some(want) {
                 return Err(format!(
                     "the piece layer of {} does not match its size",
-                    f.path.display()
+                    entry.path.display()
                 ));
             }
         }
@@ -2070,6 +2193,96 @@ mod tests {
             let m = parse_torrent_bytes(&with_paths("show", &[&[ok]]))
                 .unwrap_or_else(|e| panic!("{ok:?}: {e}"));
             check_new_torrent_with(&m, true).unwrap_or_else(|e| panic!("{ok:?}: {e}"));
+        }
+    }
+
+    /// A v2 torrent of `n` empty files, all under one folder named `dir`.
+    fn v2_folder(dir: &str, n: usize) -> Vec<u8> {
+        let mut t = b"d4:infod".to_vec();
+        t.extend(bstr(b"file tree"));
+        t.push(b'd');
+        t.extend(bstr(dir.as_bytes()));
+        t.push(b'd');
+        for i in 0..n {
+            t.extend(format!("5:{i:05}d0:d6:lengthi0eee").as_bytes());
+        }
+        t.extend(b"ee12:meta versioni2e4:name1:x12:piece lengthi16384eee");
+        t
+    }
+
+    /// ⭐ A name no filesystem can hold is refused on an add, wherever it sits:
+    /// the torrent's name, a folder, a file. A long name some filesystem does
+    /// hold is taken.
+    #[test]
+    fn a_name_no_filesystem_can_hold_is_refused_at_the_add() {
+        let long = "n".repeat(64 * 1024);
+        let long = long.as_str();
+        for (what, t) in [
+            ("v2 folder", v2_folder(long, 20)),
+            ("v1 name, many files", with_paths(long, &[&["a"], &["b"]])),
+            ("v1 name, one file", with_paths(long, &[])),
+            ("v1 folder", with_paths("show", &[&[long, "a"]])),
+            ("v1 file", with_paths("show", &[&["ok", long]])),
+        ] {
+            let e = parse_new_torrent_bytes(&t)
+                .map(|m| m.files.len())
+                .expect_err(what);
+            assert!(e.contains("too long"), "{what}: {e}");
+        }
+        // 255 characters of three bytes each: a legal name on NTFS.
+        let wide = "\u{3042}".repeat(255);
+        let wide = wide.as_str();
+        parse_new_torrent_bytes(&v2_folder(wide, 20)).expect("a wide v2 folder");
+        parse_new_torrent_bytes(&with_paths(wide, &[&[wide, "a"]])).expect("a wide v1 name");
+    }
+
+    /// ⭐ Reading a torrent never costs a copy of a long folder name per file,
+    /// and a torrent already held still loads, with every file it had.
+    #[test]
+    fn a_held_torrent_with_an_oversized_name_loads_in_bounded_memory() {
+        const ROOM: usize = 128 * 1024 * 1024;
+        let long = "n".repeat(64 * 1024);
+        let n = 3000;
+
+        let m = parse_torrent_bytes(&v2_folder(&long, n)).expect("a held v2 torrent loads");
+        assert_eq!(m.files.len(), n);
+        let held: usize = m.files.iter().map(|f| f.path.as_os_str().len()).sum();
+        assert!(held <= ROOM, "{held} bytes of paths");
+        let distinct: std::collections::HashSet<_> = m.files.iter().map(|f| &f.path).collect();
+        assert_eq!(distinct.len(), n, "two files share a path");
+
+        // v1: the name is written once, and put in front of every path by
+        // whatever lists the files.
+        let names: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+        let parts: Vec<[&str; 1]> = names.iter().map(|s| [s.as_str()]).collect();
+        let files: Vec<&[&str]> = parts.iter().map(|p| p.as_slice()).collect();
+        let m = parse_torrent_bytes(&with_paths(&long, &files)).expect("a held v1 torrent loads");
+        assert_eq!(m.files.len(), n);
+        let listed = m.name.len() * m.files.len();
+        assert!(listed <= ROOM, "{listed} bytes of names once listed");
+
+        // Few files: nothing is multiplied, and nothing is renamed.
+        let m = parse_torrent_bytes(&with_paths(&long, &[&["a"], &["b"]])).unwrap();
+        assert_eq!(m.name, long);
+    }
+
+    /// What an add accepts keeps the names it was given: a torrent of many
+    /// folders is refused before the reader runs out of room for its paths and
+    /// puts short names in their place.
+    #[test]
+    fn a_torrent_accepted_at_the_add_keeps_its_own_names() {
+        let long = "n".repeat(1000);
+        let mut t = format!("d4:infod9:file treed1000:{long}d").into_bytes();
+        for i in 0..70_000 {
+            t.extend(format!("5:{i:05}d1:ad0:d6:lengthi0eeee").as_bytes());
+        }
+        t.extend(b"ee12:meta versioni2e4:name1:x12:piece lengthi16384eee");
+        match parse_new_torrent_bytes(&t) {
+            Ok(m) => {
+                let renamed = m.files.iter().filter(|f| !f.path.starts_with(&long));
+                assert_eq!(renamed.count(), 0, "accepted under other names");
+            }
+            Err(e) => assert!(e.contains("too long"), "{e}"),
         }
     }
 }
