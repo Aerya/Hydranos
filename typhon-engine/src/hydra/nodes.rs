@@ -256,8 +256,10 @@ pub fn pin_for(url: &str) -> Option<String> {
 /// Most bytes of a JSON answer from a node (status, engine list, a page of
 /// rows, a proof). Generous: the largest is a page of rows, far below this.
 const MAX_NODE_JSON: usize = 16 << 20;
-/// Most bytes of an answer relayed whole (a listing of a node's catalogue).
-const MAX_NODE_RELAY: usize = 1 << 30;
+/// Most bytes of a node's selection list (`fields=hash`), the one answer that
+/// grows with its catalogue: about 120 bytes a torrent, so two million of them.
+/// Read by `selection_of`, which keeps info hashes and labels only.
+const MAX_NODE_SELECTION: usize = 256 << 20;
 /// Most bytes of a .torrent fetched from a node.
 const MAX_NODE_METAINFO: usize = 128 << 20;
 
@@ -560,7 +562,8 @@ pub async fn probe_pinned(url: &str, api_key: &str, pin: Option<&str>) -> Health
 
 /// Forward one request to a node, injecting its key.
 ///
-/// Used for aggregation, where the answer is consumed by this process. It is
+/// Used for aggregation, where the answer is consumed by this process, and
+/// decoded: it is held to `MAX_NODE_JSON`, like every other JSON answer. It is
 /// NOT how the operator browses a remote UI: the front asks for absolute paths
 /// (`/static/app.js`, `/api/hoard/page`), so serving it under a `/node/<name>/`
 /// prefix would send those to the wrong Hydra. Opening a node's own origin is
@@ -572,7 +575,7 @@ pub async fn forward(
     path_and_query: &str,
     body: Vec<u8>,
 ) -> Result<(reqwest::StatusCode, Vec<u8>, String), String> {
-    forward_within(url, api_key, method, path_and_query, body, MAX_NODE_RELAY).await
+    forward_within(url, api_key, method, path_and_query, body, MAX_NODE_JSON).await
 }
 
 /// `forward`, with the answer held to `max` bytes.
@@ -621,6 +624,134 @@ async fn forward_within(
         NodeBodyError::Unreadable => "corps illisible".to_string(),
     })?;
     Ok((status, bytes, ctype))
+}
+
+/// What a node's selection list names: every copy a filter matches.
+pub struct NodeSelection {
+    pub total: i64,
+    pub filtered: i64,
+    /// The hash of each copy and the node's own label for its engine; `None`
+    /// from a node too old to say which engine.
+    pub copies: Vec<(String, Option<String>)>,
+}
+
+/// Ask a node for its selection list. `None` when it does not answer with one.
+///
+/// Decoded straight into hashes and labels, never into a JSON tree: the size
+/// allowed is that of a large catalogue, and a tree of small values takes many
+/// times the bytes it came from.
+pub async fn selection_of(url: &str, api_key: &str, path_and_query: &str) -> Option<NodeSelection> {
+    let answer = forward_within(
+        url,
+        api_key,
+        reqwest::Method::GET,
+        path_and_query,
+        Vec::new(),
+        MAX_NODE_SELECTION,
+    )
+    .await;
+    // Said in the log: a node left out of a selection is a "select all" that
+    // does not select all.
+    let left_out = |why: String| {
+        let node = origin_of(url).unwrap_or_default();
+        tracing::warn!(
+            node = %node,
+            why = %why,
+            "the node's torrents are left out of the selection"
+        );
+    };
+    match answer {
+        Ok((status, body, _)) if status.is_success() => {
+            let set = parse_selection(&body);
+            if set.is_none() {
+                left_out("its answer is not a selection".into());
+            }
+            set
+        }
+        Ok((status, ..)) => {
+            left_out(format!("HTTP {}", status.as_u16()));
+            None
+        }
+        Err(why) => {
+            left_out(why);
+            None
+        }
+    }
+}
+
+/// `None` for a body that is not a selection. An entry that is no info hash is
+/// dropped as it is read, never held: every byte read is worth about one byte
+/// kept, and one bad row does not hide the node's others.
+fn parse_selection(body: &[u8]) -> Option<NodeSelection> {
+    use serde::de::{SeqAccess, Visitor};
+    use serde::{Deserialize, Deserializer};
+
+    /// The entries of a list that `T` reads as a copy.
+    struct Kept<T>(Vec<(String, Option<String>)>, std::marker::PhantomData<T>);
+    impl<T> Default for Kept<T> {
+        fn default() -> Self {
+            Kept(Vec::new(), std::marker::PhantomData)
+        }
+    }
+    impl<'de, T: Deserialize<'de> + Into<(String, Option<String>)>> Deserialize<'de> for Kept<T> {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct List<T>(std::marker::PhantomData<T>);
+            impl<'de, T: Deserialize<'de> + Into<(String, Option<String>)>> Visitor<'de> for List<T> {
+                type Value = Kept<T>;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a list of copies")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Kept<T>, A::Error> {
+                    let mut kept = Kept::default();
+                    while let Some(entry) = seq.next_element::<T>()? {
+                        let (h, agent) = entry.into();
+                        if matches!(h.len(), 40 | 64) && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            kept.0.push((h, agent));
+                        }
+                    }
+                    Ok(kept)
+                }
+            }
+            d.deserialize_seq(List(std::marker::PhantomData))
+        }
+    }
+    #[derive(Deserialize)]
+    struct Hash(String);
+    impl From<Hash> for (String, Option<String>) {
+        fn from(h: Hash) -> Self {
+            (h.0, None)
+        }
+    }
+    #[derive(Deserialize)]
+    struct Row {
+        hash: String,
+        agent: Option<String>,
+    }
+    impl From<Row> for (String, Option<String>) {
+        fn from(r: Row) -> Self {
+            (r.hash, Some(r.agent.unwrap_or_else(|| "local".into())))
+        }
+    }
+    #[derive(Deserialize)]
+    struct Wire {
+        #[serde(default)]
+        total: i64,
+        #[serde(default)]
+        filtered: i64,
+        #[serde(default)]
+        hashes: Kept<Hash>,
+        copies: Option<Kept<Row>>,
+    }
+    let w: Wire = serde_json::from_slice(body).ok()?;
+    let copies = match w.copies {
+        Some(list) => list.0,
+        None => w.hashes.0,
+    };
+    Some(NodeSelection {
+        total: w.total,
+        filtered: w.filtered,
+        copies,
+    })
 }
 
 #[cfg(test)]
@@ -1776,6 +1907,19 @@ mod relay_tests {
         .await
         .expect_err("past the cap");
         assert!(err.contains("larger than"), "{err}");
+    }
+
+    /// Every answer decoded here is held to the cap of a JSON answer.
+    #[tokio::test]
+    async fn a_forwarded_answer_is_held_to_the_json_cap() {
+        let app = Router::new().route("/api/engines", get(|| async { " ".repeat(20 << 20) }));
+        let node = fake_node(app).await;
+        let got = forward(&node.url, "k", reqwest::Method::GET, "api/engines", vec![]).await;
+        let read = got.as_ref().map(|r| r.1.len());
+        assert!(
+            read.as_ref().is_err_and(|e| e.contains("larger than")),
+            "read {read:?} bytes"
+        );
     }
 
     /// A node over cleartext http:// to a host outside loopback and the

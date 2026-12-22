@@ -5433,48 +5433,24 @@ pub(crate) async fn fleet_page(
             let (url, key, name) = (n.url.clone(), n.api_key.clone(), n.name.clone());
             let path = format!("api/{engine_id}/page?{query}");
             async move {
-                match crate::nodes::forward(&url, &key, reqwest::Method::GET, &path, Vec::new())
-                    .await
-                {
-                    Ok((status, body, _)) if status.is_success() => {
-                        serde_json::from_slice::<serde_json::Value>(&body)
-                            .ok()
-                            .map(|v| (name, v))
-                    }
-                    _ => None,
-                }
+                let set = crate::nodes::selection_of(&url, &key, &path).await?;
+                Some((name, set))
             }
         }))
         .await;
-        for (name, page) in remote_sets.into_iter().flatten() {
-            total += page.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
-            filtered += page.get("filtered").and_then(|v| v.as_i64()).unwrap_or(0);
-            match page.get("copies").and_then(|v| v.as_array()) {
-                Some(cs) => {
-                    for c in cs {
-                        let h = c.get("hash").and_then(|v| v.as_str()).unwrap_or_default();
-                        let a = c.get("agent").and_then(|v| v.as_str()).unwrap_or("local");
-                        let engine = a.strip_prefix("local-").unwrap_or(a);
-                        copies.push(serde_json::json!({
-                            "hash": h, "agent": format!("{}-{engine}", crate::selection::node_label(&name))
-                        }));
-                        hashes.push(serde_json::Value::String(h.to_string()));
-                    }
-                }
+        for (name, set) in remote_sets.into_iter().flatten() {
+            total += set.total;
+            filtered += set.filtered;
+            for (hash, agent) in set.copies {
                 // An older node answers the flat shape only; its engine is the
                 // one we asked for.
-                None => {
-                    if let Some(hs) = page.get("hashes").and_then(|v| v.as_array()) {
-                        for h in hs {
-                            if let Some(hs) = h.as_str() {
-                                copies.push(serde_json::json!({
-                                    "hash": hs, "agent": format!("{}-{engine_id}", crate::selection::node_label(&name))
-                                }));
-                            }
-                            hashes.push(h.clone());
-                        }
-                    }
-                }
+                let engine = match agent.as_deref() {
+                    Some(a) => a.strip_prefix("local-").unwrap_or(a),
+                    None => engine_id,
+                };
+                let label = format!("{}-{engine}", crate::selection::node_label(&name));
+                copies.push(serde_json::json!({"hash": hash, "agent": label}));
+                hashes.push(serde_json::Value::String(hash));
             }
         }
 
