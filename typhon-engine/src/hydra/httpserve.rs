@@ -22,6 +22,8 @@ pub struct Limits {
     /// of the bytes that are waiting for it. A response with nothing to send (a
     /// quiet event stream) is not waiting, and is never cut.
     pub write_stall_timeout: Duration,
+    /// Connections one address (an IPv6 /64) may hold at once.
+    pub max_per_source: usize,
 }
 
 impl Default for Limits {
@@ -40,6 +42,10 @@ impl Default for Limits {
             // Long enough for a download paused by its user: an export of the
             // library cannot be resumed, it starts over.
             write_stall_timeout: Duration::from_secs(600),
+            // Half: a reverse proxy, which is one address for all its users,
+            // keeps far more than a household needs, and one machine cannot
+            // take every place.
+            max_per_source: 512,
         }
     }
 }
@@ -228,6 +234,47 @@ impl AsyncWrite for StallGuard {
     }
 }
 
+/// How many connections each address holds, an IPv6 caller by its /64.
+type Sources =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<crate::session::Caller, usize>>>;
+
+/// One connection counted against its address, until dropped.
+struct SourcePlace {
+    sources: Sources,
+    who: crate::session::Caller,
+}
+
+impl SourcePlace {
+    /// `None` when this address already holds `max` connections.
+    fn take(sources: &Sources, peer: std::net::IpAddr, max: usize) -> Option<Self> {
+        let who = crate::session::Caller::of(peer);
+        let mut held = sources.lock().unwrap_or_else(|e| e.into_inner());
+        let n = held.entry(who).or_insert(0);
+        // At least one: a refusal never leaves an entry at zero behind.
+        if *n >= max.max(1) {
+            return None;
+        }
+        *n += 1;
+        drop(held);
+        Some(SourcePlace {
+            sources: sources.clone(),
+            who,
+        })
+    }
+}
+
+impl Drop for SourcePlace {
+    fn drop(&mut self) {
+        let mut held = self.sources.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = held.get_mut(&self.who) {
+            *n -= 1;
+            if *n == 0 {
+                held.remove(&self.who);
+            }
+        }
+    }
+}
+
 /// Serve `app` on `listener` until `shutdown` resolves, then let the open
 /// connections finish. Each request carries `ConnectInfo<SocketAddr>`.
 ///
@@ -305,6 +352,7 @@ pub async fn serve_tls(
     use tower::ServiceExt;
 
     let slots = Arc::new(tokio::sync::Semaphore::new(limits.max_connections.max(1)));
+    let sources = Sources::default();
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
@@ -337,6 +385,11 @@ pub async fn serve_tls(
             },
             _ = &mut shutdown => break,
         };
+        // Closed at once rather than kept waiting: waiting would take a place.
+        let Some(place) = SourcePlace::take(&sources, peer.ip(), limits.max_per_source) else {
+            tracing::debug!(peer = %peer.ip(), "api: too many connections from one address");
+            continue;
+        };
         let stream = StallGuard::new(stream, limits.write_stall_timeout);
         let svc = app
             .clone()
@@ -360,6 +413,7 @@ pub async fn serve_tls(
                 let conn = graceful.watch(builder.serve_connection(TokioIo::new(stream), svc));
                 tokio::spawn(async move {
                     let _ = conn.await;
+                    drop(place);
                     drop(permit);
                 });
             }
@@ -374,6 +428,7 @@ pub async fn serve_tls(
                             watcher.watch(builder.serve_connection(TokioIo::new(stream), svc));
                         let _ = conn.await;
                     }
+                    drop(place);
                     drop(permit);
                 });
             }
@@ -967,5 +1022,41 @@ mod tests {
             .unwrap();
         let out = String::from_utf8_lossy(&out);
         assert!(out.contains("frame2;"), "a quiet stream was cut: {out}");
+    }
+
+    /// One address cannot take every place: another is still served.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn one_address_does_not_take_every_place() {
+        let addr = big_server(
+            1,
+            Limits {
+                max_connections: 4,
+                max_per_source: 2,
+                ..Limits::default()
+            },
+        )
+        .await;
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let _ = s.write_all(b"GET / HTTP/1.1\r\n").await;
+            held.push(s);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+        let mut other = sock.connect(addr).await.unwrap();
+        other
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = String::new();
+        let r = tokio::time::timeout(Duration::from_secs(5), other.read_to_string(&mut out)).await;
+        assert!(
+            r.is_ok() && out.starts_with("HTTP/1.1 200"),
+            "another address was not served while one held its places: {out}"
+        );
+        drop(held);
     }
 }
