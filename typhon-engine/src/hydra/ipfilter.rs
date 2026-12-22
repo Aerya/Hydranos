@@ -159,11 +159,27 @@ async fn confine_source(state: &AppState, src: &str) -> Result<String, String> {
 }
 
 pub(crate) async fn fetch(source: &str) -> Result<Vec<u8>, String> {
+    fetch_via(source, &[], typhon_engine::webseed::is_internal_ip).await
+}
+
+/// `fetch` with `hosts` names resolved to fixed addresses instead of by DNS,
+/// and `is_internal` deciding which addresses count as internal (the seam a
+/// test uses to give a name a local address).
+async fn fetch_via(
+    source: &str,
+    hosts: &[(&str, std::net::IpAddr)],
+    is_internal: fn(std::net::IpAddr) -> bool,
+) -> Result<Vec<u8>, String> {
     let too_big = || format!("larger than {} MB", MAX_SOURCE_BYTES / 1024 / 1024);
     if source.starts_with("http://") || source.starts_with("https://") {
         // The daemon's own way out (`typhon_engine::egress`), or the default
         // route for a host listed in `[daemon] bypass`.
-        let client = typhon_engine::egress::client_to(source)?;
+        // A list on the operator's own network is read as any other; one out
+        // on the internet may not send the download on to an internal address
+        // (`egress::client_resolving`).
+        let guard = std::sync::Arc::new(typhon_engine::webseed::StartGuard::for_url(source));
+        let route = typhon_engine::egress::route_for(&typhon_engine::egress::route(), source);
+        let client = typhon_engine::egress::client_resolving(&route, hosts, guard, is_internal)?;
         let mut resp = client
             .get(source)
             .timeout(Duration::from_secs(120))
@@ -940,16 +956,19 @@ mod source_tests {
     use super::tests::{lists, put, st, SERIAL};
     use super::*;
     use std::io::{Read, Write};
+    use std::net::IpAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     fn blocked(s: &str) -> bool {
         typhon_engine::ipfilter::blocked(s.parse().unwrap())
     }
 
-    /// A server on `ip` whose answer the test changes.
+    /// A server on `ip` whose answer the test changes, counting its requests.
     struct Server {
         port: u16,
         reply: Arc<Mutex<String>>,
+        hits: Arc<AtomicUsize>,
     }
 
     impl Server {
@@ -957,9 +976,11 @@ mod source_tests {
             let l = std::net::TcpListener::bind((ip, 0)).unwrap();
             let port = l.local_addr().unwrap().port();
             let reply = Arc::new(Mutex::new(reply));
-            let r = reply.clone();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let (r, h) = (reply.clone(), hits.clone());
             std::thread::spawn(move || {
                 while let Ok((mut sock, _)) = l.accept() {
+                    h.fetch_add(1, Ordering::SeqCst);
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 1024];
                     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -972,10 +993,13 @@ mod source_tests {
                     let _ = sock.write_all(text.as_bytes());
                 }
             });
-            Server { port, reply }
+            Server { port, reply, hits }
         }
         fn answer(&self, reply: String) {
             *self.reply.lock().unwrap() = reply;
+        }
+        fn hits(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
         }
         fn url(&self) -> String {
             format!("http://127.0.0.1:{}/list.p2p", self.port)
@@ -1042,5 +1066,55 @@ mod source_tests {
         reload(&s.state).await;
         assert!(blocked("198.51.100.21"), "a page is not an emptied list");
         off(&s).await;
+    }
+
+    const PUBLIC: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1));
+    const INNER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
+
+    fn only_inner(ip: IpAddr) -> bool {
+        ip == INNER
+    }
+
+    /// A list host out on the internet cannot send the download on to an
+    /// internal address, written out or reached by a name; a list that starts
+    /// on the operator's network, or stays public, is read as before.
+    #[tokio::test]
+    async fn a_public_list_is_not_redirected_to_an_internal_address() {
+        let hosts = [
+            ("lists.example", PUBLIC),
+            ("mirror.example", PUBLIC),
+            ("inner.example", INNER),
+        ];
+        let moved = |to: String| {
+            format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        };
+        let inner = Server::start("127.0.0.2", ok("198.51.100.1\n"));
+        for target in ["127.0.0.2", "inner.example"] {
+            let outer = Server::start(
+                "127.0.0.1",
+                moved(format!("http://{target}:{}/l", inner.port)),
+            );
+            let r = fetch_via(
+                &format!("http://lists.example:{}/l", outer.port),
+                &hosts,
+                only_inner,
+            )
+            .await;
+            assert_eq!(outer.hits(), 1, "{target}: the list host was asked");
+            assert_eq!(inner.hits(), 0, "{target}: the internal address was asked");
+            assert!(r.is_err(), "{target}");
+        }
+        let mirror = Server::start("127.0.0.1", ok("198.51.100.1\n"));
+        let outer = Server::start(
+            "127.0.0.1",
+            moved(format!("http://mirror.example:{}/l", mirror.port)),
+        );
+        for url in [
+            format!("http://lists.example:{}/l", outer.port),
+            format!("http://inner.example:{}/l", inner.port),
+        ] {
+            let r = fetch_via(&url, &hosts, only_inner).await;
+            assert_eq!(r.as_deref(), Ok(&b"198.51.100.1\n"[..]), "{url}");
+        }
     }
 }
