@@ -393,43 +393,7 @@ pub fn parse_torrent_bytes(data: &[u8]) -> Result<TorrentMeta, String> {
         check_file(&name, &f.path, multi_file, false)?;
     }
 
-    // Trackers
-    let mut trackers = Vec::new();
-    if let Some(al) = dict.get("announce-list") {
-        if let Some(tiers) = al.as_list() {
-            for tier in tiers {
-                if let Some(urls) = tier.as_list() {
-                    let tier_urls: Vec<String> = urls
-                        .iter()
-                        .filter_map(|u| u.as_string().map(|s| s.to_string()))
-                        .collect();
-                    if !tier_urls.is_empty() {
-                        trackers.push(tier_urls);
-                    }
-                }
-            }
-        }
-    }
-    if trackers.is_empty() {
-        if let Some(announce) = dict.get("announce") {
-            if let Some(url) = announce.as_string() {
-                trackers.push(vec![url.to_string()]);
-            }
-        }
-    }
-
-    // BEP 19 webseeds. The key is either a single string or a list of
-    // them; Internet Archive ships two (the collection URL and the
-    // storage node that currently holds the item).
-    let mut url_list = Vec::new();
-    if let Some(ul) = dict.get("url-list") {
-        if let Some(s) = ul.as_string() {
-            url_list.push(s.to_string());
-        } else if let Some(items) = ul.as_list() {
-            url_list.extend(items.iter().filter_map(|u| u.as_string()).map(String::from));
-        }
-    }
-    let url_list = clean_url_list(url_list);
+    let (trackers, url_list) = trackers_and_seeds(&dict);
 
     Ok(TorrentMeta {
         info_hash,
@@ -464,16 +428,27 @@ fn file_length(v: &BencodeValue) -> Result<u64, String> {
     u64::try_from(n).map_err(|_| format!("negative file length {n}"))
 }
 
+/// Longest tracker address read from a torrent, in bytes. Servers stop at 8 KiB
+/// for a whole request line; the list sits outside the info dict, and an
+/// address is repeated in every announce and in the error of a failed one.
+const MAX_TRACKER_URL: usize = 8192;
+
 /// Trackers and web seeds: the same keys, v1 or v2.
+///
+/// BEP 19 web seeds: the key is either a single string or a list of them;
+/// Internet Archive ships two (the collection URL and the storage node that
+/// currently holds the item).
 fn trackers_and_seeds(dict: &BencodeDict) -> (Vec<Vec<String>>, Vec<String>) {
+    let tracker = |u: &BencodeValue| {
+        u.as_string()
+            .filter(|s| s.len() <= MAX_TRACKER_URL)
+            .map(String::from)
+    };
     let mut trackers = Vec::new();
     if let Some(tiers) = dict.get("announce-list").and_then(|v| v.as_list()) {
         for tier in tiers {
             if let Some(urls) = tier.as_list() {
-                let t: Vec<String> = urls
-                    .iter()
-                    .filter_map(|u| u.as_string().map(|s| s.to_string()))
-                    .collect();
+                let t: Vec<String> = urls.iter().filter_map(tracker).collect();
                 if !t.is_empty() {
                     trackers.push(t);
                 }
@@ -481,8 +456,8 @@ fn trackers_and_seeds(dict: &BencodeDict) -> (Vec<Vec<String>>, Vec<String>) {
         }
     }
     if trackers.is_empty() {
-        if let Some(url) = dict.get("announce").and_then(|a| a.as_string()) {
-            trackers.push(vec![url.to_string()]);
+        if let Some(url) = dict.get("announce").and_then(tracker) {
+            trackers.push(vec![url]);
         }
     }
     let mut url_list = Vec::new();
@@ -2309,6 +2284,40 @@ mod tests {
         ] {
             let sizes: Vec<usize> = m.url_list.iter().map(|u| u.len()).collect();
             assert_eq!(sizes, ["http://203.0.113.2/f/".len()]);
+        }
+    }
+
+    /// ⭐ A tracker address longer than any server reads is dropped, the
+    /// torrent and its other trackers stay.
+    #[test]
+    fn an_oversized_tracker_address_is_dropped() {
+        let long = format!("http://203.0.113.1/{}", "a".repeat(64 * 1024));
+        let fine = format!("http://203.0.113.2/{}/announce", "k".repeat(4000));
+        let list = |body: &[u8], info: Vec<u8>| {
+            let mut t = b"d13:announce-list".to_vec();
+            t.extend_from_slice(body);
+            t.extend(b"4:info");
+            t.extend(info);
+            t.push(b'e');
+            t
+        };
+        let mut tiers = b"ll".to_vec();
+        tiers.extend(bstr(long.as_bytes()));
+        tiers.extend(bstr(fine.as_bytes()));
+        tiers.extend(b"el");
+        tiers.extend(bstr(long.as_bytes()));
+        tiers.extend(b"ee");
+        for info in [
+            one_piece_info("a.bin", 1),
+            find_info_raw(&v2_torrent(16384, &[("a.bin", 10)]).torrent).unwrap(),
+        ] {
+            let m = parse_torrent_bytes(&list(&tiers, info)).expect("a held torrent loads");
+            let sizes: Vec<Vec<usize>> = m
+                .trackers
+                .iter()
+                .map(|t| t.iter().map(|u| u.len()).collect())
+                .collect();
+            assert_eq!(sizes, [[fine.len()]]);
         }
     }
 }
