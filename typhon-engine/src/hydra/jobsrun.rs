@@ -1253,6 +1253,10 @@ fn scan_shared(
 /// root. Each candidate is then checked against the engine's live paths.
 /// `scan_claims_full` is the walk, kept under test to hold the two to the
 /// same answer.
+///
+/// A torrent saved by another path to the same folder (a link, a second mount)
+/// shares no text with ours: it is looked up by name instead
+/// (`pathclaim::Aliases`), one index seek per distinct name of our files.
 // A one-off shape; naming it would add an alias that nothing else uses.
 #[allow(clippy::type_complexity)]
 pub fn scan_claims(
@@ -1333,6 +1337,15 @@ pub fn scan_claims(
             return scan_claims_walk(state, root, my_top, mine, skip);
         }
     };
+    let aliases = crate::pathclaim::Aliases::new(root, mine);
+    let mut rows = rows;
+    match rows_by_alias(state, &aliases) {
+        Ok(more) => rows.extend(more),
+        Err(e) => {
+            tracing::warn!("path claim: store lookup failed ({e}), walking every torrent instead");
+            return scan_claims_walk(state, root, my_top, mine, skip);
+        }
+    }
     let mut out = Vec::new();
     let mut seen: std::collections::HashSet<(String, [u8; 20])> = std::collections::HashSet::new();
     let mut candidates: Vec<(String, [u8; 20])> = rows
@@ -1361,12 +1374,63 @@ pub fn scan_claims(
         if !seen.insert((session, ih)) {
             continue;
         }
-        if let Some(hit) = claim_of(&other, root, my_top, mine, skip) {
+        if let Some(hit) = claim_or_alias(&other, root, my_top, mine, skip, &aliases) {
             out.push((other, hit));
         }
     }
-    out.extend(claims_in_transit(in_transit, root, my_top, mine, skip));
+    out.extend(claims_in_transit(
+        in_transit, root, my_top, mine, skip, &aliases,
+    ));
     out
+}
+
+/// (info_hash, session) of the torrents that may name our files by another
+/// path to their folder. Names are asked a few hundred at a time, so a torrent
+/// of many files does not keep the store from everyone else.
+///
+/// Until the boot pass has indexed the names, the engines are walked instead:
+/// one name compared per torrent, in memory.
+fn rows_by_alias(
+    state: &AppState,
+    aliases: &crate::pathclaim::Aliases<'_>,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    let names: Vec<_> = aliases.names().iter().collect();
+    for some in names.chunks(256) {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        if !store.claim_index_ready() {
+            drop(store);
+            for e in state.engines.engines() {
+                for t in e.manager.all() {
+                    if aliases.may_reach(&t) {
+                        let h = typhon_engine::torrent::hex_encode(&t.info_hash);
+                        out.push((h, e.id.clone()));
+                    }
+                }
+            }
+            return Ok(out);
+        }
+        for name in some {
+            out.extend(store.rows_by_top(&name.to_string_lossy())?);
+        }
+    }
+    Ok(out)
+}
+
+/// `claim_of`, then the same question for a torrent saved by another path to
+/// our folder.
+fn claim_or_alias(
+    other: &typhon_engine::torrent::meta::TorrentState,
+    root: &std::path::Path,
+    my_top: Option<&std::ffi::OsStr>,
+    mine: &std::collections::HashSet<std::path::PathBuf>,
+    skip: &(dyn Fn(&typhon_engine::torrent::meta::TorrentState) -> bool + Sync),
+    aliases: &crate::pathclaim::Aliases<'_>,
+) -> Option<Vec<(std::path::PathBuf, u64)>> {
+    if skip(other) {
+        return None;
+    }
+    claim_of(other, root, my_top, mine, skip).or_else(|| aliases.claim(other))
 }
 
 /// The same question to the torrents a move has taken out of their engine.
@@ -1378,13 +1442,17 @@ fn claims_in_transit(
     my_top: Option<&std::ffi::OsStr>,
     mine: &std::collections::HashSet<std::path::PathBuf>,
     skip: &(dyn Fn(&typhon_engine::torrent::meta::TorrentState) -> bool + Sync),
+    aliases: &crate::pathclaim::Aliases<'_>,
 ) -> Vec<(
     Arc<typhon_engine::torrent::meta::TorrentState>,
     Vec<(std::path::PathBuf, u64)>,
 )> {
     in_transit
         .into_iter()
-        .filter_map(|t| claim_of(&t, root, my_top, mine, skip).map(|hit| (t, hit)))
+        .filter_map(|t| {
+            let hit = claim_or_alias(&t, root, my_top, mine, skip, aliases)?;
+            Some((t, hit))
+        })
         .collect()
 }
 
@@ -1469,8 +1537,9 @@ fn scan_claims_walk(
     Arc<typhon_engine::torrent::meta::TorrentState>,
     Vec<(std::path::PathBuf, u64)>,
 )> {
+    let aliases = crate::pathclaim::Aliases::new(root, mine);
     let shared_by = |other: &typhon_engine::torrent::meta::TorrentState| {
-        claim_of(other, root, my_top, mine, skip)
+        claim_or_alias(other, root, my_top, mine, skip, &aliases)
     };
     let pair = |o: &std::sync::Arc<typhon_engine::torrent::meta::TorrentState>| {
         shared_by(o).map(|files| (o.clone(), files))
@@ -1522,7 +1591,9 @@ fn scan_claims_walk(
         };
         store.torrents_in_transit()
     };
-    out.extend(claims_in_transit(in_transit, root, my_top, mine, skip));
+    out.extend(claims_in_transit(
+        in_transit, root, my_top, mine, skip, &aliases,
+    ));
     out
 }
 

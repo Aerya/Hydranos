@@ -2151,6 +2151,21 @@ impl Store {
         Ok(out)
     }
 
+    /// (info_hash, session) of every torrent copy whose top-level entry is
+    /// `top`, wherever it is saved: what finds a torrent that reaches our
+    /// files by another path to their folder, which no comparison of paths can.
+    /// One seek in `idx_claim_top_top`; a copy the store no longer holds may be
+    /// listed, the caller asks the engines.
+    pub fn rows_by_top(&self, top: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let mut q = self
+            .conn
+            .prepare_cached("SELECT info_hash, session FROM claim_top WHERE top = ?1")?;
+        let rows = q.query_map([Self::claim_key(top)], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     #[cfg(test)]
     pub fn conn_for_test(&self, sql: &str) {
         self.conn.execute_batch(sql).unwrap();

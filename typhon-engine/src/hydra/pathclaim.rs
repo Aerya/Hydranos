@@ -198,6 +198,205 @@ pub fn path_starts_with(p: &Path, base: &Path) -> bool {
     })
 }
 
+/// `dir` with its links resolved. The part that does not exist yet is kept
+/// as it is spelled, below the nearest folder that does.
+fn real_dir(dir: &Path) -> PathBuf {
+    dir.ancestors()
+        .find_map(|a| {
+            let real = std::fs::canonicalize(a).ok()?;
+            Some(match dir.strip_prefix(a) {
+                Ok(rest) if !rest.as_os_str().is_empty() => real.join(rest),
+                _ => real,
+            })
+        })
+        .unwrap_or_else(|| dir.to_path_buf())
+}
+
+/// What tells one folder from another whatever path leads to it: its inode,
+/// the same through a link, a bind mount, or another case on a volume that
+/// folds names. `None` for a folder that is not there.
+#[cfg(unix)]
+fn dir_id(p: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(p).ok()?;
+    // A file system that numbers nothing says nothing.
+    (m.ino() != 0).then(|| (m.dev(), m.ino()))
+}
+
+/// Without inode numbers in the standard library: only the volume's root is
+/// told, by its name, so two folders are one when their resolved paths are.
+#[cfg(not(unix))]
+fn dir_id(p: &Path) -> Option<(u64, u64)> {
+    p.parent().is_none().then(|| (path_hash(p), 0))
+}
+
+/// Where a folder really is: each folder above it (itself first) that exists,
+/// with the path from there down to it. Two torrents reach one file if they
+/// meet in one of those and spell the same path below it.
+struct Place(Vec<((u64, u64), PathBuf)>);
+
+impl Place {
+    fn of(dir: &Path) -> Self {
+        let real = real_dir(dir);
+        Self(
+            real.ancestors()
+                .filter_map(|a| {
+                    let below = path_key(real.strip_prefix(a).ok()?);
+                    Some((dir_id(a)?, below))
+                })
+                .collect(),
+        )
+    }
+
+    /// The deepest folder both lie in, as the path from it down to each.
+    fn meet<'a>(&'a self, other: &'a Place) -> Option<(&'a Path, &'a Path)> {
+        self.0.iter().find_map(|(id, mine)| {
+            let (_, theirs) = other.0.iter().find(|(o, _)| o == id)?;
+            Some((mine.as_path(), theirs.as_path()))
+        })
+    }
+}
+
+/// Finds the torrents that name our files by ANOTHER path to the same folder:
+/// a link to it, a second mount of it, its name in another case where the
+/// volume folds names. Two such paths have nothing in common as text, and no
+/// folder of the library is resolved to find them: a torrent that reaches one
+/// of our files starts with a name that is on the real path of that file, so
+/// only the torrents whose top-level entry is one of those names are looked
+/// at (the store's index lists them), and only their save paths are resolved.
+///
+/// Not seen: a link INSIDE a torrent's own folder, and on platforms other than
+/// Unix a second mount or drive letter of one volume.
+pub(crate) struct Aliases<'a> {
+    root: &'a Path,
+    mine: &'a HashSet<PathBuf>,
+    place: Place,
+    /// Names a torrent reaching one of our files may start with, for the
+    /// store, which folds what it can.
+    names: HashSet<PathBuf>,
+    /// The same in lower case, for the torrents in memory.
+    tops: HashSet<PathBuf>,
+    /// Our files by lowercased path below `root`. Built for the first
+    /// candidate; almost no lookup has one.
+    by_rel: OnceLock<HashMap<PathBuf, Vec<&'a PathBuf>>>,
+    /// Save paths already resolved, for a season's worth of torrents in one.
+    places: Mutex<HashMap<PathBuf, Arc<Place>>>,
+}
+
+impl<'a> Aliases<'a> {
+    /// `mine`: `path_key`s of files below `root`.
+    pub(crate) fn new(root: &'a Path, mine: &'a HashSet<PathBuf>) -> Self {
+        let key = path_key(root);
+        let real = path_key(&real_dir(root));
+        let mut names: HashSet<PathBuf> = HashSet::new();
+        let below = mine.iter().filter_map(|f| f.strip_prefix(&key).ok());
+        for p in [key.as_path(), real.as_path()].into_iter().chain(below) {
+            for c in p.components() {
+                if let std::path::Component::Normal(n) = c {
+                    if !names.contains(Path::new(n)) {
+                        names.insert(PathBuf::from(n));
+                    }
+                }
+            }
+        }
+        let tops = names.iter().map(|n| lower(n)).collect();
+        Self {
+            root,
+            mine,
+            place: Place::of(root),
+            names,
+            tops,
+            by_rel: OnceLock::new(),
+            places: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The names to look torrents up by.
+    pub(crate) fn names(&self) -> &HashSet<PathBuf> {
+        &self.names
+    }
+
+    /// Whether `other` starts with one of those names. A torrent with renamed
+    /// files may have several: always looked at.
+    pub(crate) fn may_reach(&self, other: &TorrentState) -> bool {
+        let first = (!other.meta.files.is_empty()).then(|| other.meta.disk_rel(0));
+        first
+            .as_ref()
+            .and_then(|p| p.components().next())
+            .is_some_and(|c| self.tops.contains(&lower(Path::new(c.as_os_str()))))
+            || !other.meta.renamed_files().is_empty()
+    }
+
+    /// The files of `mine` that `other` reaches, spelled as in `mine`, with
+    /// the size it expects.
+    pub(crate) fn claim(&self, other: &TorrentState) -> Option<Vec<(PathBuf, u64)>> {
+        if !self.may_reach(other) {
+            return None;
+        }
+        let save = other.save_path.read().clone();
+        let known = {
+            let g = self.places.lock().unwrap_or_else(|e| e.into_inner());
+            g.get(&save).cloned()
+        };
+        // Resolved outside the lock: the walk of every engine runs on threads.
+        let theirs = known.unwrap_or_else(|| {
+            let p = Arc::new(Place::of(&save));
+            self.places
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(save.clone(), p.clone());
+            p
+        });
+        let (below_mine, below_theirs) = self.place.meet(&theirs)?;
+        let key = path_key(self.root);
+        let by_rel = self.by_rel.get_or_init(|| {
+            let mut m: HashMap<PathBuf, Vec<&'a PathBuf>> = HashMap::new();
+            for f in self.mine {
+                if let Ok(rel) = f.strip_prefix(&key) {
+                    m.entry(lower(rel)).or_default().push(f);
+                }
+            }
+            m
+        });
+        let above = lower(below_mine);
+        let mut hit: Vec<(PathBuf, u64)> = Vec::new();
+        for (i, f) in other.meta.files.iter().enumerate() {
+            let rel = other.meta.disk_rel(i);
+            let full = below_theirs.join(path_key(&rel));
+            let folded = lower(&full);
+            let Some(ours) = folded.strip_prefix(&above).ok().and_then(|r| by_rel.get(r)) else {
+                continue;
+            };
+            for p in ours {
+                let same_name = p
+                    .strip_prefix(&key)
+                    .is_ok_and(|r| below_mine.join(r) == full);
+                // Another case: one file only where the volume folds names.
+                if same_name || same_inode(p, &save.join(&rel)) {
+                    hit.push(((*p).clone(), f.length));
+                }
+            }
+        }
+        (!hit.is_empty()).then_some(hit)
+    }
+}
+
+/// Whether two names lead to one entry's inode, links not followed.
+#[cfg(unix)]
+fn same_inode(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+        (Ok(a), Ok(b)) => a.ino() != 0 && (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+/// `path_key` already folds case where this would matter.
+#[cfg(not(unix))]
+fn same_inode(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
 /// Which of `mine` (path, size this torrent expects) other torrents name.
 ///
 /// A path named by one claimant with another size is a conflict even if a
@@ -6203,6 +6402,152 @@ mod tests {
         )
         .unwrap();
         assert_ne!(engine_save_path(&s, &b), tv, "not isolated");
+    }
+
+    /// One folder reached by two paths (a link to it): a torrent saved by one
+    /// is seen from the other, by a delete and by an add, whether the paths
+    /// meet at the save path, above it or below it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_reached_by_another_path_is_the_same_folder() {
+        for indexed in [true, false] {
+            let s = crate::api::testing::state(&format!("pathclaim-alias-{indexed}"));
+            let real = s.dir.join("real");
+            let show = real.join("Show");
+            std::fs::create_dir_all(&show).unwrap();
+            std::fs::write(show.join("e.mkv"), [5u8; 100]).unwrap();
+            let link = |to: &Path, name: &str| {
+                let l = s.dir.join(name);
+                std::os::unix::fs::symlink(to, &l).unwrap();
+                l
+            };
+            let same = link(&real, "same");
+            let inner = link(&show, "inner");
+            let above = link(&s.dir, "above");
+            let pack = |salt: &str| salted("Show", &[("e.mkv", &[5u8; 100])], 16384, salt);
+            let a = add(&s, &pack("a"), &real, true, true).unwrap();
+            let others = [
+                add(&s, &pack("b"), &same, true, true).unwrap(),
+                add(
+                    &s,
+                    &single_over("e.mkv", &[5u8; 100], "c"),
+                    &inner,
+                    true,
+                    true,
+                )
+                .unwrap(),
+                add(
+                    &s,
+                    &salted("real", &[("Show/e.mkv", &[5u8; 100])], 16384, "d"),
+                    &above,
+                    true,
+                    true,
+                )
+                .unwrap(),
+            ];
+            if !indexed {
+                unindex(&s);
+            }
+            // Each pair, alone: a third torrent must not answer for it.
+            let file = show.join("e.mkv");
+            let ih = |h: &str| crate::store::hex20(h).unwrap();
+            for (i, o) in others.iter().enumerate() {
+                for (x, y) in [(&a, o), (o, &a)] {
+                    let me = held(&s, x);
+                    let save = me.save_path.read().clone();
+                    let mine: HashSet<PathBuf> = files_of(&me.meta, &save)
+                        .into_iter()
+                        .map(|(p, _, _)| path_key(&p))
+                        .collect();
+                    let want = ih(y);
+                    let skip = move |t: &TorrentState| t.meta.info_hash != want;
+                    let top = me.meta.common_root();
+                    let hits =
+                        crate::jobsrun::scan_claims(&s.state, &save, top.as_deref(), &mine, &skip);
+                    assert_eq!(hits.len(), 1, "pair {i} {x} -> {y} (indexed {indexed})");
+                    let full = crate::jobsrun::scan_claims_full(
+                        &s.state,
+                        &save,
+                        top.as_deref(),
+                        &mine,
+                        &skip,
+                    );
+                    assert_eq!(hits[0].1, full[0].1, "lookup and walk disagree");
+                    assert!(mine.contains(&path_key(&hits[0].1[0].0)), "not my spelling");
+                }
+            }
+            let sessions = ["hoard".to_string()];
+            crate::api::remove_one_torrent(&s.state, &a, &sessions, "", true).unwrap();
+            assert!(file.exists(), "three torrents still read it");
+            for (n, o) in others.iter().enumerate() {
+                assert!(file.exists(), "gone before torrent {n}");
+                crate::api::remove_one_torrent(&s.state, o, &sessions, "", true).unwrap();
+            }
+            assert!(!file.exists(), "nobody reads it any more");
+        }
+    }
+
+    /// The add side of the same: other bytes under a name another torrent
+    /// holds by another path get a folder of their own.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_add_sees_a_torrent_saved_by_another_path_to_the_folder() {
+        let s = crate::api::testing::state("pathclaim-alias-add");
+        let real = s.dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("e.mkv"), [5u8; 100]).unwrap();
+        let alias = s.dir.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        add(
+            &s,
+            &single_over("e.mkv", &[5u8; 100], "a"),
+            &real,
+            true,
+            true,
+        )
+        .unwrap();
+        let b = add(
+            &s,
+            &single_over("e.mkv", &[6u8; 200], "b"),
+            &alias,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_ne!(engine_save_path(&s, &b), alias, "not isolated");
+    }
+
+    /// What is NOT one file: the same names in another real folder, and a hard
+    /// link there. Deleting with files still takes them.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_twin_in_another_folder_or_a_hard_link_is_not_a_claim() {
+        let s = crate::api::testing::state("pathclaim-alias-not");
+        let (one, two) = (s.dir.join("one"), s.dir.join("two"));
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        std::fs::write(one.join("e.mkv"), [5u8; 100]).unwrap();
+        std::fs::hard_link(one.join("e.mkv"), two.join("e.mkv")).unwrap();
+        let a = add(
+            &s,
+            &single_over("e.mkv", &[5u8; 100], "a"),
+            &one,
+            true,
+            true,
+        )
+        .unwrap();
+        add(
+            &s,
+            &single_over("e.mkv", &[5u8; 100], "b"),
+            &two,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(spared(&s, &a).is_empty());
+        crate::api::remove_one_torrent(&s.state, &a, &["hoard".to_string()], "", true).unwrap();
+        assert!(!one.join("e.mkv").exists(), "its own name goes");
+        assert!(two.join("e.mkv").exists(), "the other name stays");
     }
 
     /// A torrent moved to another engine, as a move job does it (the engine,

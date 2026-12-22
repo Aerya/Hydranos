@@ -622,3 +622,32 @@ fn an_interrupted_move_speaks_for_its_torrent_until_it_is_cancelled() {
         remove().expect("nothing moves it any more");
     });
 }
+
+/// ⭐ The same torrent of other bytes, added by another path to the folder the
+/// files are leaving: both lots together see it.
+#[cfg(unix)]
+#[test]
+fn a_torrent_added_by_another_path_over_the_files_in_transit_is_set_apart() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _in = rt.enter();
+    let w = world("over-alias", "graduate", true, &[]);
+    let alias = w.s.dir.join("alias");
+    std::os::unix::fs::symlink(&w.src, &alias).unwrap();
+    let at = alias.display().to_string();
+    AFTER_LEAVING.with(|c| {
+        c.replace(Some(Box::new(move |s: &AppState| {
+            let other = blob("H", "other");
+            crate::api::add_torrent_bytes(s, &other, "", &at, "", true, false, "race")
+                .expect("added");
+        })))
+    });
+
+    let said = w.run();
+
+    let meta = typhon_engine::torrent::metainfo::parse_torrent_bytes(&blob("H", "other")).unwrap();
+    let race = &w.s.state.engines.get("race").unwrap().manager;
+    let theirs = race.get(&meta.info_hash).expect("held");
+    assert_ne!(*theirs.save_path.read(), alias, "not set apart: {said:?}");
+    said.expect("graduated");
+    assert!(is(w.dst.join("pair/a"), 1) && is(w.dst.join("pair/b"), 2));
+}
