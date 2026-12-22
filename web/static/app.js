@@ -10003,6 +10003,7 @@ document.addEventListener("visibilitychange", () => {
 let _detectedIfaces = [];
 
 function _settingField(id, v, k) {
+    // The id holds the key, and a key can be a tracker's host: escaped as text is.
     if (Array.isArray(v)) {
         // Non-scalaire : lecture seule. Un champ texte editable reecrirait le
         // tableau en string et casserait le type au boot (cf B1 part 3).
@@ -10018,29 +10019,29 @@ function _settingField(id, v, k) {
             const lbl = nic ? `${n} \u2014 ${nic.ip}` : n;
             return `<option value="${esc(n)}"${n === cur ? " selected" : ""}>${esc(lbl)}</option>`;
         })).join("");
-        return `<select id="${id}" class="sr-input">${o}</select>`;
+        return `<select id="${esc(id)}" class="sr-input">${o}</select>`;
     }
     const opts = _SETTINGS_ENUM[k];
     if (opts) {
         const cur = String(v);
         const vals = opts.includes(cur) ? opts : [cur, ...opts];
         const o = vals.map(x => `<option value="${esc(x)}"${x === cur ? " selected" : ""}>${esc(x)}</option>`).join("");
-        return `<select id="${id}" class="sr-input">${o}</select>`;
+        return `<select id="${esc(id)}" class="sr-input">${o}</select>`;
     }
     if (k === "api_key") {
         return `<div class="sr-keygen">` +
-            `<input type="text" id="${id}" value="${esc(String(v))}" class="sr-input">` +
+            `<input type="text" id="${esc(id)}" value="${esc(String(v))}" class="sr-input">` +
             `<button type="button" class="btn-small" data-field="${esc(id)}" data-on-click="genApiKey(this.dataset.field)" title="${t("Generate random key")}">\u21bb</button>` +
             `<button type="button" class="btn-small" data-field="${esc(id)}" data-on-click="copyField(this.dataset.field, this)" title="${t("Copy")}">\u29c9</button>` +
             `</div>`;
     }
     if (typeof v === "boolean") {
-        return `<label class="toggle"><input type="checkbox" id="${id}" ${v ? "checked" : ""}><span class="toggle-track"></span></label>`;
+        return `<label class="toggle"><input type="checkbox" id="${esc(id)}" ${v ? "checked" : ""}><span class="toggle-track"></span></label>`;
     }
     if (typeof v === "number") {
-        return `<input type="number" id="${id}" value="${v}" step="any" class="sr-input sr-input-num">`;
+        return `<input type="number" id="${esc(id)}" value="${v}" step="any" class="sr-input sr-input-num">`;
     }
-    return `<input type="text" id="${id}" value="${esc(String(v))}" class="sr-input">`;
+    return `<input type="text" id="${esc(id)}" value="${esc(String(v))}" class="sr-input">`;
 }
 
 async function changePassword() {
