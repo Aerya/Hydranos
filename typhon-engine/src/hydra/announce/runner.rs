@@ -1193,16 +1193,18 @@ fn loggable_warning(warning: &str, url: &str) -> String {
 fn redact(message: &str) -> String {
     let mut out = String::with_capacity(message.len());
     let mut rest = message;
+    // No `)` in what is left: said once, not looked for again to the end of
+    // the message at every URL.
+    let mut unwrapped = false;
     while let Some(start) = rest.find("http") {
         out.push_str(&rest[..start]);
         out.push_str("<url>");
         let tail = &rest[start..];
         // The URL runs to the closing parenthesis reqwest wraps it in, or to
         // the first space when it is not wrapped.
-        let end = tail
-            .find(')')
-            .or_else(|| tail.find(' '))
-            .unwrap_or(tail.len());
+        let close = if unwrapped { None } else { tail.find(')') };
+        unwrapped = close.is_none();
+        let end = close.or_else(|| tail.find(' ')).unwrap_or(tail.len());
         rest = &tail[end..];
     }
     out.push_str(rest);
@@ -1573,6 +1575,22 @@ mod classify_tests {
     fn a_message_with_no_url_is_left_alone() {
         assert_eq!(redact("operation timed out"), "operation timed out");
         assert_eq!(redact(""), "");
+    }
+
+    /// ⭐ Redacting is linear: a long text full of `http` with no closing
+    /// parenthesis is not read to its end once per occurrence.
+    #[test]
+    fn redacting_a_long_text_takes_no_time() {
+        let m = "http ".repeat(200_000);
+        let t = std::time::Instant::now();
+        let out = redact(&m);
+        assert_eq!(out, "<url> ".repeat(200_000));
+        assert!(t.elapsed().as_secs_f64() < 1.0, "{:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        loggable_warning(&m, "http://t.example/announce");
+        assert!(t.elapsed().as_secs_f64() < 1.0, "{:?}", t.elapsed());
+        // A parenthesis far away still closes the first URL.
+        assert_eq!(redact("a http://x y) http://z w"), "a <url>) <url> w");
     }
 
     /// ⭐ The marker is never scrubbed itself: a query value that is a piece of
