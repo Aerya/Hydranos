@@ -930,13 +930,17 @@ pub(super) async fn announce_one(
                         // "never announced" for all 300k torrents while
                         // announcing normally, with no error anywhere.
                         {
-                            torrent
-                                .scrape_seeders
-                                .store(resp.complete, Ordering::Relaxed);
-                            torrent
-                                .scrape_leechers
-                                .store(resp.incomplete, Ordering::Relaxed);
-                            torrent.scrape_known.store(true, Ordering::Relaxed);
+                            // Only counts the tracker gave: an answer
+                            // without them has not measured an empty swarm.
+                            if resp.swarm_known {
+                                torrent
+                                    .scrape_seeders
+                                    .store(resp.complete, Ordering::Relaxed);
+                                torrent
+                                    .scrape_leechers
+                                    .store(resp.incomplete, Ordering::Relaxed);
+                                torrent.scrape_known.store(true, Ordering::Relaxed);
+                            }
                             let now_unix = typhon_engine::torrent::meta::now_secs();
                             torrent.last_announce_at.store(now_unix, Ordering::Relaxed);
                             torrent
@@ -3671,5 +3675,42 @@ mod announce_one_tests {
             assert_ne!(id, "-HY4P00-engine000002", "not the engine's id");
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `complete` and `incomplete` are optional: an answer without them says
+    /// nothing about the swarm, and an answer with zeros says it is empty.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_without_counts_measures_no_swarm() {
+        const EMPTY: &[u8] = b"d8:completei0e10:incompletei0e8:intervali1800e5:peers0:e";
+        const NO_SEEDS: &[u8] = b"d10:incompletei2e8:intervali1800e5:peers0:e";
+        const NEGATIVE: &[u8] = b"d8:completei-1e10:incompletei2e8:intervali1800e5:peers0:e";
+        for (n, (body, known)) in [
+            (OPEN_BODY, false),
+            (NO_SEEDS, false),
+            (NEGATIVE, false),
+            (EMPTY, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let t = recording_tracker(body).await;
+            let (mgr, root) = manager(&format!("counts-{n}"));
+            let hash = add(&mgr, "counted", &t.url);
+            let (policy, breaker, cache) = parts();
+            run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+            let st = state(&mgr, &hash);
+            assert!(
+                st.last_announce_ok
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                "answered"
+            );
+            assert_eq!(
+                st.scrape_known.load(std::sync::atomic::Ordering::Relaxed),
+                known,
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 }

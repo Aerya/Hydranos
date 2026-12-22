@@ -375,6 +375,7 @@ mod tests {
             peers: vec![],
             complete: 0,
             incomplete: 0,
+            swarm_known: false,
             failure: None,
             tracker_id: tracker_id.map(String::from),
             warning: None,

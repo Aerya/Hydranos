@@ -98,6 +98,9 @@ pub struct AnnounceResponse {
     pub peers: Vec<SocketAddr>,
     pub complete: u32,
     pub incomplete: u32,
+    /// The answer gave both counts. They are optional in BEP 3: without them
+    /// the two fields above are zero and say nothing about the swarm.
+    pub swarm_known: bool,
     pub failure: Option<String>,
     /// BEP 3 `tracker id`: a token the tracker wants echoed back as
     /// `trackerid=` on every later announce to it. None when it sent none.
@@ -540,6 +543,9 @@ pub(crate) fn parse_announce_response(data: &[u8]) -> Result<AnnounceResponse, S
     };
     let complete = count("complete");
     let incomplete = count("incomplete");
+    let swarm_known = ["complete", "incomplete"]
+        .iter()
+        .all(|k| dict.get(k).and_then(|v| v.as_int()).is_some_and(|n| n >= 0));
 
     let tracker_id = dict
         .get("tracker id")
@@ -617,6 +623,7 @@ pub(crate) fn parse_announce_response(data: &[u8]) -> Result<AnnounceResponse, S
         peers,
         complete,
         incomplete,
+        swarm_known,
         failure: None,
         tracker_id,
         warning,
@@ -773,7 +780,8 @@ async fn send_announce_family(
 /// Merge two answers about the same swarm.
 ///
 /// The counts come from the tracker and are identical either way, so the v4
-/// answer is the base and v6 only contributes peers the v4 list did not carry.
+/// answer is the base and v6 only contributes peers the v4 list did not carry,
+/// and the counts when only it gave them.
 /// One family failing is not a failure: an A-only tracker has no v6 to reach
 /// and a AAAA-only one has no v4, and both are normal.
 pub(crate) fn merge_announce(
@@ -790,6 +798,10 @@ pub(crate) fn merge_announce(
                 if seen.insert(p) {
                     a.peers.push(p);
                 }
+            }
+            if !a.swarm_known && b.swarm_known {
+                (a.complete, a.incomplete) = (b.complete, b.incomplete);
+                a.swarm_known = true;
             }
             if a.tracker_id.is_none() {
                 a.tracker_id = b.tracker_id;
@@ -1092,6 +1104,7 @@ mod announce_wire_tests {
                 .collect(),
             complete: 0,
             incomplete: 0,
+            swarm_known: false,
             failure: None,
             tracker_id: None,
             warning: None,
@@ -1631,6 +1644,7 @@ mod announce_wire_tests {
             peers: vec![],
             complete: 0,
             incomplete: 0,
+            swarm_known: false,
             failure: None,
             tracker_id: id.map(String::from),
             warning: None,

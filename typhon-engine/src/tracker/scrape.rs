@@ -112,7 +112,8 @@ fn only_asked(mut entries: Vec<ScrapeEntry>, asked: &[InfoHash]) -> Vec<ScrapeEn
 /// `d5:filesd<20-byte hash>d8:completei..e10:incompletei..e...e...ee`.
 ///
 /// Its own walker: the keys of `files` are raw hashes, and the general
-/// decoder turns dict keys into (lossy) strings.
+/// decoder turns dict keys into (lossy) strings. An entry without both counts
+/// has measured nothing and is left out.
 pub fn parse_http_scrape(data: &[u8]) -> Result<Vec<ScrapeEntry>, String> {
     let mut p = Parser { d: data, i: 0 };
     p.expect(b'd')?;
@@ -125,7 +126,7 @@ pub fn parse_http_scrape(data: &[u8]) -> Result<Vec<ScrapeEntry>, String> {
                 while p.peek()? != b'e' {
                     let hash = p.bytes()?;
                     let ih: Option<InfoHash> = hash.try_into().ok();
-                    let (mut complete, mut incomplete) = (0i64, 0i64);
+                    let (mut complete, mut incomplete) = (-1i64, -1i64);
                     p.expect(b'd')?;
                     while p.peek()? != b'e' {
                         match p.bytes()? {
@@ -135,7 +136,7 @@ pub fn parse_http_scrape(data: &[u8]) -> Result<Vec<ScrapeEntry>, String> {
                         }
                     }
                     p.i += 1;
-                    if let Some(info_hash) = ih {
+                    if let Some(info_hash) = ih.filter(|_| complete >= 0 && incomplete >= 0) {
                         out.push(ScrapeEntry {
                             info_hash,
                             complete: complete.clamp(0, u32::MAX as i64) as u32,
@@ -291,6 +292,26 @@ mod tests {
         // No path: the host is never rewritten, whatever it is called.
         assert_eq!(scrape_url("http://announce-x.example?pk=K"), None);
         assert_eq!(scrape_url("https://announce.t.example"), None);
+    }
+
+    /// An entry that does not give both counts has measured no swarm: it is
+    /// not the same as one that counts nobody.
+    #[test]
+    fn a_scrape_entry_without_both_counts_measures_nothing() {
+        for (entry, measured) in [
+            ("de", false),
+            ("d8:completei3ee", false),
+            ("d10:incompletei3ee", false),
+            ("d8:completei-1e10:incompletei3ee", false),
+            ("d8:completei0e10:incompletei0ee", true),
+        ] {
+            let mut body = b"d5:filesd20:".to_vec();
+            body.extend_from_slice(&[0x41u8; 20]);
+            body.extend_from_slice(entry.as_bytes());
+            body.extend_from_slice(b"ee");
+            let got = parse_http_scrape(&body).unwrap();
+            assert_eq!(got.len(), usize::from(measured), "{entry}");
+        }
     }
 
     #[test]

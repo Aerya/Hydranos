@@ -256,6 +256,8 @@ pub(crate) fn parse_announce(buf: &[u8], tx: u32, v6: bool) -> Result<AnnounceRe
         peers,
         complete,
         incomplete,
+        // Fixed fields of every BEP 15 answer.
+        swarm_known: true,
         failure: None,
         tracker_id: None,
         warning: None,
