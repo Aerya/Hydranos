@@ -1236,12 +1236,29 @@ fn scrub_url_secrets(message: &str, url: &str) -> String {
     let values = query
         .split('&')
         .filter_map(|kv| kv.split_once('=').map(|(_, v)| v));
-    let mut out = message.to_string();
-    for piece in hidden.chain(values) {
-        if piece.len() >= MIN {
-            out = out.replace(piece, "<redacted>");
+    let pieces: std::collections::HashSet<&str> =
+        hidden.chain(values).filter(|p| p.len() >= MIN).collect();
+    // Every piece is looked for in the message as it came, then what they
+    // cover is masked once. Replaced one after the other, a piece that is part
+    // of `<redacted>` matched the markers already written, and the message
+    // grew with each.
+    let mut spans: Vec<(usize, usize)> = pieces
+        .iter()
+        .flat_map(|p| message.match_indices(*p).map(|(at, m)| (at, at + m.len())))
+        .collect();
+    spans.sort_unstable();
+    let mut out = String::with_capacity(message.len());
+    let mut done = 0;
+    let mut spans = spans.into_iter().peekable();
+    while let Some((start, mut end)) = spans.next() {
+        while let Some((_, e)) = spans.next_if(|&(s, _)| s < end) {
+            end = end.max(e);
         }
+        out.push_str(&message[done..start]);
+        out.push_str("<redacted>");
+        done = end;
     }
+    out.push_str(&message[done..]);
     out
 }
 
@@ -1556,6 +1573,21 @@ mod classify_tests {
     fn a_message_with_no_url_is_left_alone() {
         assert_eq!(redact("operation timed out"), "operation timed out");
         assert_eq!(redact(""), "");
+    }
+
+    /// ⭐ The marker is never scrubbed itself: a query value that is a piece of
+    /// `<redacted>` does not make the message grow on every pass.
+    #[test]
+    fn a_scrubbed_message_does_not_grow_with_the_number_of_values() {
+        let url = format!("http://t.example/announce?{}", "a=cted&b=reda&".repeat(12));
+        let out = scrub_url_secrets("cted", &url);
+        assert!(out.len() < 1000, "{} bytes from 4", out.len());
+        let out = scrub_url_secrets(&format!("failed for {url}"), &url);
+        assert!(out.len() < 1000, "{} bytes", out.len());
+
+        // Two secrets that overlap in the message are both gone.
+        let out = scrub_url_secrets("key abcdefgh.", "http://t.example/a?x=abcdef&y=defgh");
+        assert_eq!(out, "key <redacted>.");
     }
 
     #[test]
