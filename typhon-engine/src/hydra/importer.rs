@@ -657,7 +657,21 @@ impl Qbit {
                 "the qBittorrent URL must be the address of its WebUI alone, without ? or #".into(),
             );
         }
-        let mut builder = reqwest::Client::builder().timeout(timeout);
+        let host = parsed.and_then(|u| u.host_str().map(str::to_string));
+        let mut builder = reqwest::Client::builder()
+            .timeout(timeout)
+            // A proxy may send http to https, or to another port: the same
+            // host is followed. The credentials and the session are for the
+            // host the user named, and for no other.
+            .redirect(reqwest::redirect::Policy::custom(move |next| {
+                if next.previous().len() > 10 {
+                    next.error("too many redirects")
+                } else if next.url().host_str() == host.as_deref() {
+                    next.follow()
+                } else {
+                    next.stop()
+                }
+            }));
         if creds.insecure {
             // The user said to trust this WebUI's certificate (a self-signed
             // one, as most are). Scoped to this client, which talks to that
@@ -766,6 +780,9 @@ impl Qbit {
             // and it may not be a qBittorrent. Its one known refusal is named.
             let why = match status {
                 200..=299 => "Fails. (wrong username or password)".to_string(),
+                300..=399 => {
+                    format!("http {status} (a redirect to another host is not followed)")
+                }
                 401 => "http 401 (wrong username or password)".to_string(),
                 403 => "http 403 (qBittorrent answers this to an address it has banned \
                         after too many failed logins)"
@@ -4786,5 +4803,26 @@ mod body_cap_tests {
             assert!(r.is_err(), "{tail} was accepted");
         }
         assert_eq!(hits.load(Ordering::Relaxed), 0, "nothing was asked");
+    }
+
+    /// A redirect to another host is not followed; one on the same host is.
+    #[tokio::test]
+    async fn a_login_is_not_redirected_to_another_host() {
+        let (target, hits) = canned(answer("200 OK", "", "Ok.")).await;
+        let to = |host: &str| {
+            answer(
+                "307 Temporary Redirect",
+                &format!("Location: http://{host}:{}/x\r\n", target.port()),
+                "",
+            )
+        };
+        let (addr, _) = canned(to("localhost")).await;
+        let r = Qbit::login(&at(format!("http://{addr}"))).await;
+        assert_eq!(hits.load(Ordering::Relaxed), 0, "another host was asked");
+        assert!(r.is_err());
+        let (addr, _) = canned(to("127.0.0.1")).await;
+        let r = Qbit::login(&at(format!("http://{addr}"))).await;
+        assert_eq!(r.err(), None, "the same host, another port");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 }
