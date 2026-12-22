@@ -968,6 +968,40 @@ async fn a_new_fingerprint_replaces_the_pinned_one_once_the_node_proves_it() {
     assert!(super::node_pin_decision(&url, Some("zz"), &node.fingerprint).is_err());
 }
 
+/// A token enrols one new node, and nothing about the ones already here: an
+/// address that belongs to a declared node is refused under another name when
+/// it comes with another certificate, or with none. The token is not spent.
+#[tokio::test]
+async fn registering_at_a_declared_nodes_address_leaves_its_certificate_alone() {
+    trust_test_lan();
+    let s = st("node-register-same-origin");
+    let (ours, other) = ("aa".repeat(32), "bb".repeat(32));
+    let url = "https://10.0.0.77:9443";
+    let (token, _) = {
+        let store = s.state.store.lock().unwrap();
+        store.put_node(&pinned_node("nas", url, &ours)).unwrap();
+        store.create_enrol_token(600).unwrap()
+    };
+    let pinned = || {
+        let _ = s.state.store.lock().unwrap().node("nas").unwrap().unwrap();
+        crate::nodes::pin_for(url)
+    };
+    let (status, v) = register_json(&s.state, &token, "zzz", url, Some(&other)).await;
+    assert_eq!(
+        pinned().as_deref(),
+        Some(ours.as_str()),
+        "nas is still called with its own certificate (register said {status}: {v})"
+    );
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    let (status, v) = register_json(&s.state, &token, "zzz", "http://10.0.0.77:9443", None).await;
+    assert!(!status.is_success(), "{status} {v}");
+    assert_eq!(pinned().as_deref(), Some(ours.as_str()));
+    // Two nodes behind one proxy share an address and its certificate.
+    let shared = format!("{url}/second");
+    let (status, v) = register_json(&s.state, &token, "zzz", &shared, Some(&ours)).await;
+    assert_eq!(status, StatusCode::OK, "the token was kept: {v}");
+}
+
 /// Two rows already stored on one address with two certificates: both load,
 /// and the node declared first keeps its own.
 #[tokio::test]
@@ -988,4 +1022,33 @@ async fn of_two_stored_nodes_on_one_address_the_first_declared_keeps_its_certifi
     // Removing the second leaves the first pinned.
     assert!(store.delete_node("zzz").unwrap());
     assert_eq!(crate::nodes::pin_for(url).as_deref(), Some(ours.as_str()));
+}
+
+/// Declaring a new name at a declared node's address with another certificate
+/// says so at once: the row would be stored, and never called with its own.
+/// The node that is there can still be given its new certificate.
+#[tokio::test]
+async fn a_new_name_at_a_declared_address_with_another_certificate_is_refused() {
+    trust_test_lan();
+    let s = st("node-declare-same-origin");
+    let (ours, other) = ("ad".repeat(32), "bd".repeat(32));
+    let url = "https://10.0.0.79:9443".to_string();
+    s.state
+        .store
+        .lock()
+        .unwrap()
+        .put_node(&pinned_node("nas", &url, &ours))
+        .unwrap();
+    let resp = super::post_node(
+        State(s.state.clone()),
+        RawQuery(None),
+        keyed(KEY),
+        serde_json::json!({"name": "zzz", "url": url, "api_key": "k", "fingerprint": other})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let store = s.state.store.lock().unwrap();
+    assert!(store.node("zzz").unwrap().is_none());
+    assert_eq!(crate::nodes::pin_for(&url).as_deref(), Some(ours.as_str()));
 }

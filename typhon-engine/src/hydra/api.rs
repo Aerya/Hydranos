@@ -760,15 +760,9 @@ async fn post_node(
             .into_response();
     }
 
-    let kept = state
-        .store
-        .lock()
-        .unwrap()
-        .node(&name)
-        .ok()
-        .flatten()
-        .map(|n| n.fingerprint)
-        .unwrap_or_default();
+    let known = state.store.lock().unwrap().node(&name).ok().flatten();
+    let is_new = known.is_none();
+    let kept = known.map(|n| n.fingerprint).unwrap_or_default();
     let fingerprint =
         match node_pin_decision(&url, v.get("fingerprint").and_then(|x| x.as_str()), &kept) {
             Ok(f) => f,
@@ -780,6 +774,13 @@ async fn post_node(
                     .into_response()
             }
         };
+    // A new name only: a node already declared is given its new certificate
+    // through here, shared address or not.
+    if is_new {
+        if let Some(owner) = address_taken(&state, &url, &fingerprint) {
+            return address_taken_refusal(&owner);
+        }
+    }
     let pin = (!fingerprint.is_empty()).then_some(fingerprint.as_str());
     let health = crate::nodes::probe_pinned(&url, &api_key, pin).await;
     if !health.online {
@@ -996,6 +997,35 @@ async fn post_node_enrol(
     .into_response()
 }
 
+/// The declared node that already answers at the host and port of `url` with
+/// another certificate than `fingerprint` (or with one, when it is empty).
+///
+/// A certificate is pinned to an address, so a second node there is a second
+/// say on which one the first is called with. Nodes behind one proxy share its
+/// address and its certificate, and are not concerned. Two registrations at
+/// once are settled by the store: the node declared first keeps its pin.
+fn address_taken(state: &AppState, url: &str, fingerprint: &str) -> Option<String> {
+    let origin = crate::nodes::origin_of(url)?;
+    let nodes = state.store.lock().unwrap().nodes().unwrap_or_default();
+    nodes
+        .into_iter()
+        .find(|n| {
+            n.fingerprint != fingerprint
+                && crate::nodes::origin_of(&n.url).as_deref() == Some(origin.as_str())
+        })
+        .map(|n| n.name)
+}
+
+fn address_taken_refusal(owner: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({"error": format!(
+            "the node {owner} is already declared at this address with another certificate: remove it, or give it the new fingerprint, then run this again"
+        )})),
+    )
+        .into_response()
+}
+
 /// A node registering itself, at the end of its own install.
 ///
 /// Authenticated by the enrolment token ALONE, which is deliberate: the new
@@ -1115,6 +1145,9 @@ async fn post_node_register(
             Json(serde_json::json!({"error": format!("a node named {name} already exists; the token is still valid, try --name")})),
         )
             .into_response();
+    }
+    if let Some(owner) = address_taken(&state, &url, &fingerprint) {
+        return address_taken_refusal(&owner);
     }
 
     let spent = {
