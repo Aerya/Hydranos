@@ -198,3 +198,59 @@ async fn the_shim_edit_and_create_keep_what_they_do_not_name() {
         moved
     );
 }
+/// A category made without a folder keeps the mode and the flags it was given.
+#[tokio::test]
+async fn a_category_made_without_a_folder_keeps_the_rest() {
+    let s = state_from("cat-no-folder", &format!("[daemon]\napi_key = \"{KEY}\"\n"));
+    let code = json(
+        &s,
+        "POST",
+        "/api/categories",
+        serde_json::json!({"name": "x", "mode": "hoard", "seed_only": true}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED);
+    let v = stored_category(&s.state, "x").unwrap();
+    assert_eq!(v["mode"], "hoard");
+    assert_eq!(v["seed_only"], true);
+}
+
+/// Editing one category leaves the others as they are, one written long ago
+/// without a field, or with one that no longer reads, included.
+#[tokio::test]
+async fn an_edit_keeps_the_other_categories() {
+    let s = state_from(
+        "cat-neighbours",
+        &format!("[daemon]\napi_key = \"{KEY}\"\n"),
+    );
+    s.state
+        .store
+        .lock()
+        .unwrap()
+        .put_meta(
+            "categories",
+            &serde_json::json!({
+                "old": {"save_path": "/srv/old", "seed_only": true},
+                "odd": {"save_path": "/srv/odd", "mode": "hoard", "transit": "yes"},
+                "films": {"save_path": "/srv/films", "mode": "hoard"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(
+        json(
+            &s,
+            "PUT",
+            "/api/categories/films",
+            serde_json::json!({"reserve_bytes": 7})
+        )
+        .await,
+        StatusCode::OK
+    );
+    let old = stored_category(&s.state, "old").unwrap();
+    assert_eq!(old["save_path"], "/srv/old", "{old}");
+    assert_eq!(old["seed_only"], true, "{old}");
+    let odd = stored_category(&s.state, "odd").unwrap();
+    assert_eq!(odd["save_path"], "/srv/odd", "{odd}");
+    assert_eq!(odd["mode"], "hoard", "{odd}");
+}

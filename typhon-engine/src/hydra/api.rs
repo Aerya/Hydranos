@@ -6657,6 +6657,33 @@ fn checked_category(mut incoming: serde_json::Value) -> Result<serde_json::Value
     Ok(incoming)
 }
 
+/// Why `value` cannot be stored as the field `key` of a category, if it cannot.
+/// A key that is not a field of the entry has no problem.
+fn category_field_problem(key: &str, value: &serde_json::Value) -> Option<String> {
+    let mut one = serde_json::Map::new();
+    one.insert(key.to_string(), value.clone());
+    serde_json::from_value::<StoredCategory>(serde_json::Value::Object(one))
+        .err()
+        .map(|e| format!("{key}: {e}"))
+}
+
+/// A category as it is written back. Every category is rewritten when one is
+/// edited, so an entry with a field that does not read (an old or hand-edited
+/// document) loses that field alone, not its folder and its mode with it.
+fn stored_from(name: &str, body: serde_json::Value) -> StoredCategory {
+    let serde_json::Value::Object(mut fields) = body else {
+        return StoredCategory::default();
+    };
+    fields.retain(|k, v| match category_field_problem(k, v) {
+        None => true,
+        Some(why) => {
+            tracing::warn!(category = name, "category field dropped, unreadable: {why}");
+            false
+        }
+    });
+    serde_json::from_value(serde_json::Value::Object(fields)).unwrap_or_default()
+}
+
 /// The targets a checked category document names.
 fn category_targets(doc: &serde_json::Value) -> Vec<String> {
     doc.get("targets")
@@ -9428,7 +9455,10 @@ where
     // the entire reason that bench compares the store.
     let typed: std::collections::BTreeMap<String, StoredCategory> = doc
         .into_iter()
-        .map(|(name, body)| (name, serde_json::from_value(body).unwrap_or_default()))
+        .map(|(name, body)| {
+            let stored = stored_from(&name, body);
+            (name, stored)
+        })
         .collect();
     store.put_meta("categories", &indent_two(&typed))?;
     Ok(())
@@ -9447,7 +9477,10 @@ fn indent_two<T: serde::Serialize>(value: &T) -> String {
 /// looked right while the order was not.
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct StoredCategory {
+    // Defaults, or an entry that lacks one of the two would not read at all.
+    #[serde(default)]
     save_path: String,
+    #[serde(default)]
     mode: String,
     /// Where this category's torrents go when they have to leave the race disk
     /// but still owe their tracker seeding time. Empty means there is nowhere
