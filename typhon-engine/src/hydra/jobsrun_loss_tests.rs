@@ -524,6 +524,85 @@ fn a_removal_while_the_files_travel_is_refused() {
         .expect("removed");
 }
 
+/// ⭐ A file at the destination under the name of one not downloaded yet is
+/// somebody's: the first piece of it would be written over it.
+#[test]
+fn a_file_at_the_place_of_one_not_downloaded_yet_refuses_the_move() {
+    each(|kind| {
+        let w = world("occupied", kind, false, &[0x80]);
+        std::fs::remove_file(w.src.join("pair/b")).unwrap();
+        std::fs::create_dir_all(w.dst.join("pair")).unwrap();
+        std::fs::write(w.dst.join("pair/b"), b"somebody else's b").unwrap();
+
+        let t =
+            w.s.state
+                .engines
+                .get("race")
+                .unwrap()
+                .manager
+                .get(&w.ih)
+                .unwrap();
+        assert_eq!(
+            plan_move(&t, &w.dst).refusal().map(|r| r.0),
+            Some("destination_taken"),
+            "{kind}"
+        );
+        w.run().expect_err("refused");
+        w.back_at_the_source(kind);
+        assert!(is(w.src.join("pair/a"), 1), "{kind}");
+    });
+}
+
+/// The same when it appeared while the job was stopped: it is neither taken
+/// for the torrent's nor carried into its folder.
+#[test]
+fn a_file_that_appeared_for_one_not_downloaded_yet_stays_where_it_is() {
+    each(|kind| {
+        let mut w = world("appeared", kind, false, &[0x80]);
+        std::fs::remove_file(w.src.join("pair/b")).unwrap();
+        w.crash();
+        std::fs::create_dir_all(w.dst.join("pair")).unwrap();
+        std::fs::write(w.dst.join("pair/b"), b"somebody else's b").unwrap();
+
+        let err = w.run().expect_err("given up");
+
+        assert_eq!(
+            std::fs::read(w.dst.join("pair/b")).unwrap(),
+            b"somebody else's b",
+            "{kind}: {err}"
+        );
+        assert!(!w.src.join("pair/b").exists(), "{kind}: {err}");
+        w.back_at_the_source(kind);
+        assert!(is(w.src.join("pair/a"), 1), "{kind}");
+    });
+}
+
+/// A graduation stopped by an earlier version is finished: its first file is
+/// only at the destination, the second cut short there.
+#[test]
+fn a_graduation_an_earlier_version_left_halfway_is_finished() {
+    let mut w = world("older", "graduate", true, &[]);
+    w.crash();
+    let mut p: serde_json::Value = serde_json::from_str(&w.job.params).unwrap();
+    let record = p["record"].clone();
+    p = serde_json::json!({
+        "from_engine": "race", "to_engine": "hoard", "to_category": "",
+        "save_path": p["save_path"], "record": record,
+    });
+    w.job.params = p.to_string();
+    std::fs::create_dir_all(w.dst.join("pair")).unwrap();
+    std::fs::rename(w.src.join("pair/a"), w.dst.join("pair/a")).unwrap();
+    std::fs::write(w.dst.join("pair/b"), vec![2u8; 100]).unwrap();
+    let _copying = Copying::on();
+
+    w.run().expect("finished");
+
+    assert!(is(w.dst.join("pair/a"), 1) && is(w.dst.join("pair/b"), 2));
+    assert!(!w.src.join("pair/b").exists());
+    assert_eq!(w.held_at("hoard").as_ref(), Some(&w.dst));
+    assert!(row_at(&w.s, &w.hash, "hoard", &w.dst));
+}
+
 /// A job stopped halfway still speaks for its torrent from the start of the
 /// next process, before its turn comes, and no longer once it is cancelled.
 #[test]
