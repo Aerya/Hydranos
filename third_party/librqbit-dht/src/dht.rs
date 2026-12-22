@@ -332,6 +332,20 @@ struct RecursiveRequest<C: RecursiveRequestCallbacks> {
 /// carries a tracing span and a routing-table entry).
 const MAX_INFLIGHT_REQUESTS: usize = 256;
 
+/// Ceiling on the requests of ONE find_node search. A search fills one part of
+/// the routing table (512 nodes at most), out of the 32 nodes nearest its
+/// target.
+const MAX_FIND_NODE_REQUESTS: usize = 1000;
+
+/// Nodes read from one reply. BEP 5 says 8, the closest ones; a datagram has
+/// room for hundreds.
+const MAX_NODES_PER_REPLY: usize = 32;
+
+/// Routing table buckets refreshed at once, and waiting for their turn. One
+/// that finds no room is still stale at the next pass, 15 minutes later.
+const MAX_BUCKET_REFRESHES: usize = 4;
+const MAX_QUEUED_REFRESHES: usize = 160;
+
 /// Ceiling on nodes queued for querying. Full means the recursion is running
 /// ahead of the network; dropping the newest node is correct here -- DHT
 /// discovery is lossy by design and the root nodes are re-seeded every
@@ -438,13 +452,15 @@ impl RecursiveRequest<RecursiveRequestCallbacksFindNodes> {
 
         let mut successes = 0;
         let mut errors = 0;
+        let mut sent = initial_addrs;
 
         loop {
             tokio::select! {
                 biased;
 
-                r = node_rx.recv(), if futs.len() < MAX_INFLIGHT_REQUESTS => {
+                r = node_rx.recv(), if futs.len() < MAX_INFLIGHT_REQUESTS && sent < MAX_FIND_NODE_REQUESTS => {
                     let (id, addr, depth) = r.unwrap();
+                    sent += 1;
                     futs.push(request_one(id, addr, depth))
                 },
                 f = futs.next() => {
@@ -629,7 +645,7 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
         }
 
         if let Some(nodes) = response.nodes {
-            for node in nodes.nodes {
+            for node in nodes.nodes.into_iter().take(MAX_NODES_PER_REPLY) {
                 if !listed_addr_is_usable(addr.ip(), &node.addr) {
                     continue;
                 }
@@ -1144,9 +1160,8 @@ impl DhtWorker {
     }
 
     async fn bucket_refresher(&self) -> anyhow::Result<()> {
-        let (tx, mut rx) = unbounded_channel();
+        let (tx, rx) = channel(MAX_QUEUED_REFRESHES);
 
-        let mut futs = FuturesUnordered::new();
         let filler = async {
             let mut interval = tokio::time::interval(INACTIVITY_TIMEOUT);
             interval.tick().await;
@@ -1160,22 +1175,31 @@ impl DhtWorker {
                     }
                     found += 1;
                     let random_id = bucket.random_within();
-                    tx.send(random_id).unwrap();
+                    let _ = tx.try_send(random_id);
                 }
                 trace!("iteration {}, refreshing {} buckets", iteration, found);
                 iteration += 1;
             }
         };
 
-        tokio::pin!(filler);
+        tokio::select! {
+            _ = filler => Ok(()),
+            r = Self::run_refreshes(self.dht.clone(), rx) => r,
+        }
+    }
 
+    /// Search each id received, over the nodes of the table closest to it, a
+    /// few searches at a time.
+    async fn run_refreshes(
+        dht: Arc<DhtState>,
+        mut rx: tokio::sync::mpsc::Receiver<Id20>,
+    ) -> anyhow::Result<()> {
+        let mut futs = FuturesUnordered::new();
         loop {
             tokio::select! {
-                _ = &mut filler => {},
-                random_id = rx.recv() => {
+                random_id = rx.recv(), if futs.len() < MAX_BUCKET_REFRESHES => {
                     let random_id = random_id.unwrap();
-                    let addrs = self
-                        .dht
+                    let addrs = dht
                         .routing_table
                         .read()
                         .sorted_by_distance_from(random_id)
@@ -1184,7 +1208,7 @@ impl DhtWorker {
                         .take(8).collect::<Vec<_>>();
                     futs.push(
                         RecursiveRequest::find_node_for_routing_table(
-                            self.dht.clone(), random_id, addrs.into_iter()
+                            dht.clone(), random_id, addrs.into_iter()
                         ).instrument(error_span!("refresh_bucket"))
                     );
                 },
@@ -2153,5 +2177,130 @@ mod tests {
             crate::scrape::MAX_SCRAPES_PER_WINDOW as usize
         );
         node.cancellation_token().cancel();
+    }
+
+    /// A node with no socket: what it sends is received here and never answered.
+    fn node_without_network() -> (Arc<DhtState>, UnboundedReceiver<WorkerSendRequest>) {
+        let (tx, rx) = unbounded_channel();
+        let id = Id20::new([1u8; 20]);
+        let node = Arc::new(DhtState::new_internal(
+            id,
+            tx,
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+            PeerStore::new(id),
+            CancellationToken::new(),
+        ));
+        (node, rx)
+    }
+
+    fn find_node_request(
+        dht: Arc<DhtState>,
+        node_tx: Sender<(Option<Id20>, SocketAddr, usize)>,
+    ) -> RecursiveRequest<RecursiveRequestCallbacksFindNodes> {
+        RecursiveRequest {
+            max_depth: 4,
+            info_hash: Id20::new([5u8; 20]),
+            useful_nodes_limit: 32,
+            request: Request::FindNode(Id20::new([5u8; 20])),
+            dht,
+            useful_nodes: RwLock::new(vec![]),
+            peer_tx: unbounded_channel().0,
+            node_tx,
+            callbacks: RecursiveRequestCallbacksFindNodes {},
+        }
+    }
+
+    /// Answers every find_node of `node` with `listed` nodes, each closer to the
+    /// target than all the ones before. No socket: a lost datagram would be
+    /// waited for a minute.
+    fn answer_ever_closer(
+        node: Arc<DhtState>,
+        mut sent: UnboundedReceiver<WorkerSendRequest>,
+        listed: usize,
+    ) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let here: std::net::SocketAddrV4 = "127.0.0.1:6881".parse().unwrap();
+        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = queries.clone();
+        tokio::spawn(async move {
+            let mut closer = u64::MAX;
+            while let Some(req) = sent.recv().await {
+                counted.fetch_add(1, Ordering::Relaxed);
+                let MessageKind::FindNodeRequest(find) = &req.message.kind else { continue };
+                let mut nodes = Vec::new();
+                for _ in 0..listed {
+                    closer -= 1;
+                    let mut id = find.target.0;
+                    for (b, d) in id[12..].iter_mut().zip(closer.to_be_bytes()) {
+                        *b ^= d;
+                    }
+                    nodes.push(Node { id: Id20::new(id), addr: here });
+                }
+                let answer = Message {
+                    transaction_id: req.message.transaction_id,
+                    version: None,
+                    ip: None,
+                    kind: MessageKind::Response(bprotocol::Response {
+                        id: Id20::new([0xee; 20]),
+                        nodes: Some(CompactNodeInfo { nodes }),
+                        ..Default::default()
+                    }),
+                };
+                node.on_received_message(answer, req.addr).unwrap();
+            }
+        });
+        (SocketAddr::V4(here), queries)
+    }
+
+    // A find_node search sends a bounded number of requests, whatever the nodes
+    // it meets list.
+    #[tokio::test]
+    async fn a_find_node_search_sends_a_bounded_number_of_requests() {
+        let (node, sent) = node_without_network();
+        let (fake, hits) = answer_ever_closer(node.clone(), sent, 64);
+        let search = RecursiveRequest::find_node_for_routing_table(
+            node,
+            Id20::new([5u8; 20]),
+            std::iter::once(fake),
+        );
+        let ended = tokio::time::timeout(Duration::from_secs(50), search).await;
+        let asked = hits.load(Ordering::Relaxed);
+        assert!(ended.is_ok(), "still searching after 50 s and {asked} requests");
+        assert!(asked > 100 && asked <= 1000, "{asked} requests in one search");
+    }
+
+    // One reply cannot take the search's whole queue.
+    #[tokio::test]
+    async fn one_reply_queues_a_bounded_number_of_nodes() {
+        let (node, sent) = node_without_network();
+        let (fake, _) = answer_ever_closer(node.clone(), sent, 600);
+        let (node_tx, mut node_rx) = channel(MAX_QUEUED_NODES);
+        let req = find_node_request(node.clone(), node_tx);
+        req.request_one(None, fake, 0).await.unwrap();
+        let mut queued = 0;
+        while node_rx.try_recv().is_ok() {
+            queued += 1;
+        }
+        assert!((8..=32).contains(&queued), "{queued} nodes queued from one reply");
+        node.cancellation_token().cancel();
+    }
+
+    // Stale buckets are refreshed a few at a time. No node answers here, so
+    // every search started stays open.
+    #[tokio::test]
+    async fn bucket_refreshes_run_a_few_at_a_time() {
+        let (node, _sent) = node_without_network();
+        node.routing_table
+            .write()
+            .add_node(Id20::new([0x0a; 20]), "198.51.100.7:6881".parse().unwrap());
+        let (tx, rx) = channel(MAX_QUEUED_REFRESHES);
+        for i in 0..24u8 {
+            tx.try_send(Id20::new([i; 20])).unwrap();
+        }
+        let running = tokio::spawn(DhtWorker::run_refreshes(node.clone(), rx));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let open = node.stats().outstanding_requests;
+        assert!((1..=4).contains(&open), "{open} refreshes at once");
+        running.abort();
     }
 }

@@ -25,6 +25,7 @@ below; anything a diff shows beyond this list is not ours.
 - `src/dht.rs`: the queries we are sent are answered at most 30 in a burst then 10 a second per source IP (a token bucket, at most 4096 sources kept, the idlest dropped first); beyond that the query gets no reply. Our own requests are not limited.
 - `src/dht.rs`: an address another node lists in `nodes` or `values` is neither queried nor reported when its port is 0, or it is multicast, broadcast, `0.0.0.0/8` or `240.0.0.0/4`; the local machine and private networks (loopback, RFC 1918, link local, 100.64.0.0/10) only when the node that listed it is on one too. The BEP 42 tie between node id and IP is not enforced.
 - `src/dht.rs`: BEP 33 requests use independent wakeups and merge the filters in arrival order.
+- `src/dht.rs`: a find_node search sends at most 1000 requests, at most 32 nodes are read from one reply, and at most 4 stale buckets are refreshed at once (160 waiting).
 
 ## librqbit-dualstack-sockets 0.7.0
 
