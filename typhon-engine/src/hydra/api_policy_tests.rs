@@ -460,3 +460,24 @@ async fn the_marks_may_be_as_high_as_100_and_as_low_as_1() {
     assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
     assert_eq!(v["error"], "watermarks are percentages");
 }
+
+/// Hours that are not said, or said under another name, are not zero hours:
+/// zero lets the torrents of that tracker be removed.
+#[tokio::test]
+async fn a_seeding_time_without_its_hours_is_refused_and_changes_nothing() {
+    let s = st("policy-minseed-nohours");
+    declare(&s, r#"{"host":"tracker.example","hours":72}"#).await;
+    for body in [
+        r#"{"host":"tracker.example"}"#,
+        r#"{"host":"tracker.example","min_seed_hours":48}"#,
+        r#"{"host":"tracker.example","clear":false}"#,
+    ] {
+        let (code, v) = declare(&s, body).await;
+        assert_eq!(
+            declared(&s, "tracker.example").as_deref(),
+            Some("72"),
+            "{body}"
+        );
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}: {v}");
+    }
+}

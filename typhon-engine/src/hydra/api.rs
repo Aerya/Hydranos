@@ -2353,7 +2353,10 @@ async fn get_node_open(
 /// coming back should not have to decide it again every morning.
 /// Declare how long a tracker requires a torrent to be seeded.
 ///
-/// Body: `{"host": "...", "hours": 48}`. Zero or a missing value clears it.
+/// Body: `{"host": "...", "hours": 48}`, or `{"host": "...", "clear": true}` to
+/// remove the declaration. Zero hours is a declaration (the tracker asks for
+/// nothing, its torrents may be removed), so hours left out are refused rather
+/// than read as zero.
 async fn set_announce_min_seed(
     State(state): State<AppState>,
     RawQuery(query): RawQuery,
@@ -2366,7 +2369,7 @@ async fn set_announce_min_seed(
     struct Req {
         host: String,
         #[serde(default)]
-        hours: i64,
+        hours: Option<i64>,
         /// Remove the declaration entirely. NOT the same as zero.
         #[serde(default)]
         clear: bool,
@@ -2386,13 +2389,12 @@ async fn set_announce_min_seed(
         )
             .into_response();
     }
-    if req.hours < 0 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "hours cannot be negative"})),
-        )
-            .into_response();
-    }
+    let hours = match req.hours {
+        Some(h) if h < 0 => return bad_request("hours cannot be negative"),
+        Some(h) => h,
+        None if req.clear => 0,
+        None => return bad_request("hours is required, or clear: true to remove the declaration"),
+    };
     // ⚠ "0" is STORED, not turned into a blank. Blank means "nothing declared"
     // and the drain treats that as protected; 0 means "this tracker asks for
     // nothing" and releases the torrent. Writing 0 as an empty value made the
@@ -2401,12 +2403,12 @@ async fn set_announce_min_seed(
     let value = if req.clear {
         String::new()
     } else {
-        req.hours.to_string()
+        hours.to_string()
     };
     let persisted = set_host_entry(&state, "announce_min_seed_hours", &host, &value);
     Json(serde_json::json!({
         "host": host,
-        "min_seed_hours": if req.clear { serde_json::Value::Null } else { req.hours.into() },
+        "min_seed_hours": if req.clear { serde_json::Value::Null } else { hours.into() },
         "cleared": req.clear,
         "persisted": persisted,
     }))
