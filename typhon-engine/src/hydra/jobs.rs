@@ -198,6 +198,19 @@ fn copy_loop(src: &mut std::fs::File, dst: &mut std::fs::File) -> std::io::Resul
     Ok(copied)
 }
 
+/// Copy one file onto a path that must not exist, keeping the source: refused
+/// before the first byte if the target has no room for it, or if it would
+/// break a hardlink nobody agreed to break.
+pub fn copy_keeping(
+    source: &Path,
+    target: &Path,
+    allow_breaking_hardlinks: bool,
+) -> std::io::Result<u64> {
+    let bytes = std::fs::metadata(source)?.len();
+    may_copy(source, target, bytes, allow_breaking_hardlinks)?;
+    copy_new(source, target)
+}
+
 /// Copy one file, then remove the source.
 ///
 /// The source is removed only after the copy is complete and flushed: a
@@ -229,28 +242,38 @@ pub fn run_move_allowing(
             Ok(plan)
         }
         Plan::CopyThenDelete { bytes } => {
-            // Refuse rather than fill the target disk and fail halfway, which
-            // leaves the source deleted for the files already done.
-            match free_space_near(target) {
-                Some(free) if free < bytes => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::StorageFull,
-                        format!("{bytes} bytes to move, {free} free on the target"),
-                    ));
-                }
-                _ => {}
-            }
-            if !allow_breaking_hardlinks && link_count(source) > 1 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "this file is hardlinked elsewhere: copying it across a filesystem \
-                     would break the link and double the space it takes",
-                ));
-            }
+            may_copy(source, target, bytes, allow_breaking_hardlinks)?;
             copy_then_delete(source, target)?;
             Ok(plan)
         }
     }
+}
+
+/// Refuse a copy rather than fill the target disk and fail halfway, or break a
+/// hardlink unasked.
+fn may_copy(
+    source: &Path,
+    target: &Path,
+    bytes: u64,
+    allow_breaking_hardlinks: bool,
+) -> std::io::Result<()> {
+    match free_space_near(target) {
+        Some(free) if free < bytes => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                format!("{bytes} bytes to move, {free} free on the target"),
+            ));
+        }
+        _ => {}
+    }
+    if !allow_breaking_hardlinks && link_count(source) > 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "this file is hardlinked elsewhere: copying it across a filesystem \
+             would break the link and double the space it takes",
+        ));
+    }
+    Ok(())
 }
 
 /// Free bytes where `path` would land. The target usually does not exist yet,

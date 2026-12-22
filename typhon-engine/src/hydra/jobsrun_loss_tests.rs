@@ -35,6 +35,20 @@ fn each(f: impl Fn(&str)) {
     assert!(failed.is_empty(), "failed for {failed:?}");
 }
 
+/// The thread copies instead of renaming, until this is dropped.
+struct Copying;
+impl Copying {
+    fn on() -> Self {
+        crate::jobs::FORCE_COPY.with(|c| c.set(true));
+        Copying
+    }
+}
+impl Drop for Copying {
+    fn drop(&mut self) {
+        crate::jobs::FORCE_COPY.with(|c| c.set(false));
+    }
+}
+
 struct World {
     s: TestState,
     ih: InfoHash,
@@ -155,6 +169,23 @@ fn row_at(s: &TestState, hash: &str, session: &str, at: &Path) -> bool {
         .contains(&(hash.to_string(), session.to_string()))
 }
 
+/// Add a cross-seed of the world's torrent -- the same files, another info
+/// hash -- at `root`, trusted complete.
+fn add_cross_seed(state: &AppState, root: &Path) -> String {
+    crate::api::add_torrent_bytes(
+        state,
+        &blob("G", "two"),
+        "",
+        &root.display().to_string(),
+        "",
+        true,
+        true,
+        "race",
+    )
+    .expect("cross-seed added")
+    .0
+}
+
 /// ⭐ A complete torrent whose files are not at the source -- its volume is not
 /// mounted -- does not move: it would arrive "complete" with nothing.
 #[test]
@@ -200,4 +231,70 @@ fn a_resumed_graduation_stops_on_a_file_it_had_and_that_is_nowhere() {
     );
     w.back_at_the_source(&err);
     assert!(is(w.src.join("pair/a"), 1));
+}
+
+/// ⭐ A cross-seed added on the source files while they are copied keeps them.
+#[test]
+fn a_cross_seed_added_while_the_files_are_copied_keeps_them() {
+    each(|kind| {
+        let w = world("cross", kind, true, &[]);
+        let _copying = Copying::on();
+        let src = w.src.clone();
+        let add: Meanwhile = Box::new(move |s| {
+            add_cross_seed(s, &src);
+        });
+        if kind == "graduate" {
+            AFTER_LEAVING.with(|c| c.replace(Some(add)));
+        } else {
+            AFTER_FIRST_FILE.with(|c| c.replace(Some(add)));
+        }
+
+        let said = w.run();
+
+        assert!(
+            is(w.src.join("pair/a"), 1) && is(w.src.join("pair/b"), 2),
+            "{kind}: the cross-seed lost its files: {said:?}"
+        );
+        assert!(said.is_err(), "{kind}: given up, not half done");
+        w.back_at_the_source(kind);
+        assert!(
+            !w.dst.join("pair/a").exists() && !w.dst.join("pair/b").exists(),
+            "{kind}: the copies were removed"
+        );
+    });
+}
+
+/// The same when the files are renamed rather than copied.
+#[test]
+fn a_cross_seed_added_before_the_files_are_renamed_keeps_them() {
+    let w = world("cross-rename", "graduate", true, &[]);
+    let src = w.src.clone();
+    AFTER_LEAVING.with(|c| {
+        c.replace(Some(Box::new(move |s: &AppState| {
+            add_cross_seed(s, &src);
+        })))
+    });
+    let said = w.run();
+    assert!(
+        is(w.src.join("pair/a"), 1) && is(w.src.join("pair/b"), 2),
+        "the cross-seed lost its files: {said:?}"
+    );
+}
+
+/// The same when it was added while the job was stopped by a crash.
+#[test]
+fn a_cross_seed_added_during_an_interruption_keeps_its_files() {
+    each(|kind| {
+        let mut w = world("cross-crash", kind, true, &[]);
+        w.crash();
+        add_cross_seed(&w.s.state, &w.src);
+
+        let said = w.run();
+
+        assert!(
+            is(w.src.join("pair/a"), 1) && is(w.src.join("pair/b"), 2),
+            "{kind}: the cross-seed lost its files: {said:?}"
+        );
+        w.back_at_the_source(kind);
+    });
 }
