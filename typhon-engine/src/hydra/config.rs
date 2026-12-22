@@ -1110,30 +1110,8 @@ impl Config {
             .map_err(|e| anyhow::anyhow!("reading {}: {}", path.display(), e))?;
         let cfg: Config = toml::from_str(&text)
             .map_err(|e| anyhow::anyhow!("parsing {}: {}", path.display(), e))?;
-        crate::interface_dns::validate(&cfg.network.interface_dns).map_err(anyhow::Error::msg)?;
-        if cfg.daemon.memory_alert_mb < 0 {
-            anyhow::bail!(
-                "{}: [daemon] memory_alert_mb = {} is negative; use 0 to turn the memory alert off, or a ceiling in MiB",
-                path.display(),
-                cfg.daemon.memory_alert_mb
-            );
-        }
-        if let Some(e) = cfg.daemon.recheck_limits_error() {
-            anyhow::bail!("{}: {e}", path.display());
-        }
-        if let Some(e) = cfg.daemon.read_cache_error() {
-            anyhow::bail!("{}: {e}", path.display());
-        }
-        cfg.daemon
-            .node_trusted_networks()
+        cfg.check()
             .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-        for engine in cfg.local_engines_as_written() {
-            if let Some(list) = &engine.session.trusted_proxies {
-                typhon_engine::peer::proxy_protocol::parse_trusted_proxies(list).map_err(|e| {
-                    anyhow::anyhow!("{}: engine {:?}: {e}", path.display(), engine.id)
-                })?;
-            }
-        }
         for (name, s) in [("race", &cfg.race), ("hoard", &cfg.hoard)] {
             if s.max_uploads >= 0 && !s.choking {
                 tracing::warn!(
@@ -1142,6 +1120,33 @@ impl Config {
             }
         }
         Ok(cfg)
+    }
+
+    /// Why the daemon does not start on this config although it parses. Asked
+    /// when the file is loaded, and before a route writes one: what the start
+    /// refuses must not get into the file.
+    pub fn check(&self) -> Result<(), String> {
+        crate::interface_dns::validate(&self.network.interface_dns)?;
+        if self.daemon.memory_alert_mb < 0 {
+            return Err(format!(
+                "[daemon] memory_alert_mb = {} is negative; use 0 to turn the memory alert off, or a ceiling in MiB",
+                self.daemon.memory_alert_mb
+            ));
+        }
+        if let Some(e) = self.daemon.recheck_limits_error() {
+            return Err(e);
+        }
+        if let Some(e) = self.daemon.read_cache_error() {
+            return Err(e);
+        }
+        self.daemon.node_trusted_networks()?;
+        for engine in self.local_engines_as_written() {
+            if let Some(list) = &engine.session.trusted_proxies {
+                typhon_engine::peer::proxy_protocol::parse_trusted_proxies(list)
+                    .map_err(|e| format!("engine {:?}: {e}", engine.id))?;
+            }
+        }
+        Ok(())
     }
 }
 

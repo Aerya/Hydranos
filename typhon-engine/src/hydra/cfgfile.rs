@@ -63,6 +63,10 @@ pub const ROOTS_REFUSED: &str =
 /// in the config file by hand only: no route may write them, whatever section
 /// and key a request names. Every route that edits the file writes
 /// through here, so this is the one place that holds the rule.
+///
+/// Refused too (with `InvalidData` and the reason) when the daemon would not
+/// start on the new text (`Config::check`), unless that was already so of the
+/// text it replaces: an edit is then no worse, and may be the repair.
 pub fn write_edit(path: &Path, contents: &str) -> std::io::Result<()> {
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if let Ok(old) = std::fs::read_to_string(&target) {
@@ -74,8 +78,20 @@ pub fn write_edit(path: &Path, contents: &str) -> std::io::Result<()> {
                 ROOTS_REFUSED,
             ));
         }
+        if let Some(e) = refused_at_start(contents) {
+            if refused_at_start(&old).is_none() {
+                tracing::error!(error = %e, "refusing a config edit the next start would refuse");
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+            }
+        }
     }
     write_atomic(path, contents)
+}
+
+/// Why the daemon would refuse to start on a text that parses.
+fn refused_at_start(doc: &str) -> Option<String> {
+    let cfg: crate::config::Config = toml::from_str(doc).ok()?;
+    cfg.check().err()
 }
 
 /// Whether the list `[section] key` differs between two texts (absent and

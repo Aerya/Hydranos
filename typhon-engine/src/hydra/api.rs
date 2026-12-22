@@ -12772,11 +12772,7 @@ async fn post_settings(
         }
         // Refused at startup, so refused here: the next start would fail.
         Ok(c) => {
-            if let Some(e) = c
-                .daemon
-                .recheck_limits_error()
-                .or_else(|| c.daemon.read_cache_error())
-            {
+            if let Err(e) = c.check() {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({"error": e})),

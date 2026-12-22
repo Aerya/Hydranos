@@ -166,3 +166,82 @@ async fn a_settings_reset_keeps_the_torrent_roots() {
         .collect();
     assert_eq!(roots, ["/srv/watch", "/mnt/user/drop"], "{text}");
 }
+
+async fn save(s: &TestState, section: &str, key: &str, value: serde_json::Value) -> Response {
+    let body = serde_json::json!({"changes": [{"section": section, "key": key, "value": value}]});
+    post_settings(
+        State(s.state.clone()),
+        RawQuery(None),
+        keyed(KEY),
+        body.to_string(),
+    )
+    .await
+}
+
+/// What the start refuses, the settings refuse: the file is left as it was
+/// and still loads.
+#[tokio::test]
+async fn a_setting_the_start_would_refuse_is_not_written() {
+    let s = state_from(
+        "cfgw-startcheck",
+        &format!(
+            "[daemon]\napi_key = \"{KEY}\"\nmemory_alert_mb = 2048\n\
+             node_trusted_networks = [\"198.51.100.0/24\"]\n\
+             [race]\ntrusted_proxies = [\"192.0.2.1\"]\n\
+             [network.interface_dns]\nwg0 = [\"192.0.2.53\"]\n"
+        ),
+    );
+    let before = std::fs::read_to_string(&s.config_path).unwrap();
+    Config::load(&s.config_path).expect("control: loads");
+    for (section, key, value) in [
+        ("daemon", "memory_alert_mb", serde_json::json!(-1)),
+        (
+            "daemon",
+            "node_trusted_networks",
+            serde_json::json!(["lan"]),
+        ),
+        ("race", "trusted_proxies", serde_json::json!(["proxy"])),
+        (
+            "network.interface_dns",
+            "wg0",
+            serde_json::json!(["127.0.0.1"]),
+        ),
+    ] {
+        let r = save(&s, section, key, value).await;
+        let status = r.status();
+        let answer = body_json(r).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{key}: {answer}");
+        assert!(
+            answer["error"].as_str().unwrap().contains(key)
+                || answer["error"].as_str().unwrap().contains("interface_dns"),
+            "{key}: {answer}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&s.config_path).unwrap(),
+            before,
+            "{key}"
+        );
+    }
+    let r = save(&s, "daemon", "memory_alert_mb", serde_json::json!(0)).await;
+    assert_eq!(r.status(), StatusCode::OK, "a good value is still written");
+    Config::load(&s.config_path).expect("loads");
+}
+
+/// The other routes that edit the file go through the same check; a file that
+/// already fails it (edited by hand since the start) can still be edited.
+#[test]
+fn an_edit_the_start_would_refuse_is_not_written() {
+    let s = st("cfgw-startcheck-edit");
+    let negative = |doc: &str| {
+        crate::tomledit::set_toml_table(
+            doc,
+            "daemon",
+            &[("memory_alert_mb".to_string(), "-1".to_string())],
+        )
+    };
+    let before = std::fs::read_to_string(&s.config_path).unwrap();
+    assert!(!edit_config(&s.state, negative));
+    assert_eq!(std::fs::read_to_string(&s.config_path).unwrap(), before);
+    std::fs::write(&s.config_path, negative(&before).unwrap()).unwrap();
+    assert!(edit_config(&s.state, |doc| add_table(doc, "alpha")));
+}
