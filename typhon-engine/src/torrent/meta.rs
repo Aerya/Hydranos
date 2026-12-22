@@ -1593,7 +1593,8 @@ pub struct TorrentState {
     /// looked like then: the others are checked before they are sent.
     pub proofs: super::proof::Proofs,
     /// The same, for a v2 torrent: a merkle hash per piece. Loaded and
-    /// released on the same terms.
+    /// released on the same terms. Empty when the metainfo gives no usable
+    /// table: no piece can be checked (`piece_check`).
     v2_checks: Mutex<Option<Arc<Vec<crate::torrent::merkle::PieceCheck>>>>,
 
     // Download mode
@@ -2380,17 +2381,23 @@ impl TorrentState {
             };
             if slot.is_none() {
                 let bytes = self.metainfo_bytes()?;
-                match crate::torrent::metainfo::v2_piece_table(&bytes) {
-                    Ok(t) if t.len() as u32 == self.meta.num_pieces => *slot = Some(Arc::new(t)),
+                // A metainfo that gives no table never will: an empty one is
+                // kept in its place, which answers None for every piece.
+                // Looked for again, each piece would read and parse the whole
+                // metainfo, and log the same error. A metainfo the store does
+                // not have (above) is asked for again.
+                let table = match crate::torrent::metainfo::v2_piece_table(&bytes) {
+                    Ok(t) if t.len() as u32 == self.meta.num_pieces => t,
                     Ok(t) => {
                         tracing::error!(info_hash = %self.info_hash_hex(), "v2 piece table has {} entries, {} pieces expected; refusing to verify", t.len(), self.meta.num_pieces);
-                        return None;
+                        Vec::new()
                     }
                     Err(e) => {
                         tracing::error!(info_hash = %self.info_hash_hex(), "v2 piece table: {e}; refusing to verify");
-                        return None;
+                        Vec::new()
                     }
-                }
+                };
+                *slot = Some(Arc::new(table));
             }
             slot.clone()?
         };
@@ -3594,6 +3601,43 @@ mod tests {
             None,
             "verified a piece with no blob source"
         );
+    }
+
+    /// ⭐ A v2 torrent whose piece layers are missing refuses every piece, and
+    /// finds that out once: its metainfo is not read again for each of them. A
+    /// metainfo the store did not have yet is still asked for again.
+    #[test]
+    fn a_v2_table_that_cannot_be_built_is_looked_for_once() {
+        let mut bytes =
+            b"d4:infod9:file treed5:a.bind0:d6:lengthi163840e11:pieces root32:".to_vec();
+        bytes.extend_from_slice(&[7u8; 32]);
+        bytes.extend_from_slice(b"eee12:meta versioni2e4:name5:a.bin12:piece lengthi16384eee");
+        let meta = crate::torrent::metainfo::parse_torrent_bytes(&bytes).expect("a held v2 loads");
+        assert!(meta.v2);
+        assert_eq!(meta.num_pieces, 10);
+        let st = TorrentState::new(meta, std::path::PathBuf::from("/tmp"), true);
+        let store: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (from, count) = (store.clone(), reads.clone());
+        let _ = st.blob_source.set(Arc::new(move |_: &str| {
+            count.fetch_add(1, Ordering::SeqCst);
+            from.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }));
+
+        assert!(st.piece_check(0).is_none(), "no metainfo");
+        assert!(st.piece_check(1).is_none(), "no metainfo");
+        assert_eq!(reads.swap(0, Ordering::SeqCst), 2, "asked for again");
+
+        *store.lock().unwrap() = Some(bytes);
+        for piece in 0..10 {
+            assert!(st.piece_check(piece).is_none(), "piece {piece} was checked");
+            assert_ne!(st.verify_piece(piece, &[0u8; 16384]), Some(true));
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "read once for all pieces");
+        // Released with the other tables, and looked for again after that.
+        st.release_piece_hashes();
+        assert!(st.piece_check(0).is_none());
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
     }
 
     /// A seeder holds no hashes until something asks to verify, and then it
