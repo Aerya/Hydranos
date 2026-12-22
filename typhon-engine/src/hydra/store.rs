@@ -3598,13 +3598,16 @@ impl Store {
 
     /// Take the oldest queued job of any kind and mark it running.
     ///
-    /// One statement, so two runners cannot claim the same row.
+    /// One statement, so two runners cannot claim the same row. A row put back
+    /// in the queue while it was being cancelled (`requeue_running_jobs`) comes
+    /// out `cancelling`: its runner is told to stop at its first check.
     pub fn claim_next_job(&self) -> Option<Job> {
         let now = now_secs();
         let id: String = self
             .conn
             .query_row(
-                "UPDATE jobs SET state = 'running', updated_at = ?1
+                "UPDATE jobs SET state = CASE WHEN error = 'cancelled' THEN 'cancelling' ELSE 'running' END,
+                                 updated_at = ?1
                  WHERE id = (SELECT id FROM jobs WHERE state = 'queued'
                              ORDER BY created_at LIMIT 1)
                  RETURNING id",
@@ -3785,7 +3788,9 @@ impl Store {
     pub fn requeue_running_jobs(&self) -> usize {
         self.conn
             .execute(
-                "UPDATE jobs SET state = 'queued', progress_bytes = 0, updated_at = ?1
+                // A cancellation asked for is kept in `error`, for the claim.
+                "UPDATE jobs SET error = CASE WHEN state = 'cancelling' THEN 'cancelled' ELSE error END,
+                                 state = 'queued', progress_bytes = 0, updated_at = ?1
                  WHERE state IN ('running', 'cancelling')",
                 rusqlite::params![now_secs()],
             )
@@ -7776,6 +7781,30 @@ mod jobs_nodes_drain_tests {
             s.claim_next_job().is_some(),
             "it is claimable again after the requeue"
         );
+    }
+
+    /// A cancellation asked for before a restart still holds after it: the job
+    /// is taken up again to settle, already told to stop.
+    #[test]
+    fn a_cancelled_job_stays_cancelled_across_a_restart() {
+        let s = store();
+        let id = s.create_job("graduate", H, "{}", 10).unwrap();
+        s.claim_next_job().expect("running");
+        assert_eq!(s.cancel_job(&id).as_deref(), Some("running"));
+
+        assert_eq!(s.requeue_running_jobs(), 1);
+        let again = s.claim_next_job().expect("taken up again");
+        assert_eq!(again.id, id);
+        assert!(s.job_cancelling(&id), "the cancellation was forgotten");
+        s.job_finish(&id, "cancelled; rolled back").unwrap();
+        assert_eq!(s.job(&id).unwrap().state, "cancelled");
+
+        // One that nobody cancelled runs as before.
+        let other = s.create_job("graduate", H2, "{}", 10).unwrap();
+        s.claim_next_job().expect("running");
+        s.requeue_running_jobs();
+        s.claim_next_job().expect("again");
+        assert_eq!(s.job(&other).unwrap().state, "running");
     }
 
     #[test]
