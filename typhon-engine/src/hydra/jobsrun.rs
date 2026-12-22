@@ -147,7 +147,91 @@ pub fn set_reserve(state: &AppState, job: &str, bytes: u64) {
     let _ = store.set_job_params(job, &p.to_string());
 }
 
+/// A torrent out of its engine while its files travel, known to the store
+/// until this is dropped: an add at its old folder still meets its claim on the
+/// files that are there.
+struct InTransit {
+    state: AppState,
+    hash: String,
+}
+
+impl InTransit {
+    fn enter(
+        state: &AppState,
+        hash: &str,
+        session: &str,
+        t: &Arc<typhon_engine::torrent::meta::TorrentState>,
+    ) -> Self {
+        let store = match state.store.lock() {
+            Ok(s) => s,
+            Err(e) => e.into_inner(),
+        };
+        store.enter_transit(hash, session, t.clone());
+        InTransit {
+            state: state.clone(),
+            hash: hash.to_string(),
+        }
+    }
+}
+
+impl Drop for InTransit {
+    fn drop(&mut self) {
+        let store = match self.state.store.lock() {
+            Ok(s) => s,
+            Err(e) => e.into_inner(),
+        };
+        store.leave_transit(&self.hash);
+    }
+}
+
+/// At start, before any job runs: the torrents that jobs interrupted halfway
+/// left out of every engine are in transit again from now, not from when their
+/// job's turn comes.
+fn resume_transit(state: &AppState) {
+    let store = match state.store.lock() {
+        Ok(s) => s,
+        Err(e) => e.into_inner(),
+    };
+    for job in store.pending_move_jobs().unwrap_or_default() {
+        let Ok(p) = serde_json::from_str::<serde_json::Value>(&job.params) else {
+            continue;
+        };
+        let Some(record) = p.get("record").and_then(|v| {
+            serde_json::from_value::<typhon_engine::torrent::fastresume::ResumeData>(v.clone()).ok()
+        }) else {
+            continue;
+        };
+        let engine = |k: &str| p.get(k).and_then(|v| v.as_str()).unwrap_or("");
+        let from = if job.kind == "graduate" {
+            engine("from_engine")
+        } else {
+            engine("engine")
+        };
+        let Some(ih) = crate::store::hex20(&job.info_hash) else {
+            continue;
+        };
+        let held = [from, engine("to_engine")].iter().any(|id| {
+            state
+                .engines
+                .get(id)
+                .is_some_and(|e| e.manager.get(&ih).is_some())
+        });
+        if held {
+            continue;
+        }
+        let Ok(Some(metainfo)) = store.torrent_blob(&job.info_hash) else {
+            continue;
+        };
+        let Ok(meta) = typhon_engine::torrent::metainfo::parse_torrent_bytes(&metainfo) else {
+            continue;
+        };
+        meta.restore_renamed_files(&record.file_renames);
+        store.enter_transit(&job.info_hash, from, torrent_of(meta, &record));
+    }
+}
+
 pub fn spawn(state: AppState) {
+    resume_transit(&state);
     tokio::spawn(async move {
         {
             let store = match state.store.lock() {
@@ -218,9 +302,19 @@ pub fn spawn(state: AppState) {
 }
 
 pub(crate) fn run_job(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
+    let moved = |r: Result<(), String>| {
+        // Whatever the job found, its turn has come: nothing is left waiting
+        // for it since the start (`resume_transit`).
+        let store = match state.store.lock() {
+            Ok(s) => s,
+            Err(e) => e.into_inner(),
+        };
+        store.leave_transit(&job.info_hash);
+        r
+    };
     match job.kind.as_str() {
-        "graduate" => graduate(state, job),
-        "move_data" => move_data(state, job),
+        "graduate" => moved(graduate(state, job)),
+        "move_data" => moved(move_data(state, job)),
         "tracker_rehost" => crate::rehostrun::run(state, job),
         other => Err(format!("unknown job type {other}")),
     }
@@ -366,7 +460,7 @@ fn graduate(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
                     })?;
                     dst.announce_cache.forget(&ih);
                 }
-                let undo = undo_interrupted_move(src, &files, &original, &metainfo);
+                let undo = undo_interrupted_move(state, src, &files, &original, &metainfo);
                 if src.manager.get(&ih).is_some() {
                     // Adoption and the catalogue update may already have run
                     // before the crash. The durable row must follow rollback.
@@ -500,6 +594,7 @@ fn graduate(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
     let old_root = std::path::PathBuf::from(&original.save_path);
     let seeded = original.seed_secs;
 
+    let _in_transit = InTransit::enter(state, &hash, &from, &transit);
     if !resumed {
         // Out of the engine first, KEEPING the data: moving files under a
         // running torrent is how a seed starts serving bytes that are no
@@ -538,12 +633,13 @@ fn graduate(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
                 problems.push(format!("{}: {e}", to_path.display()));
             }
         }
-        match src.manager.import_state_bytes(&original, &metainfo) {
+        let back = as_it_is_now(state, &from, &original, problems.is_empty());
+        match src.manager.import_state_bytes(&back, &metainfo) {
             Ok(_) if problems.is_empty() => {
                 format!("{why}; rolled back, the torrent is in {from} as before")
             }
             Ok(_) => format!(
-                "{why}; back in {from}, but these files did not move back: {}",
+                "{why}; back in {from}, but these files did not move back: {} (it is stopped)",
                 problems.join("; ")
             ),
             Err(e) => format!(
@@ -1074,12 +1170,12 @@ pub fn scan_claims(
         Some(t) => root.join(t),
         None => root.to_path_buf(),
     };
-    let rows = {
+    let (rows, in_transit) = {
         let store = match state.store.lock() {
             Ok(s) => s,
             Err(e) => e.into_inner(),
         };
-        match (my_top, store.claim_index_ready()) {
+        let rows = match (my_top, store.claim_index_ready()) {
             // A torrent saved at one of our ancestors can only name our files
             // if its own top-level entry is the next component of our path
             // below it -- or the one its store row spells in its path (the
@@ -1126,7 +1222,8 @@ pub fn scan_claims(
                     std::path::MAIN_SEPARATOR,
                 )
             }
-        }
+        };
+        (rows, store.torrents_in_transit())
     };
     let rows = match rows {
         Ok(r) => r,
@@ -1169,7 +1266,27 @@ pub fn scan_claims(
             out.push((other, hit));
         }
     }
+    out.extend(claims_in_transit(in_transit, root, my_top, mine, skip));
     out
+}
+
+/// The same question to the torrents a move has taken out of their engine.
+// A one-off shape; naming it would add an alias that nothing else uses.
+#[allow(clippy::type_complexity)]
+fn claims_in_transit(
+    in_transit: Vec<Arc<typhon_engine::torrent::meta::TorrentState>>,
+    root: &std::path::Path,
+    my_top: Option<&std::ffi::OsStr>,
+    mine: &std::collections::HashSet<std::path::PathBuf>,
+    skip: &(dyn Fn(&typhon_engine::torrent::meta::TorrentState) -> bool + Sync),
+) -> Vec<(
+    Arc<typhon_engine::torrent::meta::TorrentState>,
+    Vec<(std::path::PathBuf, u64)>,
+)> {
+    in_transit
+        .into_iter()
+        .filter_map(|t| claim_of(&t, root, my_top, mine, skip).map(|hit| (t, hit)))
+        .collect()
 }
 
 /// The files of `mine` that `other` names, with the size it expects, or None.
@@ -1299,6 +1416,14 @@ fn scan_claims_walk(
         };
         out.extend(found.into_iter().flatten());
     }
+    let in_transit = {
+        let store = match state.store.lock() {
+            Ok(s) => s,
+            Err(e) => e.into_inner(),
+        };
+        store.torrents_in_transit()
+    };
+    out.extend(claims_in_transit(in_transit, root, my_top, mine, skip));
     out
 }
 
@@ -1399,17 +1524,6 @@ pub fn plan_move(
         occupied,
         old_root_is_own,
     }
-}
-
-/// `rename`, with the POSIX answer for two names of one file on every
-/// platform: nothing happens and both names stay. Windows would replace the
-/// target with the source and leave one name, which deletes a hardlink
-/// somebody else may be reading.
-fn rename_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
-    if from != to && same_file(from, to) {
-        return Ok(());
-    }
-    std::fs::rename(from, to)
 }
 
 /// Something that is not this torrent's own file is at `to`: a file, a
@@ -1562,6 +1676,7 @@ pub fn queue_move(
 /// attempted even if one fails: a partial undo still leaves less to repair by
 /// hand than none.
 fn roll_back(
+    state: &AppState,
     engine: &crate::engines::Engine,
     metainfo: &[u8],
     original: &typhon_engine::torrent::fastresume::ResumeData,
@@ -1571,14 +1686,15 @@ fn roll_back(
     let old_root = std::path::Path::new(&original.save_path);
     let mut problems = Vec::new();
     for (from, to) in renamed.iter().rev() {
-        if let Err(e) = rename_file(to, from) {
+        if let Err(e) = carry_back(from, to, original) {
             problems.push(format!("could not put {} back: {e}", from.display()));
         }
     }
     for c in copied {
         let _ = std::fs::remove_file(c);
     }
-    if let Err(e) = engine.manager.import_state_bytes(original, metainfo) {
+    let back = as_it_is_now(state, &engine.id, original, problems.is_empty());
+    if let Err(e) = engine.manager.import_state_bytes(&back, metainfo) {
         problems.push(format!(
             "could not re-add it at {}: {e}",
             old_root.display()
@@ -1788,7 +1904,6 @@ fn move_data(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
 
     // 2. Stop, rename, re-import. The record is taken now, after the copies,
     // so it holds every piece fetched while they ran.
-    drop(t);
     let original = match engine.manager.export_state(&ih) {
         Some(rd) => rd,
         None => {
@@ -1827,6 +1942,7 @@ fn move_data(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
             "cannot write down the torrent's record: {e}; the copies were removed, nothing moved"
         ));
     }
+    let _in_transit = InTransit::enter(state, &hash, &engine_id, &t);
     if let Err(e) = engine.manager.remove_torrent(&ih, true) {
         for c in &copied {
             let _ = std::fs::remove_file(c);
@@ -1845,7 +1961,7 @@ fn move_data(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
     for f in plan.files.iter().filter(|f| f.present && f.rename) {
         // Look again right before; the move itself never replaces (hard link).
         if destination_taken(&f.from, &f.to) {
-            let undo = roll_back(engine, &metainfo, &original, &renamed, &copied);
+            let undo = roll_back(state, engine, &metainfo, &original, &renamed, &copied);
             return Err(format!(
                 "{} already holds another file; {undo}",
                 f.to.display()
@@ -1859,7 +1975,7 @@ fn move_data(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
                 .unwrap_or(Ok(()))
                 .and_then(|_| move_without_replacing(&f.from, &f.to));
         if let Err(e) = r {
-            let undo = roll_back(engine, &metainfo, &original, &renamed, &copied);
+            let undo = roll_back(state, engine, &metainfo, &original, &renamed, &copied);
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 return Err(format!(
                     "{} already holds another file; {undo}",
@@ -1880,7 +1996,7 @@ fn move_data(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
     record.save_path = new_root.clone();
     // `import_state_bytes` refuses a metainfo that is not this torrent's.
     if let Err(e) = engine.manager.import_state_bytes(&record, &metainfo) {
-        let undo = roll_back(engine, &metainfo, &original, &renamed, &copied);
+        let undo = roll_back(state, engine, &metainfo, &original, &renamed, &copied);
         return Err(format!("the engine refused it at {new_root}: {e}; {undo}"));
     }
     // The engine serves the new place from here on. A store that refuses to
@@ -1981,7 +2097,7 @@ fn finish_interrupted_move(
     if let Some((_, to)) = files.iter().find(|(from, to)| {
         from != to && from.exists() && to.exists() && !is_our_copy(from, to, true)
     }) {
-        let undo = undo_interrupted_move(engine, &files, &original, &metainfo);
+        let undo = undo_interrupted_move(state, engine, &files, &original, &metainfo);
         return Err(format!(
             "{} already holds another file; {undo}",
             to.display()
@@ -1993,7 +2109,7 @@ fn finish_interrupted_move(
     // engine a torrent short of it with nothing said. The move is given up,
     // nothing deleted, so the loss is seen where it happened.
     if let Some((from, to)) = lost_file(&meta, &files, &original) {
-        let undo = undo_interrupted_move(engine, &files, &original, &metainfo);
+        let undo = undo_interrupted_move(state, engine, &files, &original, &metainfo);
         return Err(format!(
             "{} is lost: the torrent had data in it, and it is neither there nor at {}; {undo}",
             from.display(),
@@ -2004,8 +2120,10 @@ fn finish_interrupted_move(
     // them, held until they are gone, as in a move that was not interrupted.
     let to_go =
         |f: &&(std::path::PathBuf, std::path::PathBuf)| f.0 != f.1 && !f.1.exists() && f.0.exists();
+    let transit = torrent_of(meta, &original);
+    let _in_transit = InTransit::enter(state, &hash, &engine.id, &transit);
     let give_up = |why: String| {
-        let undo = undo_interrupted_move(engine, &files, &original, &metainfo);
+        let undo = undo_interrupted_move(state, engine, &files, &original, &metainfo);
         format!("{why}; {undo}")
     };
     for (from, to) in files.iter().filter(to_go) {
@@ -2015,7 +2133,6 @@ fn finish_interrupted_move(
             }
         }
     }
-    let transit = torrent_of(meta, &original);
     let _held = hold_source(&transit);
     if let Some(why) = read_by_another(state, &transit) {
         return Err(give_up(why));
@@ -2154,9 +2271,57 @@ fn carry_back(
     if disk_is_gone(from, record) {
         return Err("the disk it came from is not there".into());
     }
-    crate::jobs::run_move_allowing(to, from, true)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    if from == to || same_file(from, to) {
+        return Ok(());
+    }
+    // What another torrent, or somebody, put there since is not replaced.
+    let taken = || format!("another file is now at {}", from.display());
+    if destination_taken(to, from) {
+        return Err(taken());
+    }
+    let r = match crate::jobs::plan(to, from) {
+        Ok(crate::jobs::Plan::CopyThenDelete { .. }) => {
+            crate::jobs::copy_keeping(to, from, true).and_then(|_| std::fs::remove_file(to))
+        }
+        Ok(_) => from
+            .parent()
+            .map(std::fs::create_dir_all)
+            .unwrap_or(Ok(()))
+            .and_then(|_| move_without_replacing(to, from)),
+        Err(e) => Err(e),
+    };
+    r.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            taken()
+        } else {
+            e.to_string()
+        }
+    })
+}
+
+/// The record a torrent goes back to its engine with once a move is given up.
+/// With a file that did not come back, what is at its place is not known: the
+/// torrent goes back stopped, with a check owed, instead of serving it.
+fn as_it_is_now(
+    state: &AppState,
+    session: &str,
+    original: &typhon_engine::torrent::fastresume::ResumeData,
+    whole: bool,
+) -> typhon_engine::torrent::fastresume::ResumeData {
+    let mut back = original.clone();
+    if !whole {
+        back.paused = true;
+        back.recheck_pending = true;
+        let store = match state.store.lock() {
+            Ok(s) => s,
+            Err(e) => e.into_inner(),
+        };
+        crate::store::log_store(
+            "stop a torrent whose files did not all move back",
+            store.set_paused(&original.info_hash.to_lowercase(), session, true),
+        );
+    }
+    back
 }
 
 /// Did the torrent hold data in file `index`, by the record the move carried.
@@ -2252,6 +2417,7 @@ fn is_our_copy(from: &std::path::Path, to: &std::path::Path, whole: bool) -> boo
 /// Give up an interrupted move: what had moved goes back, our copies go,
 /// and the torrent returns to its engine where it was.
 fn undo_interrupted_move(
+    state: &AppState,
     engine: &crate::engines::Engine,
     files: &[(std::path::PathBuf, std::path::PathBuf)],
     original: &typhon_engine::torrent::fastresume::ResumeData,
@@ -2274,7 +2440,8 @@ fn undo_interrupted_move(
             let _ = std::fs::remove_file(to);
         }
     }
-    if let Err(e) = engine.manager.import_state_bytes(original, metainfo) {
+    let back = as_it_is_now(state, &engine.id, original, problems.is_empty());
+    if let Err(e) = engine.manager.import_state_bytes(&back, metainfo) {
         problems.push(format!(
             "could not re-add it at {}: {e}",
             original.save_path
@@ -4098,7 +4265,7 @@ mod graduate_tests {
             (lone_from.clone(), lone_to.clone()),
         ];
 
-        let said = undo_interrupted_move(race, &files, &original, &metainfo);
+        let said = undo_interrupted_move(&s.state, race, &files, &original, &metainfo);
 
         assert!(said.starts_with("the move was given up"), "{said}");
         assert_eq!(

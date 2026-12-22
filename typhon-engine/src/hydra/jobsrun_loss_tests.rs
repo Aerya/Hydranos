@@ -416,3 +416,74 @@ fn a_resumed_move_to_the_same_folder_by_another_name_keeps_the_files() {
         );
     });
 }
+
+/// ⭐ Another torrent with the same names and other bytes, added at the source
+/// while the files travel, does not get to write into them.
+#[test]
+fn a_torrent_added_over_the_files_in_transit_is_set_apart() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _in = rt.enter();
+    let w = world("over", "graduate", true, &[]);
+    let src = w.src.clone();
+    AFTER_LEAVING.with(|c| {
+        c.replace(Some(Box::new(move |s: &AppState| {
+            crate::api::add_torrent_bytes(
+                s,
+                &blob("H", "other"),
+                "",
+                &src.display().to_string(),
+                "",
+                true,
+                false,
+                "race",
+            )
+            .expect("added");
+        })))
+    });
+
+    let said = w.run();
+
+    let meta = typhon_engine::torrent::metainfo::parse_torrent_bytes(&blob("H", "other")).unwrap();
+    let race = &w.s.state.engines.get("race").unwrap().manager;
+    let theirs = race.get(&meta.info_hash).expect("held");
+    assert_ne!(
+        *theirs.save_path.read(),
+        w.src,
+        "it writes into the files being moved: {said:?}"
+    );
+    said.expect("graduated");
+    assert!(is(w.dst.join("pair/a"), 1) && is(w.dst.join("pair/b"), 2));
+}
+
+/// ⭐ Putting files back never replaces one that appeared at the source since.
+#[test]
+fn putting_files_back_keeps_one_that_appeared_at_the_source() {
+    each(|kind| {
+        let w = world("put-back", kind, true, &[]);
+        let (src, dst) = (w.src.clone(), w.dst.clone());
+        let refuse = kind == "graduate";
+        AFTER_FIRST_FILE.with(|c| {
+            c.replace(Some(Box::new(move |_: &AppState| {
+                std::fs::write(src.join("pair/a"), b"somebody else's a").unwrap();
+                if !refuse {
+                    std::fs::write(dst.join("pair/b"), b"in the way").unwrap();
+                }
+            })))
+        });
+        REFUSE_ADOPTION.with(|c| c.set(refuse));
+
+        let err = w.run().expect_err("undone");
+
+        assert_eq!(
+            std::fs::read(w.src.join("pair/a")).unwrap(),
+            b"somebody else's a",
+            "{kind}: {err}"
+        );
+        assert!(is(w.dst.join("pair/a"), 1), "{kind}: kept where it is");
+        assert!(
+            err.contains(&w.src.join("pair").join("a").display().to_string())
+                || err.contains(&w.dst.join("pair").join("a").display().to_string()),
+            "{kind}: the file left behind is named: {err}"
+        );
+    });
+}

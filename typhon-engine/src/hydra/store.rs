@@ -1541,6 +1541,14 @@ fn checkpoint(conn: &Connection) -> rusqlite::Result<()> {
 /// read whole again rather than row by row.
 const SLIM_REREAD_MAX: usize = 100_000;
 
+type InTransit = std::collections::HashMap<
+    String,
+    (
+        String,
+        std::sync::Arc<typhon_engine::torrent::meta::TorrentState>,
+    ),
+>;
+
 pub struct Store {
     conn: Connection,
     /// Where this connection was opened, to open it again. `None` in memory.
@@ -1563,6 +1571,12 @@ pub struct Store {
     /// before calling it one. In memory on purpose: `added_time` is no witness,
     /// an import carries the date of the client it comes from.
     fresh: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    /// Torrents a move or a graduation has taken out of their engine, for as
+    /// long as their files take to travel: by hash, the engine each row still
+    /// names and where its files are. In no engine, they would otherwise be
+    /// invisible to whoever asks which torrents name a file
+    /// (`jobsrun::scan_claims`).
+    in_transit: std::sync::Mutex<InTransit>,
     /// `claim_top` is known to hold a row for every torrent this process may
     /// ask about: see `claim_index_ready`.
     claim_ready: std::sync::atomic::AtomicBool,
@@ -1749,6 +1763,7 @@ impl Store {
             #[cfg(test)]
             ping_stall_ms: Default::default(),
             fresh: Default::default(),
+            in_transit: Default::default(),
             claim_ready: Default::default(),
             claim_cursor: Default::default(),
         }
@@ -3688,8 +3703,8 @@ impl Store {
     /// A job left "running" belongs to a process that no longer exists, so it
     /// will never finish and never fail: it would sit in the tab forever. A
     /// half-copied file is not a state to trust, so a file's copy is re-done
-    /// -- `copy_then_delete` only unlinks the source once the copy is
-    /// complete, so the source is still there. A graduation or move that had
+    /// -- a source only goes once every copy is complete, so it is still
+    /// there. A graduation or move that had
     /// already taken its torrent out of the engine finishes from the record
     /// it carries.
     pub fn requeue_running_jobs(&self) -> usize {
@@ -4944,6 +4959,30 @@ impl Store {
             return Ok(false);
         }
         self.delete_copy(info_hash, session)
+    }
+
+    /// `t`, out of the engine `session`, is on its way to another folder.
+    pub fn enter_transit(
+        &self,
+        info_hash: &str,
+        session: &str,
+        t: std::sync::Arc<typhon_engine::torrent::meta::TorrentState>,
+    ) {
+        let mut g = self.in_transit.lock().unwrap_or_else(|e| e.into_inner());
+        g.insert(info_hash.to_string(), (session.to_string(), t));
+    }
+
+    /// It arrived, or went back.
+    pub fn leave_transit(&self, info_hash: &str) {
+        let mut g = self.in_transit.lock().unwrap_or_else(|e| e.into_inner());
+        g.remove(info_hash);
+    }
+
+    pub fn torrents_in_transit(
+        &self,
+    ) -> Vec<std::sync::Arc<typhon_engine::torrent::meta::TorrentState>> {
+        let g = self.in_transit.lock().unwrap_or_else(|e| e.into_inner());
+        g.values().map(|(_, t)| t.clone()).collect()
     }
 
     /// Any job still queued or running for this torrent.
