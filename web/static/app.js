@@ -9669,9 +9669,26 @@ function incoAnnounce(u) {
              : "http://" + incoTracker(String(u)) + "/announce";
 }
 function incoMsg(m) {
-    // Tracker errors quote the URL they failed on, passkey included.
+    // Tracker errors quote the URL they failed on, passkey included, and a DNS
+    // error names the tracker with no URL around it: any host name is masked,
+    // to the name its row shows.
     if (!_incognito || !m) return m;
-    return String(m).replace(/\b[a-z]+:\/\/\S+/gi, x => incoAnnounce(x));
+    // A tracker writes that text and nothing bounds it: whole words are taken,
+    // then looked at, so the time it takes follows the length.
+    return String(m).replace(/\b[a-z]+:\/\/\S+|[\p{L}\p{N}_.-]+/giu,
+        x => x.includes("://") ? incoAnnounce(x) : incoHostIn(x));
+}
+// The host name a word holds, up to the last label that can end one ("1.5s"
+// and "192.0.2.7" hold none), masked; what is around it stays.
+function incoHostIn(word) {
+    const labels = word.split(".");
+    let first = 0;
+    while (first < labels.length && !labels[first]) first++;
+    let last = labels.length - 1;
+    while (last > first && !/^\p{L}[\p{L}\p{N}-]/u.test(labels[last])) last--;
+    if (last <= first) return word;
+    return ".".repeat(first) + incoTracker(labels.slice(first, last + 1).join("."))
+        + labels.slice(last + 1).map(l => "." + l).join("");
 }
 function toggleIncognito() {
     _incognito = !_incognito;
@@ -10957,7 +10974,7 @@ async function updateTrackers() {
             // words the Network tab warned with when the proxy was saved.
             const err = counts.length
                 ? esc(counts.map(([c, n]) => (c === "udp_proxied" ? t(UDP_PROXIED_MSG) : c) + " x" + n).join(", "))
-                : (r.last_error ? esc(trackerErrorText(r.last_error)) : "-");
+                : (r.last_error ? esc(incoMsg(trackerErrorText(r.last_error))) : "-");
             // Read-only here on purpose: this row carries a torrent count and a
             // last-announce time, so it is rewritten on every poll. A control
             // living in it would be torn out from under the pointer mid-click.
@@ -10999,7 +11016,7 @@ async function updateTrackers() {
                 ? esc(incoTracker(r.host) + ": " + SEV[sev][1]
                     + (sevWhy.length ? " -- " + sevWhy.join("; ") : "")
                     + (counts.length ? " (" + counts.map(([c, n]) => c + " x" + n).join(", ") + ")" : ""))
-                : esc(trackerErrorText(r.last_error || ""));
+                : esc(incoMsg(trackerErrorText(r.last_error || "")));
             const errTip = counts.some(([c]) => c === "udp_proxied") ? t(UDP_PROXIED_MSG) : (incoMsg(trackerErrorText(r.last_error, true)) || "");
             return `<tr title="${rowTip}"><td><strong>${esc(incoTracker(r.host))}</strong></td><td>${r.torrents}</td><td>${status}</td><td>${passkey}</td><td>${minseed}</td><td>${ipmode}</td><td class="sr-desc" style="max-width:280px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(errTip)}">${counts.length ? `<a href="#" class="trk-err-link" data-host="${esc(r.host)}" data-on-click="showTrackerErrors(this.dataset.host);return false">${err}</a>` : err}</td><td>${mute} ${hide} <button class="btn-small" data-host="${esc(r.host)}" data-cur="${esc(cur)}" data-msh="${typeof r.min_seed_hours === "number" ? r.min_seed_hours : -1}" data-on-click="editTracker(this.dataset.host,this.dataset.cur,Number(this.dataset.msh))">Edit</button></td></tr>`;
         }).join("");
@@ -11881,10 +11898,10 @@ function _swarmCell(t, which) {
 
 const TABLE_COLS = {
     "hoard-table": [
-        { id: "name", label: "Name", sort: "name", mobile: true, render: t => `<td title="${esc(t.torrent_error ? (t.torrent_error_msg || 'Torrent error') : (t.tracker_error ? trackerErrorText(t.tracker_error_msg || 'Tracker error') : t.info_hash))}">${esc(incoName(t))}${t.tracker_error ? ' <span class="tracker-warn">!</span>' : ''}${t.torrent_error ? ' <span class="torrent-err-badge">ERR</span>' : ''}${(() => {
+        { id: "name", label: "Name", sort: "name", mobile: true, render: t => `<td title="${esc(t.torrent_error ? (t.torrent_error_msg || 'Torrent error') : (t.tracker_error ? incoMsg(trackerErrorText(t.tracker_error_msg || 'Tracker error')) : t.info_hash))}">${esc(incoName(t))}${t.tracker_error ? ' <span class="tracker-warn">!</span>' : ''}${t.torrent_error ? ' <span class="torrent-err-badge">ERR</span>' : ''}${(() => {
             // The reason under the name, so a torrent in error is readable
             // without hovering; a torrent error outranks a tracker one.
-            const m = t.torrent_error ? (t.torrent_error_msg || 'Torrent error') : (t.tracker_error ? trackerErrorText(t.tracker_error_msg || 'Tracker error') : '');
+            const m = t.torrent_error ? (t.torrent_error_msg || 'Torrent error') : (t.tracker_error ? incoMsg(trackerErrorText(t.tracker_error_msg || 'Tracker error')) : '');
             return m ? `<div class="name-err${t.torrent_error ? '' : ' tracker'}" title="${esc(m)}">${esc(m)}</div>` : '';
         })()}</td>` },
         { id: "total_size", label: "Size", sort: "total_size", render: t => `<td>${t.total_size ? formatBytes(t.total_size) : "-"}</td>` },
