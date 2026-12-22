@@ -283,6 +283,8 @@ thread_local! {
     pub static TAG_SINCE_BULK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The most hashes any one call asked for.
     pub static TAG_SINCE_BULK_MAX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Rows of the magnets table read on this thread.
+    pub static MAGNET_ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The frozen schema, as the production database has it.
@@ -2307,6 +2309,8 @@ impl Store {
                 "ALTER TABLE magnets ADD COLUMN options TEXT NOT NULL DEFAULT '';",
             )?;
         }
+        self.conn
+            .execute_batch("CREATE INDEX IF NOT EXISTS magnets_state ON magnets (state);")?;
         Ok(())
     }
 
@@ -2524,12 +2528,28 @@ impl Store {
     }
 
     pub fn magnets(&self) -> anyhow::Result<Vec<MagnetRow>> {
-        let mut stmt = self.conn.prepare(
+        self.magnets_where("1", [])
+    }
+
+    /// The requests still being resolved: what the magnet worker drives every
+    /// two seconds, without reading the ones given up, which stay listed.
+    pub fn magnets_resolving(&self) -> anyhow::Result<Vec<MagnetRow>> {
+        self.magnets_where("state = 'resolving'", [])
+    }
+
+    fn magnets_where(
+        &self,
+        clause: &str,
+        params: impl rusqlite::Params,
+    ) -> anyhow::Result<Vec<MagnetRow>> {
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT info_hash, uri, name, engine, category, save_path, tags, paused,
                     added_at, attempts, next_try, state, error, seed_mode, options
-             FROM magnets ORDER BY added_at",
-        )?;
-        let rows = stmt.query_map([], |r| {
+             FROM magnets WHERE {clause} ORDER BY added_at"
+        ))?;
+        let rows = stmt.query_map(params, |r| {
+            #[cfg(test)]
+            MAGNET_ROWS_READ.with(|c| c.set(c.get() + 1));
             Ok(MagnetRow {
                 info_hash: r.get(0)?,
                 uri: r.get(1)?,
@@ -2553,9 +2573,9 @@ impl Store {
 
     pub fn magnet(&self, info_hash: &str) -> anyhow::Result<Option<MagnetRow>> {
         Ok(self
-            .magnets()?
+            .magnets_where("info_hash = ?1", [info_hash])?
             .into_iter()
-            .find(|m| m.info_hash == info_hash))
+            .next())
     }
 
     pub fn delete_magnet(&self, info_hash: &str) -> anyhow::Result<bool> {
