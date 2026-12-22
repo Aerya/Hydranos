@@ -1599,3 +1599,65 @@ async fn clearing_a_volume_policy_returns_it_to_the_global_default() {
     let p = crate::volumes::policy_for(&s.state, "/mnt/race", &cfg.race_drain);
     assert!(p.inherited, "back on the global default");
 }
+
+/// A path outside the folders this node may name is answered like one that
+/// does not exist; one inside says what it is.
+#[tokio::test]
+async fn an_import_path_outside_the_roots_is_not_told_apart_from_a_missing_one() {
+    let base = std::env::temp_dir().join(format!("hydra-check-paths-{}", std::process::id()));
+    let (a, b) = (base.join("a"), base.join("b"));
+    std::fs::create_dir_all(a.join("films")).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::write(b.join("x"), b"x").unwrap();
+    std::fs::write(a.join("f"), b"f").unwrap();
+    let s = state_from(
+        "import-roots",
+        &format!(
+            "[daemon]\napi_key = \"{KEY}\"\ndownload_roots = [{:?}]\n",
+            a.display().to_string()
+        ),
+    );
+    let p = |d: &std::path::Path, n: &str| d.join(n).display().to_string();
+    let paths = [
+        p(&b, "x"),
+        p(&b, "absent"),
+        p(&a, "films"),
+        p(&a, "f"),
+        p(&a, "absent"),
+        p(&a, "../b/x"),
+    ];
+    let resp = super::import_check_paths(
+        State(s.state.clone()),
+        RawQuery(None),
+        keyed(KEY),
+        serde_json::json!({"paths": paths}).to_string(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    let got: Vec<(bool, bool)> = body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["exists"].as_bool().unwrap(),
+                r["is_dir"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(
+        got,
+        [
+            (false, false),
+            (false, false),
+            (true, true),
+            (true, false),
+            (false, false),
+            (false, false)
+        ],
+        "{body}"
+    );
+    assert_eq!(body["results"][0]["path"], paths[0], "echoed as sent");
+}

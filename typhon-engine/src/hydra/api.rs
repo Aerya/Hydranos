@@ -14447,6 +14447,9 @@ struct PathsBody {
 
 /// Does each path exist, and is it a directory?
 ///
+/// Only under the folders this node may name (`pathroots`), where an import
+/// could use it: any other path is answered like one that does not exist.
+///
 /// Used by the import wizard before it offers to move anything: a path that
 /// does not exist is the difference between an import and a pile of errors.
 async fn import_check_paths(
@@ -14457,23 +14460,42 @@ async fn import_check_paths(
 ) -> Response {
     let query = query.unwrap_or_default();
     guard!(state, headers, query);
-    let cfg = state.cfg();
-    let _ = cfg;
 
     let req: PathsBody = serde_json::from_str(&body).unwrap_or(PathsBody { paths: vec![] });
-    let results: Vec<serde_json::Value> = req
-        .paths
-        .iter()
-        .map(|p| {
-            let meta = std::fs::metadata(p);
-            serde_json::json!({
-                "path": p,
-                "exists": meta.is_ok(),
-                "is_dir": meta.map(|m| m.is_dir()).unwrap_or(false),
+    // It reads the disk, which a dead network mount can hold up: off the async
+    // workers, in one of the places of the folder listings.
+    let Some(slot) = crate::fslist::slot(&state).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": crate::fslist::BUSY})),
+        )
+            .into_response();
+    };
+    let st = state.clone();
+    let checked = crate::fslist::holding(slot, move || {
+        req.paths
+            .iter()
+            .map(|p| {
+                let meta = crate::pathroots::within_roots(&st, p)
+                    .ok()
+                    .and_then(|real| std::fs::metadata(real).ok());
+                serde_json::json!({
+                    "path": p,
+                    "exists": meta.is_some(),
+                    "is_dir": meta.is_some_and(|m| m.is_dir()),
+                })
             })
-        })
-        .collect();
-    Json(serde_json::json!({"results": results})).into_response()
+            .collect::<Vec<serde_json::Value>>()
+    })
+    .await;
+    match checked {
+        Ok(results) => Json(serde_json::json!({"results": results})).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
 }
 
 /// Measure the tunnel. Refuses when no server is configured rather than
