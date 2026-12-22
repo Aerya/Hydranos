@@ -889,6 +889,78 @@ mod seed_obligation_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A private torrent (`private` = 1 in its info dictionary).
+    fn private_torrent(
+        mgr: &Arc<TorrentManager>,
+        name: &str,
+        seeded_secs: i64,
+    ) -> Arc<typhon_engine::torrent::meta::TorrentState> {
+        let mut bytes = torrent_bytes(name);
+        // Before the end of the info dictionary and of the whole.
+        let at = bytes.len() - 2;
+        drop(bytes.splice(at..at, b"7:privatei1e".iter().copied()));
+        let (ih, _) = mgr
+            .add_torrent_bytes(&bytes, "/tmp", true, true)
+            .expect("the fixture torrent parses");
+        let t = mgr.get(&ih).expect("just added");
+        assert!(t.meta.private);
+        t.seed_secs.store(seeded_secs, Ordering::Relaxed);
+        t.seed_since.store(0, Ordering::Relaxed);
+        t
+    }
+
+    /// ⭐ Every tracker of a private torrent is owed its own time, whichever
+    /// is listed first, and one that is not declared protects it.
+    #[test]
+    fn every_tracker_of_a_torrent_counts() {
+        let (mgr, root) = manager("several");
+        let (a, b) = (
+            "https://a.example/announce".to_string(),
+            "https://b.example/announce".to_string(),
+        );
+        let t = private_torrent(&mgr, "j", 3600);
+        let met = |cfg: &[(&str, &str)]| seed_obligation_met(&t, &config(cfg), NOW);
+        for tiers in [
+            vec![vec![a.clone()], vec![b.clone()]],
+            vec![vec![b.clone()], vec![a.clone()]],
+            vec![vec![a.clone(), b.clone()]],
+        ] {
+            *t.live_trackers.write() = tiers;
+            assert_eq!(
+                met(&[("a.example", "0"), ("b.example", "72")]),
+                (false, "b.example".into(), 72)
+            );
+            assert_eq!(
+                met(&[("a.example", "0")]),
+                (false, "b.example".into(), -1),
+                "not declared"
+            );
+            assert!(met(&[("a.example", "0"), ("b.example", "1")]).0, "served");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A public torrent lists backup trackers nobody declares: they do not
+    /// hold it, its first tracker and every declared one do.
+    #[test]
+    fn an_undeclared_backup_tracker_does_not_hold_a_public_torrent() {
+        let (mgr, root) = manager("public");
+        let (a, b) = (
+            "https://a.example/announce".to_string(),
+            "https://b.example/announce".to_string(),
+        );
+        let t = torrent(&mgr, "k", None, 3600);
+        let met = |cfg: &[(&str, &str)]| seed_obligation_met(&t, &config(cfg), NOW);
+        *t.live_trackers.write() = vec![vec![a], vec![b]];
+        assert!(met(&[("a.example", "0")]).0);
+        assert_eq!(
+            met(&[("a.example", "0"), ("b.example", "72")]),
+            (false, "b.example".into(), 72)
+        );
+        assert_eq!(met(&[("b.example", "0")]), (false, "a.example".into(), -1));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// The declaration is keyed on the tracker HOST, so a declaration for
     /// another tracker must not apply here.
     #[test]
@@ -1305,46 +1377,54 @@ pub fn spawn_race_drain(
     });
 }
 
-/// Hours this torrent's tracker requires it to be seeded, and whether that
-/// obligation is met.
+/// Whether this torrent has served the seeding time of EVERY declared tracker
+/// it lists, and the host and hours of the one that holds it (hours -1 =
+/// nothing declared): the first undeclared one that counts, else the longest.
+///
+/// Every tracker, whatever its tier: the engine may be announcing to any of
+/// them, and each keeps its own account of the torrent.
 ///
 /// ⚠ A tracker with NOTHING declared is treated as protected, not as free.
 /// The drain deletes; an unknown rule and no rule are not the same thing, and
 /// the cost of confusing them is a hit-and-run on an account that took months
 /// to build. The operator opts a tracker INTO deletion by declaring 0.
+///
+/// On a public torrent only the first tracker is asked that much: the backup
+/// trackers it lists keep no account of anyone, and nobody declares them.
 fn seed_obligation_met(
     t: &Arc<typhon_engine::torrent::meta::TorrentState>,
     cfg: &crate::config::Config,
     now: i64,
 ) -> (bool, String, i64) {
-    let host = t
-        .live_trackers
-        .read()
-        .iter()
-        .flatten()
-        .next()
-        .map(|u| typhon_engine::rpc::dispatch::tracker_host_of(u))
-        .unwrap_or_default();
+    let mut most: Option<(String, i64)> = None;
+    let trackers = t.live_trackers.read();
+    let listed = trackers.iter().flatten().filter(|u| !u.trim().is_empty());
+    for (i, url) in listed.enumerate() {
+        let host = typhon_engine::rpc::dispatch::tracker_host_of(url.trim());
+        let hours = cfg
+            .announce_min_seed_hours
+            .get(&host)
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|h| *h >= 0);
+        let Some(hours) = hours else {
+            if i == 0 || t.meta.private {
+                return (false, host, -1);
+            }
+            continue;
+        };
+        if most.as_ref().is_none_or(|(_, h)| hours > *h) {
+            most = Some((host, hours));
+        }
+    }
     // No tracker at all: nobody is owed anything.
-    if host.is_empty() {
-        return (true, host, 0);
-    }
-    let declared = cfg
-        .announce_min_seed_hours
-        .get(&host)
-        .map(|v| v.trim().to_string());
-    let Some(raw) = declared else {
-        return (false, host, -1);
+    let Some((host, hours)) = most else {
+        return (true, String::new(), 0);
     };
-    let hours: i64 = raw.parse().unwrap_or(-1);
-    if hours < 0 {
-        return (false, host, -1);
-    }
-    let seeded = t.seed_time_now(now);
     // Saturating: a declaration too large to count in seconds is one never
     // served. A plain product wraps negative in release, which every seed has
     // passed.
-    (seeded >= hours.saturating_mul(3600), host, hours)
+    let owed = hours.saturating_mul(3600);
+    (t.seed_time_now(now) >= owed, host, hours)
 }
 
 /// What one drain pass will do with one torrent.
