@@ -168,12 +168,20 @@ fn enc_segment(s: &str) -> String {
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many file addresses this thread has built.
+    static URLS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// BEP 19 URL for one file of the torrent.
 ///
 /// Multi-file: the `url-list` entry is a directory, and the file sits at
 /// `<base>/<name>/<path...>`. Single-file: a base ending in `/` is a directory
 /// holding `<name>`; anything else IS the file itself.
 fn file_url(base: &str, meta: &TorrentMeta, f: &FileEntry) -> String {
+    #[cfg(test)]
+    URLS_BUILT.with(|n| n.set(n.get() + 1));
     let trimmed = base.trim_end_matches('/');
     if meta.multi_file {
         let mut u = format!("{}/{}", trimmed, enc_segment(&meta.name));
@@ -583,19 +591,19 @@ fn span_byte_range(meta: &TorrentMeta, first: u32, last: u32) -> (u64, u64) {
     (start, end)
 }
 
-/// The per-file ranged requests a span resolves to, in stream order.
+/// The per-file ranged requests a span resolves to, in stream order: the index
+/// of the file, the first and last byte asked for, the file's length.
+///
+/// The index and not the address: one piece may hold tens of thousands of
+/// files, and an address each, built up front, is memory the torrent's author
+/// chooses. `fetch_span` builds each as its request goes out.
 ///
 /// Split out as a pure function: this is where an off-by-one silently corrupts
 /// a piece, and it can be checked without a network.
-fn span_file_ranges(
-    meta: &TorrentMeta,
-    base: &str,
-    first: u32,
-    last: u32,
-) -> Vec<(String, u64, u64, u64)> {
+fn span_file_ranges(meta: &TorrentMeta, first: u32, last: u32) -> Vec<(usize, u64, u64, u64)> {
     let (span_start, span_end) = span_byte_range(meta, first, last);
     let mut reqs = Vec::new();
-    for f in &meta.files {
+    for (i, f) in meta.files.iter().enumerate() {
         if f.length == 0 {
             continue; // a zero-length file occupies no range: skip, never GET
         }
@@ -605,7 +613,7 @@ fn span_file_ranges(
         }
         let from = span_start.max(f.offset) - f.offset;
         let to = span_end.min(f_end) - f.offset - 1; // inclusive
-        reqs.push((file_url(base, meta, f), from, to, f.length));
+        reqs.push((i, from, to, f.length));
     }
     reqs
 }
@@ -636,7 +644,7 @@ async fn fetch_span(
 ) -> Result<Vec<u8>, String> {
     let (span_start, span_end) = span_byte_range(meta, first, last);
     let want = span_end - span_start;
-    let reqs = span_file_ranges(meta, base, first, last);
+    let reqs = span_file_ranges(meta, first, last);
 
     // Laid out at their place in the stream rather than appended: between two
     // files there may be alignment padding (BEP 47, v2) that no mirror
@@ -648,8 +656,9 @@ async fn fetch_span(
     // cancels the requests still in flight and starts no more. Collecting
     // every response first sent a request per file to a host that had already
     // refused the first.
-    let mut chunks = futures::stream::iter(reqs.into_iter().map(|(url, from, to, len)| {
+    let mut chunks = futures::stream::iter(reqs.into_iter().map(|(i, from, to, len)| {
         let client = client.clone();
+        let url = file_url(base, meta, &meta.files[i]);
         async move { fetch_range(&client, &url, from, to, len).await }
     }))
     .buffered(SPAN_FILE_PARALLEL);
@@ -889,7 +898,7 @@ async fn drive_torrent(
         let t_fetch = std::time::Instant::now();
         ws.n_spans.fetch_add(1, Ordering::Relaxed);
         ws.n_reqs.fetch_add(
-            span_file_ranges(&t.meta, "x", first, last).len() as u64,
+            files_in_span(&t.meta, first, last) as u64,
             Ordering::Relaxed,
         );
         let walked = fetch_from_mirrors(
@@ -1682,7 +1691,7 @@ mod tests {
         m.files[1].offset = 16384; // a.bin, then padding to the next piece
         m.total_size = 16384 + 50;
         m.num_pieces = 2;
-        let reqs = span_file_ranges(&m, "http://m/", 0, 1);
+        let reqs = span_file_ranges(&m, 0, 1);
         assert_eq!(
             reqs.iter().map(|r| (r.1, r.2)).collect::<Vec<_>>(),
             vec![(0, 99), (0, 49)]
@@ -1809,7 +1818,7 @@ mod tests {
         m.num_pieces = 2;
         m.total_size = 300;
         // pieces 0..=1 cover bytes 0..300 = all three files
-        let r = span_file_ranges(&m, "http://h/", 0, 1);
+        let r = span_file_ranges(&m, 0, 1);
         assert_eq!(r.len(), 3);
         assert_eq!((r[0].1, r[0].2), (0, 99));
         assert_eq!((r[1].1, r[1].2), (0, 99));
@@ -1825,9 +1834,9 @@ mod tests {
         m.num_pieces = 6;
         m.total_size = 300;
         // piece 2 = bytes 100..150 -> file b only, its first 50 bytes
-        let r = span_file_ranges(&m, "http://h/", 2, 2);
+        let r = span_file_ranges(&m, 2, 2);
         assert_eq!(r.len(), 1);
-        assert!(r[0].0.ends_with("/b"));
+        assert_eq!(r[0].0, 1, "file b");
         assert_eq!((r[0].1, r[0].2), (0, 49));
     }
 
@@ -1839,9 +1848,9 @@ mod tests {
         m.piece_length = 200;
         m.num_pieces = 1;
         m.total_size = 200;
-        let r = span_file_ranges(&m, "http://h/", 0, 0);
+        let r = span_file_ranges(&m, 0, 0);
         assert_eq!(r.len(), 2);
-        assert!(r.iter().all(|x| !x.0.ends_with("/empty")));
+        assert!(r.iter().all(|x| x.0 != 1), "file `empty` was asked for");
     }
 
     /// Names routinely carry spaces and accents; each segment is encoded on its
@@ -1907,7 +1916,7 @@ mod tests {
         let mut p = crate::torrent::piece_picker::PiecePicker::new(m.num_pieces);
         let run = reserve_run(&mut p, &m, 2, 64);
         assert!(!run.is_empty());
-        let reqs = span_file_ranges(&m, "http://h/", run[0], *run.last().unwrap()).len();
+        let reqs = span_file_ranges(&m, run[0], *run.last().unwrap()).len();
         assert!(
             reqs <= SPAN_MAX_FILES,
             "one span asked for {reqs} files ({} pieces)",
@@ -2001,6 +2010,29 @@ mod tests {
         assert!(
             n <= 2 * SPAN_FILE_PARALLEL,
             "{n} requests went out after a refusal"
+        );
+    }
+
+    /// ⭐ The addresses of a piece's files are built as the requests go out,
+    /// not all of them before the first: one piece may hold thousands of files.
+    #[tokio::test]
+    async fn file_addresses_are_built_as_the_requests_go_out() {
+        let app = axum::Router::new().fallback(|| async { axum::http::StatusCode::NOT_FOUND });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut m = many_tiny_files(5000);
+        m.piece_length = 16384;
+        m.num_pieces = 1;
+        URLS_BUILT.with(|n| n.set(0));
+        let out = fetch_span(&client(), &m, &format!("http://{addr}/"), 0, 0).await;
+        assert!(out.is_err(), "a 404 is a failure");
+        let built = URLS_BUILT.with(|n| n.get());
+        assert!(
+            built <= 2 * SPAN_FILE_PARALLEL,
+            "{built} addresses built for a mirror that refused the first request"
         );
     }
 }
@@ -2278,6 +2310,31 @@ mod gate_tests {
     #[test]
     fn unreserved_characters_are_left_alone() {
         assert_eq!(enc_segment("A-Z_a-z.0-9~"), "A-Z_a-z.0-9~");
+    }
+
+    /// Counting a run's requests does not build their addresses.
+    #[tokio::test]
+    async fn a_run_is_counted_without_building_its_addresses() {
+        let (mgr, root) = manager("countonly");
+        let mut t = b"d4:infod5:filesl".to_vec();
+        for i in 0..2000 {
+            t.extend_from_slice(format!("d6:lengthi1e4:pathl4:{i:04}ee").as_bytes());
+        }
+        t.extend_from_slice(b"e4:name4:many12:piece lengthi16384e6:pieces20:");
+        t.extend_from_slice(&[7u8; 20]);
+        // An internal address: refused before any request.
+        t.extend_from_slice(b"e8:url-list19:http://127.0.0.1:9/e");
+        let (ih, _) = mgr.add_torrent_bytes(&t, "/tmp", false, false).unwrap();
+        let t = mgr.get(&ih).unwrap();
+        assert!(wants_webseed(&t), "the fixture must want its web seed");
+        let ws = WebseedState::default();
+        let disk = Arc::new(DiskManager::new(16));
+        URLS_BUILT.with(|n| n.set(0));
+        let out = drive_torrent(&reqwest::Client::new(), &t, &disk, &ws).await;
+        assert!(out.unwrap_err().contains("internal address"));
+        assert_eq!(ws.n_reqs.load(Ordering::Relaxed), 2000, "still counted");
+        assert_eq!(URLS_BUILT.with(|n| n.get()), 0, "addresses built to count");
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 
