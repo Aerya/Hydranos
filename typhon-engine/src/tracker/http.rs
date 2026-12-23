@@ -457,10 +457,20 @@ pub(crate) const MAX_PEERS_PER_ANSWER: usize = 1000;
 /// The body of `resp`, refused past `max` bytes. Read chunk by chunk, so a
 /// server streaming gigabytes costs `max` bytes of memory and not gigabytes.
 pub async fn read_capped(resp: reqwest::Response, max: usize) -> Result<Vec<u8>, String> {
+    read_capped_noting(resp, max, |_| {}).await
+}
+
+/// `read_capped`, telling `note` how many bytes came, chunk by chunk: those of
+/// a body that then fails were received all the same.
+pub(crate) async fn read_capped_noting(
+    resp: reqwest::Response,
+    max: usize,
+    note: impl FnMut(usize),
+) -> Result<Vec<u8>, String> {
     if resp.content_length().is_some_and(|n| n > max as u64) {
         return Err(format!("larger than {max} bytes"));
     }
-    let (body, more) = read_prefix(resp, max).await?;
+    let (body, more) = read_prefix_noting(resp, max, note).await?;
     if more {
         return Err(format!("larger than {max} bytes"));
     }
@@ -469,8 +479,16 @@ pub async fn read_capped(resp: reqwest::Response, max: usize) -> Result<Vec<u8>,
 
 /// At most `max` bytes of `resp`'s body, and whether there was more.
 pub(crate) async fn read_prefix(
+    resp: reqwest::Response,
+    max: usize,
+) -> Result<(Vec<u8>, bool), String> {
+    read_prefix_noting(resp, max, |_| {}).await
+}
+
+async fn read_prefix_noting(
     mut resp: reqwest::Response,
     max: usize,
+    mut note: impl FnMut(usize),
 ) -> Result<(Vec<u8>, bool), String> {
     let mut out = Vec::new();
     while let Some(chunk) = resp
@@ -478,6 +496,7 @@ pub(crate) async fn read_prefix(
         .await
         .map_err(|e| fmt_err_chain(&e.without_url()))?
     {
+        note(chunk.len());
         let room = max - out.len();
         if chunk.len() > room {
             out.extend_from_slice(&chunk[..room]);

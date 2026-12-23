@@ -224,7 +224,7 @@ fn shown_url(url: &str) -> String {
 /// that would pull a multi-gigabyte body to satisfy a 512 KB piece, so it is
 /// only tolerated when the range asked for happens to be the entire file.
 ///
-/// The bytes asked for are counted in `MOVED` once the mirror agrees to send.
+/// The bytes of the body are counted in `MOVED` as they come.
 async fn fetch_range(
     client: &reqwest::Client,
     url: &str,
@@ -250,13 +250,14 @@ async fn fetch_range(
     if status.as_u16() != 206 && !(status.is_success() && whole_file) {
         return Err(format!("{shown} answered {status} for bytes={from}-{to}"));
     }
-    // Nothing to count outside `drive_torrent`.
-    let _ = MOVED.try_with(|m| m.set(m.get() + want as u64));
     // Never more than the range asked for: a mirror that keeps sending is cut
     // off at `want` bytes, not read to the end of the 120 s timeout.
-    let body = crate::tracker::http::read_capped(resp, want)
-        .await
-        .map_err(|e| format!("body {shown}: {e}"))?;
+    let body = crate::tracker::http::read_capped_noting(resp, want, |n| {
+        // Nothing to count outside `drive_torrent`.
+        let _ = MOVED.try_with(|m| m.set(m.get() + n as u64));
+    })
+    .await
+    .map_err(|e| format!("body {shown}: {e}"))?;
     if body.len() != want {
         return Err(format!(
             "{shown} returned {} bytes for a {want}-byte range",
@@ -708,8 +709,8 @@ const MIRROR_WALK_DEADLINE: Duration = Duration::from_secs(180);
 const CAP_PATIENCE: Duration = Duration::from_secs(30);
 
 tokio::task_local! {
-    /// Bytes the mirrors of the span being fetched agreed to send, those of a
-    /// mirror that then failed included: what the download caps are charged.
+    /// Bytes the mirrors of the span being fetched sent, those of a mirror that
+    /// then failed included: what the download caps are charged.
     static MOVED: std::cell::Cell<u64>;
 }
 
@@ -937,12 +938,19 @@ async fn drive_torrent(
 ) -> Result<u32, String> {
     let mut owed = 0;
     let out = drive_runs(client, t, disk, ws, &mut owed).await;
-    book(t, ws, owed, || true).await;
+    book(t, ws, owed, || !is_stopped(t)).await;
     out
 }
 
+/// Paused or removed: what it still owes the caps is let go. Paying would hold
+/// a worker, and the turn of every other torrent under a shared cap, for one
+/// that fetches nothing any more.
+fn is_stopped(t: &TorrentState) -> bool {
+    t.is_paused.load(Ordering::Relaxed) || t.is_removed.load(Ordering::Relaxed)
+}
+
 /// The runs of `drive_torrent`. `owed` is what the mirrors sent beyond what was
-/// booked for it (a mirror that failed after it agreed, then another one): it
+/// booked for it (a mirror that failed midway, then another one): it
 /// is booked once no piece is held.
 async fn drive_runs(
     client: &reqwest::Client,
@@ -983,7 +991,7 @@ async fn drive_runs(
                     break;
                 }
                 let began = tokio::time::Instant::now();
-                book(t, ws, std::mem::take(owed), || true).await;
+                book(t, ws, std::mem::take(owed), || !is_stopped(t)).await;
                 let first = picker.lock().unwrap().first_missing();
                 let (target, need) = run_cost(&t.meta, first, budget, rate / 2);
                 let booked = book(t, ws, need, || wants_webseed_in(t, ws)).await;
@@ -2567,10 +2575,10 @@ mod gate_tests {
     async fn failing_mirrors_do_not_put_the_peers_behind() {
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let h = hits.clone();
-        // Agrees to send the range, and sends one byte.
+        // Agrees to send the range, and sends all of it but a byte.
         let app = axum::Router::new().fallback(move || {
             h.fetch_add(1, Ordering::Relaxed);
-            async { (axum::http::StatusCode::PARTIAL_CONTENT, "x") }
+            async { (axum::http::StatusCode::PARTIAL_CONTENT, vec![0u8; 32767]) }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2592,7 +2600,41 @@ mod gate_tests {
         assert!(worst < SHORT, "a peer's next block would wait {worst:?}");
         assert!(!drive.is_finished(), "what was sent is still to be paid");
         assert!(!t.picker.get().unwrap().lock().unwrap().is_pending(0));
-        drive.abort();
+
+        // Paused, it pays no more: its worker, and the turn it holds under a
+        // shared cap, go to the others.
+        t.is_paused.store(true, Ordering::Relaxed);
+        let out = tokio::time::timeout(Duration::from_secs(5), drive).await;
+        assert!(out.expect("a paused torrent still pays").unwrap().is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// ⭐ A mirror that agrees to send a range and sends a byte of it is charged
+    /// that byte, not the range.
+    #[tokio::test]
+    async fn what_a_mirror_did_not_send_is_not_charged() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = hits.clone();
+        let app = axum::Router::new().fallback(move || {
+            h.fetch_add(1, Ordering::Relaxed);
+            async { (axum::http::StatusCode::PARTIAL_CONTENT, "x") }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let urls: Vec<_> = (0..8).map(|i| format!("http://{addr}/m{i}")).collect();
+        let (mgr, root) = manager("unsentbytes");
+        mgr.rates().engine.down.set_rate(1024);
+        mgr.webseed().allow_internal.store(true, Ordering::Relaxed);
+        let t = mirrored(&mgr, "unsent", (1, 32768), &urls);
+        let disk = Arc::new(DiskManager::new(16));
+        let client = reqwest::Client::new();
+        let drive = drive_torrent(&client, &t, &disk, mgr.webseed());
+        let out = tokio::time::timeout(Duration::from_secs(10), drive).await;
+        assert!(out.expect("it pays for bytes nobody sent").is_err());
+        assert_eq!(hits.load(Ordering::Relaxed), 8, "every mirror was asked");
         let _ = std::fs::remove_dir_all(root);
     }
 
