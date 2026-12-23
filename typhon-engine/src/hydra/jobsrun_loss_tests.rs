@@ -759,3 +759,40 @@ fn a_graduation_cancelled_across_a_restart_leaves_no_copy() {
     w.back_at_the_source(&said);
     assert!(is(w.src.join("pair/a"), 1) && is(w.src.join("pair/b"), 2));
 }
+
+/// ⭐ A move given up after a restart leaves its copies to a cross-seed added
+/// on them meanwhile.
+#[test]
+fn a_move_given_up_after_a_restart_leaves_the_copies_a_cross_seed_reads() {
+    each(|kind| {
+        let mut w = world("undo-shared", kind, true, &[]);
+        let _copying = Copying::on();
+        w.crash();
+        std::fs::create_dir_all(w.dst.join("pair")).unwrap();
+        for f in ["pair/a", "pair/b"] {
+            std::fs::copy(w.src.join(f), w.dst.join(f)).unwrap();
+        }
+        add_cross_seed(&w.s.state, &w.dst);
+        // A third one reads the originals: the move cannot end.
+        crate::api::add_torrent_bytes(
+            &w.s.state,
+            &blob("G", "three"),
+            "",
+            &w.src.display().to_string(),
+            "",
+            true,
+            true,
+            "race",
+        )
+        .expect("added");
+
+        w.run().expect_err("given up");
+
+        assert!(
+            is(w.dst.join("pair/a"), 1) && is(w.dst.join("pair/b"), 2),
+            "{kind}: the cross-seed lost its files"
+        );
+        assert!(is(w.src.join("pair/a"), 1) && is(w.src.join("pair/b"), 2));
+        w.back_at_the_source(kind);
+    });
+}

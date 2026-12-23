@@ -533,6 +533,7 @@ fn graduate(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
                     &files_present(&p),
                     &original,
                     &metainfo,
+                    std::path::Path::new(&dest_root),
                 );
                 if src.manager.get(&ih).is_some() {
                     // Adoption and the catalogue update may already have run
@@ -2331,6 +2332,7 @@ fn finish_interrupted_move(
     meta.restore_renamed_files(&original.file_renames);
     let old_root = std::path::PathBuf::from(&original.save_path);
     let files = graduation_files(&meta, &old_root, save_path);
+    let dest = std::path::Path::new(save_path);
     let present = files_present(p);
     tracing::warn!(hash = %hash, engine = %engine.id, "move interrupted after leaving its engine; finishing it");
     // ⭐ A file found at a destination while its original is still there is
@@ -2343,14 +2345,16 @@ fn finish_interrupted_move(
     if let Some((_, to)) = files.iter().find(|(from, to)| {
         from != to && from.exists() && to.exists() && !is_our_copy(from, to, true)
     }) {
-        let undo = undo_interrupted_move(state, engine, &files, &present, &original, &metainfo);
+        let undo =
+            undo_interrupted_move(state, engine, &files, &present, &original, &metainfo, dest);
         return Err(format!(
             "{} already holds another file; {undo}",
             to.display()
         ));
     }
     if let Some(to) = stranger(&meta, &files, &original, &present) {
-        let undo = undo_interrupted_move(state, engine, &files, &present, &original, &metainfo);
+        let undo =
+            undo_interrupted_move(state, engine, &files, &present, &original, &metainfo, dest);
         return Err(format!(
             "{} already holds another file; {undo}",
             to.display()
@@ -2362,7 +2366,8 @@ fn finish_interrupted_move(
     // engine a torrent short of it with nothing said. The move is given up,
     // nothing deleted, so the loss is seen where it happened.
     if let Some((from, to)) = lost_file(&meta, &files, &original) {
-        let undo = undo_interrupted_move(state, engine, &files, &present, &original, &metainfo);
+        let undo =
+            undo_interrupted_move(state, engine, &files, &present, &original, &metainfo, dest);
         return Err(format!(
             "{} is lost: the torrent had data in it, and it is neither there nor at {}; {undo}",
             from.display(),
@@ -2376,7 +2381,8 @@ fn finish_interrupted_move(
     let transit = torrent_of(meta, &original);
     let _in_transit = InTransit::enter(state, &hash, &engine.id, &transit);
     let give_up = |why: String| {
-        let undo = undo_interrupted_move(state, engine, &files, &present, &original, &metainfo);
+        let undo =
+            undo_interrupted_move(state, engine, &files, &present, &original, &metainfo, dest);
         format!("{why}; {undo}")
     };
     for (from, to) in files.iter().filter(to_go) {
@@ -2386,7 +2392,6 @@ fn finish_interrupted_move(
             }
         }
     }
-    let dest = std::path::Path::new(save_path);
     let _held = hold_both_ends(&transit, dest);
     let (_, at_destination) = named_at_destination(state, &transit, &metainfo, dest);
     if let Some(why) = read_by_another(state, &transit).or(at_destination) {
@@ -2772,8 +2777,16 @@ fn undo_interrupted_move(
     present: &FilesPresent,
     original: &typhon_engine::torrent::fastresume::ResumeData,
     metainfo: &[u8],
+    dest: &std::path::Path,
 ) -> String {
     let mut problems = Vec::new();
+    // What another torrent names there by now is no longer ours to remove.
+    let named = typhon_engine::torrent::metainfo::parse_torrent_bytes(metainfo)
+        .map(|meta| {
+            meta.restore_renamed_files(&original.file_renames);
+            named_at_destination(state, &torrent_of(meta, original), metainfo, dest).0
+        })
+        .unwrap_or_default();
     for (i, (from, to)) in files.iter().enumerate() {
         if from == to {
             continue;
@@ -2788,6 +2801,7 @@ fn undo_interrupted_move(
             }
         } else if from.exists()
             && to.exists()
+            && !named.contains(to)
             && is_our_copy(from, to, true)
             && !same_file(from, to)
         {
@@ -4619,7 +4633,7 @@ mod graduate_tests {
             (lone_from.clone(), lone_to.clone()),
         ];
 
-        let said = undo_interrupted_move(&s.state, race, &files, &None, &original, &metainfo);
+        let said = undo_interrupted_move(&s.state, race, &files, &None, &original, &metainfo, &d);
 
         assert!(said.starts_with("the move was given up"), "{said}");
         assert_eq!(
