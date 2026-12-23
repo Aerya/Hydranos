@@ -333,6 +333,11 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated_at INTEGER NOT NULL DEFAULT 0);
 ";
 
+/// A page of rows and their tags, in the order of the index that covers it: in
+/// the order of the table, every page of the .torrent files is read as well.
+const WEARING_PAGE: &str = "SELECT rowid, tags, session, info_hash FROM torrents
+     WHERE (session, info_hash) > (?1, ?2) ORDER BY session, info_hash LIMIT ?3";
+
 // How many metainfo blobs were read: what a test holds the claim probe to.
 #[cfg(test)]
 thread_local! {
@@ -1319,12 +1324,12 @@ impl StoreLock {
             return Ok(0);
         }
         let mut changed = 0;
-        let mut after = i64::MIN;
+        let mut after = (String::new(), String::new());
         loop {
             let (last, wearing) = self
                 .read()
                 .map_err(|_| anyhow::anyhow!("store lock"))?
-                .wearing_page(&gone, after, PAGE)?;
+                .wearing_page(&gone, &after, PAGE)?;
             if !wearing.is_empty() {
                 changed += self
                     .lock()
@@ -1332,7 +1337,7 @@ impl StoreLock {
                     .strip_tags_of(&gone, &wearing)?;
             }
             match last {
-                Some(rowid) => after = rowid,
+                Some(row) => after = row,
                 None => break,
             }
             std::thread::sleep(PAGE_PAUSE);
@@ -4593,20 +4598,19 @@ impl Store {
 
     /// The next `limit` rows after `after`: the last one seen (`None` past the
     /// end) and those that wear one of these tags.
+    #[allow(clippy::type_complexity)]
     fn wearing_page(
         &self,
         gone: &std::collections::HashSet<&str>,
-        after: i64,
+        after: &(String, String),
         limit: i64,
-    ) -> anyhow::Result<(Option<i64>, Vec<i64>)> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT rowid, tags FROM torrents WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
-        )?;
-        let mut rows = stmt.query(rusqlite::params![after, limit])?;
+    ) -> anyhow::Result<(Option<(String, String)>, Vec<i64>)> {
+        let mut stmt = self.conn.prepare_cached(WEARING_PAGE)?;
+        let mut rows = stmt.query(rusqlite::params![after.0, after.1, limit])?;
         let (mut last, mut wearing) = (None, Vec::new());
         while let Some(r) = rows.next()? {
             let rowid: i64 = r.get(0)?;
-            last = Some(rowid);
+            last = Some((r.get(2)?, r.get(3)?));
             // Tags that cannot be read name none: one such row must not keep
             // the tag on every other.
             let Ok(raw) = r.get::<_, String>(1) else {
@@ -9284,6 +9288,26 @@ mod tag_since_tests {
         let s = StoreLock::new(s);
         assert_eq!(s.strip_tags(&tags(&["a"])).unwrap(), 1);
         assert_eq!(s.lock().unwrap().tags_of(&hash(2)), tags(&["b"]));
+    }
+
+    /// ⭐ Looking for the wearers of a tag never opens the table: that reads
+    /// every .torrent of the catalogue.
+    #[test]
+    fn a_tag_is_looked_for_in_the_index_alone() {
+        let s = Store::open_in_memory().unwrap();
+        s.ensure_cover_index().unwrap();
+        let plan: Vec<String> = s
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {WEARING_PAGE}"))
+            .unwrap()
+            .query_map(rusqlite::params!["", "", 10], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.len() == 1 && plan[0].contains("SEARCH") && plan[0].contains("COVERING INDEX"),
+            "{plan:?}"
+        );
     }
 
     #[test]
