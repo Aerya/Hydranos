@@ -1927,6 +1927,9 @@ mod checked_before_upload_tests {
         disk: Arc<DiskManager>,
         mgr: Arc<TorrentManager>,
         blobs: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+        /// Serve as to an encrypted peer: never by sendfile, so through the
+        /// read cache.
+        buffered: bool,
     }
 
     impl Shelf {
@@ -1952,6 +1955,7 @@ mod checked_before_upload_tests {
                 disk,
                 mgr,
                 blobs,
+                buffered: false,
             }
         }
 
@@ -1986,6 +1990,7 @@ mod checked_before_upload_tests {
             let at = listener.local_addr().unwrap();
             let served = t.clone();
             let disk = self.disk.clone();
+            let buffered = self.buffered;
             let server = tokio::spawn(async move {
                 let (s, addr) = listener.accept().await.unwrap();
                 run(
@@ -1995,7 +2000,7 @@ mod checked_before_upload_tests {
                     disk,
                     [7u8; 20],
                     [9u8; 20],
-                    false,
+                    buffered,
                     true,
                     false,
                     None,
@@ -2123,6 +2128,37 @@ mod checked_before_upload_tests {
         );
         assert_eq!(shelf.ask(&a, &first, &[0, 1, 2]).await, [true; 3]);
         assert_eq!(shelf.ask(&b, &second, &[0, 2]).await, [true; 2]);
+    }
+
+    /// Three pieces of one read-cache slice, the middle one false on disk.
+    /// Reading around the first request brings the false bytes in memory: they
+    /// are not sent, the pieces on both sides are, and once the piece is
+    /// written right the new bytes go out, not the ones read before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_false_piece_read_around_a_request_is_not_sent_before_or_after_its_repair() {
+        let mut shelf = Shelf::new("around");
+        shelf.buffered = true;
+        let good = content();
+        let mut on_disk = good.clone();
+        on_disk[PIECE] ^= 1;
+        std::fs::write(shelf.file(), &on_disk).unwrap();
+        // Written long ago: a file just written is not judged yet.
+        std::fs::File::options()
+            .write(true)
+            .open(shelf.file())
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        let t = shelf.trust(&good);
+
+        assert_eq!(shelf.ask(&t, &good, &[0, 1, 2]).await, [true, false, true]);
+        assert!(!t.picker.get().unwrap().lock().unwrap().has_piece(1));
+        assert_eq!(shelf.ask(&t, &good, &[2, 0]).await, [true, true]);
+
+        let piece = good[PIECE..2 * PIECE].to_vec();
+        assert!(shelf.disk.write_piece(&t, 1, piece).await.unwrap());
+        t.picker.get().unwrap().lock().unwrap().set_have(1);
+        assert_eq!(shelf.ask(&t, &good, &[0, 1, 2]).await, [true; 3]);
     }
 }
 
