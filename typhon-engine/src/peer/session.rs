@@ -224,21 +224,28 @@ struct ServedDicts {
 
 /// Our BEP 10 extension handshake payload, or `None` when we send none
 /// (extensions off, or no listen port). A private torrent's names no extension
-/// (BEP 27).
+/// (BEP 27); without a listen port it still says BEP 21's `upload_only`, which
+/// names no port and so needs none.
 fn our_ext_handshake(
     torrent: &TorrentState,
     lt_ext: bool,
     listen_port: u16,
     is_seeding: bool,
 ) -> Option<Vec<u8>> {
-    if !lt_ext || listen_port == 0 {
+    if !lt_ext {
         return None;
     }
     // BEP 21: a seed-only torrent that is not yet complete tells the swarm
     // it will not fetch the rest.
     let upload_only = torrent.is_seed_only() && !is_seeding;
     if !torrent.meta.allows_peer_discovery() {
-        return Some(extension::build_private_handshake(listen_port, upload_only));
+        return match listen_port {
+            0 => upload_only.then(extension::build_upload_only_handshake),
+            port => Some(extension::build_private_handshake(port, upload_only)),
+        };
+    }
+    if listen_port == 0 {
+        return None;
     }
     // Advertise the info dict size so peers know they can fetch it from us.
     let meta_size = if torrent.meta.info_dict_len > 0 {
@@ -1631,11 +1638,33 @@ mod metadata_serve_tests {
         public.seed_only.store(false, Ordering::Relaxed);
         let p = our_ext_handshake(&public, true, 6881, false).unwrap();
         assert!(!has_upload_only(&p), "not seed-only: not advertised");
+    }
 
+    /// ⭐ A private torrent says it is a partial seed only while it is one, with
+    /// a listen port or without, and offers no extension with it.
+    #[test]
+    fn bep21_a_private_torrent_says_upload_only_while_it_is_a_partial_seed() {
         let (private, _) = served("q.bin", true);
+        let said = |port, seeding| our_ext_handshake(&private, true, port, seeding);
+        assert!(
+            !has_upload_only(&said(6881, false).unwrap()),
+            "it downloads"
+        );
+        assert!(said(0, false).is_none(), "no port and nothing to say");
+
         private.seed_only.store(true, Ordering::Relaxed);
-        let p = our_ext_handshake(&private, true, 6881, false).expect("sent there too");
-        assert!(has_upload_only(&p), "a private torrent says it as well");
+        assert!(has_upload_only(&said(6881, false).unwrap()));
+        assert_eq!(
+            said(0, false).as_deref(),
+            Some(&b"d1:mde11:upload_onlyi1ee"[..]),
+            "it names no port, so it needs none"
+        );
+        assert!(!has_upload_only(&said(6881, true).unwrap()), "complete");
+        assert!(said(0, true).is_none(), "complete, no port");
+        assert!(
+            our_ext_handshake(&private, false, 6881, false).is_none(),
+            "the peer does not speak BEP 10"
+        );
     }
 
     /// ⭐ A private torrent tells its peers how much they may ask, and nothing
