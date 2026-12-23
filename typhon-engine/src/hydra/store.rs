@@ -2372,7 +2372,8 @@ impl Store {
     /// (`before_pct` is occupancy), `deleted_bytes` the declared sizes of the
     /// torrents it deleted. Without them a pass that deleted 229 torrents while
     /// downloads wrote reads as "0 B freed, 19% full", a drain that ran for no
-    /// reason.
+    /// reason. `unfinished` is the downloads that held the volume over its low
+    /// watermark, apart from `stuck`.
     ///
     /// Additive: a rollback opens the same database and never reads them, and
     /// the rows written before show 0.
@@ -2380,6 +2381,7 @@ impl Store {
         for (column, ddl) in [
             ("alloc_pct", "REAL NOT NULL DEFAULT 0"),
             ("deleted_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("unfinished", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             let has = self
                 .conn
@@ -3918,13 +3920,14 @@ impl Store {
         deleted: i64,
         graduated: i64,
         stuck: i64,
+        unfinished: i64,
         freed: i64,
         alloc_pct: f64,
         deleted_bytes: i64,
     ) -> anyhow::Result<()> {
         self.conn.execute(
-            "INSERT INTO drain_history (at, volume, before_pct, after_pct, deleted, graduated, stuck, freed, alloc_pct, deleted_bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO drain_history (at, volume, before_pct, after_pct, deleted, graduated, stuck, freed, alloc_pct, deleted_bytes, unfinished)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             rusqlite::params![
                 at,
                 volume,
@@ -3935,7 +3938,8 @@ impl Store {
                 stuck,
                 freed,
                 alloc_pct,
-                deleted_bytes
+                deleted_bytes,
+                unfinished
             ],
         )?;
         Ok(())
@@ -3953,7 +3957,7 @@ impl Store {
     pub fn drain_history(&self, limit: i64) -> anyhow::Result<Vec<serde_json::Value>> {
         let mut stmt = self.conn.prepare(
             "SELECT at, volume, before_pct, after_pct, deleted, graduated, stuck, freed,
-                    alloc_pct, deleted_bytes
+                    alloc_pct, deleted_bytes, unfinished
              FROM drain_history ORDER BY at DESC LIMIT ?1",
         )?;
         let rows = stmt
@@ -3973,6 +3977,7 @@ impl Store {
                     "graduated": graduated,
                     "removed_count": deleted + graduated,
                     "stuck": row.get::<_, i64>(6)?,
+                    "unfinished": row.get::<_, i64>(10)?,
                     "freed": row.get::<_, i64>(7)?,
                     // What fired the pass (`before_pct` is occupancy), and the
                     // declared size of what it deleted: `freed` is the disk
@@ -8195,9 +8200,9 @@ mod jobs_nodes_drain_tests {
     #[test]
     fn a_drain_pass_is_recorded_and_comes_back_newest_first() {
         let s = store();
-        s.record_drain(100, "/mnt/race", 95.0, 80.0, 3, 1, 0, 1 << 30, 0.0, 0)
+        s.record_drain(100, "/mnt/race", 95.0, 80.0, 3, 1, 0, 0, 1 << 30, 0.0, 0)
             .unwrap();
-        s.record_drain(200, "/mnt/race", 92.0, 79.0, 2, 0, 1, 1 << 29, 0.0, 0)
+        s.record_drain(200, "/mnt/race", 92.0, 79.0, 2, 0, 1, 0, 1 << 29, 0.0, 0)
             .unwrap();
         let hist = s.drain_history(10).unwrap();
         assert_eq!(hist.len(), 2);
@@ -8212,7 +8217,7 @@ mod jobs_nodes_drain_tests {
     #[test]
     fn a_drain_pass_counts_graduations_as_removals_too() {
         let s = store();
-        s.record_drain(100, "/mnt/race", 95.0, 80.0, 3, 2, 1, 1 << 30, 0.0, 0)
+        s.record_drain(100, "/mnt/race", 95.0, 80.0, 3, 2, 1, 0, 1 << 30, 0.0, 0)
             .unwrap();
         let hist = s.drain_history(1).unwrap();
         assert_eq!(hist[0]["deleted"].as_i64(), Some(3));
@@ -8230,30 +8235,33 @@ mod jobs_nodes_drain_tests {
     #[test]
     fn an_older_drain_history_gains_its_trigger_columns() {
         let s = store();
-        s.record_drain(100, "/mnt/race", 95.0, 80.0, 3, 1, 0, 1 << 30, 0.0, 0)
+        s.record_drain(100, "/mnt/race", 95.0, 80.0, 3, 1, 0, 0, 1 << 30, 0.0, 0)
             .unwrap();
         s.conn
             .execute_batch(
                 "ALTER TABLE drain_history DROP COLUMN alloc_pct;
-                 ALTER TABLE drain_history DROP COLUMN deleted_bytes;",
+                 ALTER TABLE drain_history DROP COLUMN deleted_bytes;
+                 ALTER TABLE drain_history DROP COLUMN unfinished;",
             )
             .unwrap();
         s.ensure_drain_history_columns().unwrap();
         s.ensure_drain_history_columns().unwrap();
-        s.record_drain(200, "/mnt/race", 10.0, 9.0, 1, 0, 0, 0, 95.5, 4096)
+        s.record_drain(200, "/mnt/race", 10.0, 9.0, 1, 0, 0, 7, 0, 95.5, 4096)
             .unwrap();
         let hist = s.drain_history(10).unwrap();
         assert_eq!(hist[0]["alloc_pct"].as_f64(), Some(95.5));
         assert_eq!(hist[0]["deleted_bytes"].as_i64(), Some(4096));
         assert_eq!(hist[1]["alloc_pct"].as_f64(), Some(0.0), "an old row");
         assert_eq!(hist[1]["deleted_bytes"].as_i64(), Some(0));
+        assert_eq!(hist[0]["unfinished"].as_i64(), Some(7));
+        assert_eq!(hist[1]["unfinished"].as_i64(), Some(0));
     }
 
     #[test]
     fn the_drain_history_is_bounded_by_its_limit() {
         let s = store();
         for at in 0..5 {
-            s.record_drain(at, "/mnt/race", 90.0, 80.0, 1, 0, 0, 1, 0.0, 0)
+            s.record_drain(at, "/mnt/race", 90.0, 80.0, 1, 0, 0, 0, 1, 0.0, 0)
                 .unwrap();
         }
         assert_eq!(s.drain_history(2).unwrap().len(), 2);

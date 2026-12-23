@@ -8599,11 +8599,11 @@ function _rpHistHtml(rows) {
     if (!rows.length) return '<div class="rp2-disk" style="padding:8px 0">' + t("No drain on this volume yet.") + "</div>";
     return "<table><thead><tr><th>" + t("When") + "</th><th>" + t("Before") + "</th><th>"
         + t("After") + "</th><th>" + t("Freed") + "</th><th>" + t("Deleted") + "</th><th>"
-        + t("Graduated") + "</th><th>" + t("Stuck") + "</th></tr></thead><tbody>"
+        + t("Graduated") + "</th><th>" + t("Stuck") + "</th><th>" + t("Unfinished") + "</th></tr></thead><tbody>"
         + rows.map(d => "<tr><td>" + new Date((d.timestamp || 0) * 1000).toLocaleString() + "</td><td>"
             + (d.before_pct ?? 0) + "%</td><td>" + (d.after_pct ?? 0) + "%</td><td>"
             + formatBytes(d.freed || 0) + "</td><td>" + (d.deleted || 0) + "</td><td>"
-            + (d.graduated || 0) + "</td><td>" + (d.stuck || 0) + "</td></tr>").join("")
+            + (d.graduated || 0) + "</td><td>" + (d.stuck || 0) + "</td><td>" + (d.unfinished || 0) + "</td></tr>").join("")
         + "</tbody></table>";
 }
 // A graduation copies for minutes. Showing it only in the log means the panel
@@ -8749,13 +8749,16 @@ async function _rpVolDrain(btn, i) {
 function _rpDrainMsg(r) {
     if (!r || typeof r !== "object") return t("Nothing to do.");
     if (r.status === "no_volume") return t("That volume is gone.");
-    if (r.status === "no_drain_needed") return t("Nothing to do: below the start mark, or nothing that may leave.");
+    // Kept, and why: only sent when the volume is still over its low mark.
+    const kept = r.unfinished ? " " + t("({n} unfinished download(s) kept: the drain never removes them)", { n: r.unfinished }) : "";
+    const stuck = r.stuck ? " " + t("({n} stuck: still owes seeding time and has nowhere to go)", { n: r.stuck }) : "";
+    if (r.status === "no_drain_needed") return t("Nothing to do: below the start mark, or nothing that may leave.") + kept;
     const parts = [];
     if (r.deleted) parts.push(t("{n} deleted", { n: r.deleted }));
     if (r.graduated) parts.push(t("{n} graduated", { n: r.graduated }));
     if (!parts.length) return t("Nothing to do.");
     let s = parts.join(", ") + " &middot; " + formatBytes(r.freed_bytes || 0);
-    if (r.stuck) s += " " + t("({n} stuck: still owes seeding time and has nowhere to go)", { n: r.stuck });
+    s += stuck + kept;
     return s.replace("&middot;", "·");
 }
 function _rpToggleHist(i) {
@@ -10739,8 +10742,12 @@ async function _updateRaceBadge() {
         const prev = latest.get(d.volume);
         if (!prev || ts > (prev.timestamp || 0)) latest.set(d.volume, d);
     }
-    const jammed = [...latest.values()].filter(d => (d.stuck || 0) > 0);
-    const n = jammed.reduce((a, d) => a + (d.stuck || 0), 0);
+    // Unfinished downloads are counted apart: the drain only reports them when
+    // they hold the volume over its low mark, and nothing is misconfigured.
+    const jammed = [...latest.values()].filter(d => (d.stuck || 0) + (d.unfinished || 0) > 0);
+    const stuck = jammed.reduce((a, d) => a + (d.stuck || 0), 0);
+    const unfinished = jammed.reduce((a, d) => a + (d.unfinished || 0), 0);
+    const n = stuck + unfinished;
     let dot = el.querySelector(".tab-badge");
     if (!n) { if (dot) dot.remove(); return; }
     if (!dot) {
@@ -10751,7 +10758,7 @@ async function _updateRaceBadge() {
     dot.textContent = String(n);
     dot.className = "tab-badge red";
     dot.style.cursor = "pointer";
-    dot.title = t("{n} torrent(s) the drain can neither delete nor move: they still owe seeding time and their category has no graduate_to. Click for the drain history.", { n });
+    dot.title = [unfinished && t("{n} unfinished download(s) keep the volume over its low mark: the drain never removes them. Let them finish, remove some, or give the volume more room.", { n: unfinished }), stuck && t("{n} torrent(s) the drain can neither delete nor move: they still owe seeding time and their category has no graduate_to. Click for the drain history.", { n: stuck })].filter(Boolean).join(" ");
     // Straight to the evidence. The history carries a Stuck column already, but
     // it is folded shut by default, which is one fold too many for the thing
     // that explains why the disk is full.

@@ -14347,6 +14347,7 @@ async fn drain_now(
                 total.deleted += o.deleted;
                 total.graduated += o.graduated;
                 total.stuck += o.stuck;
+                total.unfinished += o.unfinished;
                 total.freed_bytes += o.freed_bytes;
                 touched.push(volume.id.clone());
             }
@@ -14377,6 +14378,7 @@ async fn drain_now(
         "deleted": total.deleted,
         "graduated": total.graduated,
         "stuck": total.stuck,
+        "unfinished": total.unfinished,
         "freed_bytes": total.freed_bytes,
     }))
     .into_response()
