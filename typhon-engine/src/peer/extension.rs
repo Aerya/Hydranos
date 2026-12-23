@@ -250,6 +250,25 @@ pub fn build_extension_handshake_with(
         );
     }
 
+    handshake_saying(m, listen_port, metadata_size, upload_only)
+}
+
+/// Our extension handshake on a private torrent: who we are and how many
+/// requests we take, and no extension at all. Every one of ours finds peers
+/// outside the tracker or hands out the torrent, which a private torrent
+/// allows neither of (BEP 27). libtorrent and Transmission send theirs there
+/// too, without `ut_pex` or `ut_metadata`; with none, a peer that saw our
+/// extension bit has to guess how much it may ask.
+pub fn build_private_handshake(listen_port: u16, upload_only: bool) -> Vec<u8> {
+    handshake_saying(BTreeMap::new(), listen_port, None, upload_only)
+}
+
+fn handshake_saying(
+    m: BTreeMap<Vec<u8>, Bencode>,
+    listen_port: u16,
+    metadata_size: Option<usize>,
+    upload_only: bool,
+) -> Vec<u8> {
     let mut root = BTreeMap::new();
     root.insert(b"m".to_vec(), Bencode::Dict(m));
     if let Some(size) = metadata_size {

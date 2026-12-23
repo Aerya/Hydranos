@@ -223,15 +223,22 @@ struct ServedDicts {
 }
 
 /// Our BEP 10 extension handshake payload, or `None` when we send none
-/// (extensions off, a private torrent per BEP 27, or no listen port).
+/// (extensions off, or no listen port). A private torrent's names no extension
+/// (BEP 27).
 fn our_ext_handshake(
     torrent: &TorrentState,
     lt_ext: bool,
     listen_port: u16,
     is_seeding: bool,
 ) -> Option<Vec<u8>> {
-    if !(lt_ext && torrent.meta.allows_peer_discovery() && listen_port != 0) {
+    if !lt_ext || listen_port == 0 {
         return None;
+    }
+    // BEP 21: a seed-only torrent that is not yet complete tells the swarm
+    // it will not fetch the rest.
+    let upload_only = torrent.is_seed_only() && !is_seeding;
+    if !torrent.meta.allows_peer_discovery() {
+        return Some(extension::build_private_handshake(listen_port, upload_only));
     }
     // Advertise the info dict size so peers know they can fetch it from us.
     let meta_size = if torrent.meta.info_dict_len > 0 {
@@ -239,10 +246,6 @@ fn our_ext_handshake(
     } else {
         None
     };
-    // BEP 21: a seed-only torrent that is not yet complete tells the swarm
-    // it will not fetch the rest. Public torrents only: private ones return
-    // above, so they never send a handshake at all.
-    let upload_only = torrent.is_seed_only() && !is_seeding;
     Some(extension::build_extension_handshake_with(
         listen_port,
         meta_size,
@@ -682,7 +685,8 @@ pub async fn run_noting_seed(
         return;
     }
 
-    // BEP 10 extension handshake (skip on private trackers — BEP 27).
+    // BEP 10 extension handshake. On a private torrent nothing is kept of what
+    // the peer offers, so no extended message ever goes out after it (BEP 27).
     let mut peer_ext =
         if let Some(payload) = our_ext_handshake(&torrent, lt_ext, listen_port, is_seeding) {
             let payload = Bytes::from(payload);
@@ -690,7 +694,7 @@ pub async fn run_noting_seed(
                 .send(Message::Extended { ext_id: 0, payload })
                 .await
                 .ok();
-            Some(PeerExt::new())
+            torrent.meta.allows_peer_discovery().then(PeerExt::new)
         } else {
             None
         };
@@ -1630,10 +1634,88 @@ mod metadata_serve_tests {
 
         let (private, _) = served("q.bin", true);
         private.seed_only.store(true, Ordering::Relaxed);
-        assert!(
-            our_ext_handshake(&private, true, 6881, false).is_none(),
-            "private torrents send no extension handshake"
+        let p = our_ext_handshake(&private, true, 6881, false).expect("sent there too");
+        assert!(has_upload_only(&p), "a private torrent says it as well");
+    }
+
+    /// ⭐ A private torrent tells its peers how much they may ask, and nothing
+    /// that finds peers or hands out the torrent: every key it sends is here.
+    #[test]
+    fn a_private_torrents_handshake_names_no_extension() {
+        let (private, _) = served("said.bin", true);
+        let p = our_ext_handshake(&private, true, 6881, true).expect("a handshake is sent");
+        let agent = crate::config::user_agent();
+        assert_eq!(
+            String::from_utf8(p).unwrap(),
+            format!("d1:mde1:pi6881e4:reqqi2000e1:v{}:{agent}e", agent.len())
         );
+        assert!(our_ext_handshake(&private, false, 6881, true).is_none());
+        assert!(our_ext_handshake(&private, true, 0, true).is_none());
+    }
+
+    /// Whatever a peer offers or asks on a private torrent, our handshake is
+    /// the only extended message it ever gets.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_private_session_sends_its_handshake_and_no_other_extended_message() {
+        let (private, _) = served("quiet.bin", true);
+        private
+            .status
+            .store(TorrentStatus::Downloading as u8, Ordering::Relaxed);
+        let framed = |s| {
+            Framed::new(
+                CryptoStream::plain(crate::peer::PeerTransport::Tcp(s)),
+                BtCodec::new(),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let session = tokio::spawn(async move {
+            let (s, addr) = listener.accept().await.unwrap();
+            let disk = Arc::new(DiskManager::new(4));
+            run(
+                framed(s),
+                addr,
+                private,
+                disk,
+                [7u8; 20],
+                [9u8; 20],
+                false,
+                true,
+                true,
+                None,
+                6881,
+                false,
+            )
+            .await;
+        });
+        let mut c = framed(tokio::net::TcpStream::connect(at).await.unwrap());
+        for (ext_id, payload) in [
+            (
+                0,
+                &b"d1:md12:ut_holepunchi4e11:ut_metadatai3e6:ut_pexi1eee"[..],
+            ),
+            (
+                extension::OUR_UT_METADATA_ID,
+                &b"d8:msg_typei0e5:piecei0ee"[..],
+            ),
+        ] {
+            c.send(Message::Extended {
+                ext_id,
+                payload: Bytes::from_static(payload),
+            })
+            .await
+            .unwrap();
+        }
+        let mut ids = Vec::new();
+        let end = tokio::time::Instant::now() + Duration::from_secs(2);
+        while let Ok(m) = tokio::time::timeout_at(end, c.next()).await {
+            if let Message::Extended { ext_id, .. } = m.expect("the session ended").unwrap() {
+                ids.push(ext_id);
+            }
+        }
+        assert_eq!(ids, [0], "our handshake, once, and nothing else");
+        drop(c);
+        let _ = tokio::time::timeout(Duration::from_secs(5), session).await;
     }
 
     #[test]
