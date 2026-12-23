@@ -31,8 +31,14 @@ const PAROLE_BAD_PIECES_BEFORE_CUT: u32 = 1;
 /// Requests kept waiting at any peer, however slow: half a MiB of blocks.
 const MAX_PIPELINE: usize = 32;
 /// Requests kept waiting at a peer that delivers fast enough to need them (see
-/// `Window`): 8 MiB of blocks, about 160 MB/s from a peer 50 ms away.
-const MAX_WINDOW: usize = 500;
+/// `Window`): 32 MiB of blocks, about 650 MB/s from a peer 50 ms away. Other
+/// clients say they take as many. Pieces under 1 MiB reach
+/// `MAX_STARTED_PIECES` first.
+const MAX_WINDOW: usize = 2000;
+/// The same on an engine whose download memory budget is under
+/// `WIDE_WINDOW_BUDGET`: 8 MiB of blocks, about 160 MB/s at 50 ms.
+const MAX_WINDOW_LOW_MEMORY: usize = 500;
+const WIDE_WINDOW_BUDGET: u64 = 2 << 30;
 /// How often `Window` looks at what the peer delivered.
 const WINDOW_EVERY: Duration = Duration::from_millis(500);
 
@@ -45,7 +51,9 @@ const WINDOW_EVERY: Duration = Duration::from_millis(500);
 /// limit. One that slows down falls back to the floor with its next block.
 ///
 /// `MAX_PIPELINE` until the peer says how many it takes (BEP 10 `reqq`): past
-/// that figure clients drop requests, and a dropped one is waited for.
+/// that figure clients drop requests, and a dropped one is waited for. A peer
+/// that never says stays there: were one asked for 250 to keep only 64, every
+/// piece it dropped blocks of would wait out `PIECE_STALL_TIMEOUT`.
 struct Window {
     size: usize,
     cap: usize,
@@ -94,11 +102,11 @@ impl Window {
 /// 120 s, not less: a piece's first block can wait behind a full pipeline of
 /// the previous one (32 blocks, 512 KiB), so a peer delivering 4.3 KiB/s still
 /// gets each piece's first block in time. A `Window` opened wide by a peer that
-/// then drops under 68 KiB/s (500 blocks in 120 s) loses it the pieces at the
-/// end of its queue: others may take them, or this peer again once caught up. Not more: it is well inside the
-/// 300 s idle timeout, so it bites before a silent peer would be dropped
-/// anyway, and it bounds what a stalled torrent can hold to two minutes of
-/// whatever its peers sent.
+/// then drops under 273 KiB/s (2000 blocks in 120 s) loses it the pieces at the
+/// end of its queue: others may take them, or this peer again once caught up.
+/// Not more: it is well inside the 300 s idle timeout, so it bites before a
+/// silent peer would be dropped anyway, and it bounds what a stalled torrent
+/// can hold to two minutes of whatever its peers sent.
 pub const PIECE_STALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How long a piece taken back from a session for a stall is not given to it
@@ -111,9 +119,9 @@ const STALL_COOLDOWN: Duration = Duration::from_secs(30);
 const ENDGAME_RECHECK: Duration = Duration::from_secs(10);
 
 /// Most pieces one session may hold started at once, however wide its `Window`:
-/// 32 pieces of 256 KiB already hold more blocks than the widest. A peer that
-/// answers requests with blocks that are refused (a slot freed without the
-/// piece advancing) stops here instead of reserving a whole torrent.
+/// a full one needs pieces of 1 MiB or more. A peer that answers requests with
+/// blocks that are refused (a slot freed without the piece advancing) stops
+/// here instead of reserving a whole torrent.
 const MAX_STARTED_PIECES: usize = 32;
 /// Share of the engine's download memory budget one session may reserve: a
 /// quarter, so that other peers and torrents keep making progress while this
@@ -397,6 +405,14 @@ impl DownloadState {
     /// The peer's extension handshake said how many requests it keeps.
     pub fn on_reqq(&mut self, reqq: u32) {
         self.window.accepts(reqq);
+    }
+
+    /// The widest any window may be on this engine (no budget: no limit).
+    fn widest_window(picker: &piece_picker::PiecePicker) -> usize {
+        match picker.mem_budget() {
+            Some(b) if b > 0 && b < WIDE_WINDOW_BUDGET => MAX_WINDOW_LOW_MEMORY,
+            _ => MAX_WINDOW,
+        }
     }
 
     /// How many requests may wait at this peer now.
@@ -709,7 +725,8 @@ impl DownloadState {
         let now = Instant::now();
         let source = self.addr.and_then(crate::peer::memory_source);
 
-        while self.inflight.len() < self.pipeline() {
+        let widest = Self::widest_window(&picker);
+        while self.inflight.len() < self.pipeline().min(widest) {
             // Drain queue first.
             if let Some(req) = self.pending_block_queue.pop_front() {
                 // Not ours to ask for any more: the block came in meanwhile
@@ -2268,6 +2285,47 @@ mod release_tests {
         assert_eq!(a.pipeline(), 10, "a peer that takes fewer gets fewer");
     }
 
+    /// A peer that delivers fast enough and takes them is asked for 2000
+    /// blocks at a time, 500 on an engine with little memory to download in.
+    #[test]
+    fn a_fast_peer_is_asked_for_2000_blocks_where_memory_allows() {
+        const GIB: u64 = 1 << 30;
+        for (budget, widest) in [
+            (None, 2000),
+            (Some(0), 2000),
+            (Some(4 * GIB), 2000),
+            (Some(2 * GIB), 2000),
+            (Some(GIB), 500),
+        ] {
+            let t = torrent(64, 4 << 20);
+            if let Some(budget) = budget {
+                let mem = Arc::new(crate::torrent::piece_picker::PieceMem::default());
+                mem.set_budget(budget);
+                t.picker.get().unwrap().lock().unwrap().attach_mem(mem);
+            }
+            let mut a = peer(&t);
+            a.on_reqq(2000);
+            a_second(&mut a, Instant::now(), 1_000_000);
+            assert_eq!(a.get_requests().len(), widest, "budget {budget:?}");
+        }
+    }
+
+    /// However wide its window, a peer that sends nothing of what it is asked
+    /// holds no more small pieces than before.
+    #[test]
+    fn a_wide_window_reserves_no_more_small_pieces() {
+        for piece in [BLOCK_SIZE, 4 * BLOCK_SIZE] {
+            let t = torrent(4096, piece);
+            let mut a = peer(&t);
+            a.on_reqq(u32::MAX);
+            a_second(&mut a, Instant::now(), 1_000_000);
+            a.get_requests();
+            assert_eq!(in_flight(&t).0, 32, "{piece} byte pieces, never sent");
+            let held = drain_with_refused_blocks(&mut a, &t);
+            assert_eq!(held, 32, "{piece} byte pieces, sent empty");
+        }
+    }
+
     /// A block that was not asked for, or that we had, earns nothing.
     #[test]
     fn a_block_we_did_not_need_does_not_widen_the_window() {
@@ -3087,21 +3145,21 @@ mod poison_tests {
         }
     }
 
-    /// ⭐ A lone peer fast enough to be asked for 500 blocks drops at once to
+    /// ⭐ A lone peer fast enough to be asked for 2000 blocks drops at once to
     /// three a second. It cannot answer them before the stall delay: pieces at
     /// the end of its queue are taken back while it still sends. The download
     /// must finish all the same, with next to nothing fetched twice.
     #[test]
     fn a_fast_peer_that_turns_slow_still_finishes() {
-        const PIECES: u32 = 16;
+        const PIECES: u32 = 48;
         const BLOCKS: u32 = PIECES * 64;
         let t = torrent_of(PIECES, 64 * BLOCK_SIZE);
         let picker = t.picker.get().unwrap();
         let mut a = peer(&t);
-        a.on_reqq(500);
-        a.window.size = 500;
+        a.on_reqq(2000);
+        a.window.size = 2000;
         let mut wire: VecDeque<_> = a.get_requests().into();
-        assert_eq!(wire.len(), 500);
+        assert_eq!(wire.len(), 2000);
 
         let step = Duration::from_millis(333);
         let (rt, block) = (rt(), vec![0x5A; BLOCK_SIZE as usize]);
