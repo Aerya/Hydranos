@@ -1213,6 +1213,9 @@ pub async fn run_noting_seed(
                                         torrent.policy(),
                                     ) {
                                         record_ext_handshake(&stats, &parsed);
+                                        if let Some(reqq) = parsed.reqq {
+                                            dl.on_reqq(reqq);
+                                        }
                                         if let Some(ext) = peer_ext.as_mut() {
                                             ext.ut_pex_id = parsed.ut_pex_id;
                                             ext.ut_metadata_id = parsed.ut_metadata_id;
@@ -2262,5 +2265,125 @@ mod stalled_write_tests {
             kept.is_empty(),
             "sessions still there after 15 min: {kept:?}"
         );
+    }
+}
+
+/// How many blocks a real session asks of a peer that is far away.
+#[cfg(test)]
+mod far_peer_tests {
+    use super::*;
+    use crate::torrent::meta::TorrentMeta;
+
+    const BLOCK: u32 = 16384;
+
+    /// A session downloading from a peer that holds everything, says it keeps
+    /// `reqq` requests, and answers what it was asked 50 ms later. The most
+    /// requests it had waiting at once, over a second and a half.
+    async fn most_waiting(reqq: Option<u32>) -> usize {
+        // Pieces of 64 MiB: none completes here, so no hash is asked for.
+        let meta = TorrentMeta {
+            info_hash: [7u8; 20],
+            name: "far".into(),
+            num_pieces: 2,
+            piece_length: 64 << 20,
+            total_size: 128 << 20,
+            files: Vec::new(),
+            trackers: Vec::new(),
+            url_list: Vec::new(),
+            private: true,
+            multi_file: false,
+            info_dict_len: 0,
+            v2: false,
+            renames: Default::default(),
+        };
+        let t = Arc::new(TorrentState::new(meta, std::env::temp_dir(), false));
+        t.status
+            .store(TorrentStatus::Downloading as u8, Ordering::Relaxed);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let framed = |s| {
+            Framed::new(
+                CryptoStream::plain(crate::peer::PeerTransport::Tcp(s)),
+                BtCodec::new(),
+            )
+        };
+        let session = tokio::spawn(async move {
+            let (s, addr) = listener.accept().await.unwrap();
+            let disk = Arc::new(DiskManager::new(4));
+            run(
+                framed(s),
+                addr,
+                t,
+                disk,
+                [7u8; 20],
+                [9u8; 20],
+                false,
+                true,
+                true,
+                None,
+                0,
+                false,
+            )
+            .await;
+        });
+        let mut c = framed(tokio::net::TcpStream::connect(at).await.unwrap());
+        c.send(Message::Bitfield {
+            data: vec![0b1100_0000].into(),
+        })
+        .await
+        .unwrap();
+        if let Some(n) = reqq {
+            c.send(Message::Extended {
+                ext_id: 0,
+                payload: format!("d1:mde4:reqqi{n}ee").into_bytes().into(),
+            })
+            .await
+            .unwrap();
+        }
+        c.send(Message::Unchoke).await.unwrap();
+        let end = tokio::time::Instant::now() + Duration::from_millis(1500);
+        let mut most = 0;
+        while tokio::time::Instant::now() < end {
+            let mut asked = Vec::new();
+            let answer_at = tokio::time::Instant::now() + Duration::from_millis(50);
+            while let Ok(m) = tokio::time::timeout_at(answer_at, c.next()).await {
+                if let Message::Request {
+                    index,
+                    begin,
+                    length,
+                } = m.expect("the session ended").unwrap()
+                {
+                    assert_eq!(length, BLOCK);
+                    asked.push((index, begin));
+                }
+            }
+            most = most.max(asked.len());
+            for (index, begin) in asked {
+                c.feed(Message::Piece {
+                    index,
+                    begin,
+                    data: vec![0u8; BLOCK as usize].into(),
+                })
+                .await
+                .unwrap();
+            }
+            c.flush().await.unwrap();
+        }
+        drop(c);
+        let _ = tokio::time::timeout(Duration::from_secs(5), session).await;
+        most
+    }
+
+    /// ⭐ 32 requests at a time held a peer 50 ms away to 10 MB/s, whatever its
+    /// line. One that keeps up is asked for as many as it says it takes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_far_peer_that_keeps_up_is_asked_for_all_it_takes() {
+        assert_eq!(most_waiting(Some(120)).await, 120);
+    }
+
+    /// A peer that says nothing may drop what it did not expect.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_that_does_not_say_is_asked_as_before() {
+        assert_eq!(most_waiting(None).await, 32);
     }
 }

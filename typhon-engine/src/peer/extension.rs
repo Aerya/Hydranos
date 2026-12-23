@@ -285,6 +285,8 @@ pub struct ExtHandshake {
     /// BEP 21: the peer is a partial seed that will not download the rest.
     /// Only a non-zero integer counts; anything else is "no".
     pub upload_only: bool,
+    /// How many requests they keep waiting (`reqq`); more are dropped.
+    pub reqq: Option<u32>,
 }
 
 /// Parse a peer's extension handshake. Absent or zero ids mean "not offered":
@@ -327,6 +329,11 @@ pub fn parse_extension_handshake_full(payload: &[u8], policy: &PeerPolicy) -> Op
             .dict_get(b"upload_only")
             .and_then(|v| v.as_int())
             .is_some_and(|n| n != 0),
+        reqq: bv
+            .dict_get(b"reqq")
+            .and_then(|v| v.as_int())
+            .filter(|n| *n > 0)
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
     })
 }
 
@@ -1123,6 +1130,24 @@ mod protocol_tests {
                 .metadata_size,
             None
         );
+    }
+
+    /// How many requests a peer keeps, as it says it: a figure that means
+    /// nothing is no figure.
+    #[test]
+    fn bep10_reqq_is_read_when_it_makes_sense() {
+        let on = PeerPolicy::default();
+        let read = |reqq: &str| {
+            let hs = format!("d1:mde4:reqq{reqq}e");
+            parse_extension_handshake_full(hs.as_bytes(), &on)
+                .unwrap()
+                .reqq
+        };
+        assert_eq!(read("i250e"), Some(250));
+        assert_eq!(read("i0e"), None);
+        assert_eq!(read("i-5e"), None);
+        assert_eq!(read("3:250"), None);
+        assert_eq!(read("i9223372036854775807e"), Some(u32::MAX));
     }
 
     /// BEP 10: an id of zero means the peer is withdrawing an extension it

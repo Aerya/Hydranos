@@ -28,7 +28,61 @@ const BAD_PIECES_BEFORE_CUT: u32 = 2;
 /// chance, so a failure by that peer alone is proof and the bad luck of a
 /// flipped bit is already allowed for. One strike.
 const PAROLE_BAD_PIECES_BEFORE_CUT: u32 = 1;
-const MAX_PIPELINE: usize = 32; // max in-flight requests (was 16; bumped — MAX_PIPELINE=32 doubles the in-flight window without overwhelming the picker mutex on multi-peer scenarios)
+/// Requests kept waiting at any peer, however slow: half a MiB of blocks.
+const MAX_PIPELINE: usize = 32;
+/// Requests kept waiting at a peer that delivers fast enough to need them (see
+/// `Window`): 8 MiB of blocks, about 160 MB/s from a peer 50 ms away.
+const MAX_WINDOW: usize = 500;
+/// How often `Window` looks at what the peer delivered.
+const WINDOW_EVERY: Duration = Duration::from_millis(500);
+
+/// How many requests may wait at this peer.
+///
+/// A peer sends at most what it was asked for: with 32 blocks asked at a time,
+/// one 50 ms away could never deliver more than 10 MB/s, whatever its line. So
+/// a peer is owed as many requests as it delivered blocks in a second: more
+/// than a round trip's worth, hence growing, until its line or `cap` is the
+/// limit. One that slows down falls back to the floor with its next block.
+///
+/// `MAX_PIPELINE` until the peer says how many it takes (BEP 10 `reqq`): past
+/// that figure clients drop requests, and a dropped one is waited for.
+struct Window {
+    size: usize,
+    cap: usize,
+    since: Option<Instant>,
+    blocks: u32,
+}
+
+impl Window {
+    fn new() -> Self {
+        Self {
+            size: MAX_PIPELINE,
+            cap: MAX_PIPELINE,
+            since: None,
+            blocks: 0,
+        }
+    }
+
+    /// The peer said how many requests it keeps.
+    fn accepts(&mut self, reqq: u32) {
+        self.cap = (reqq as usize).clamp(1, MAX_WINDOW);
+        self.size = self.size.min(self.cap).max(MAX_PIPELINE.min(self.cap));
+    }
+
+    /// The peer delivered a block we did not have.
+    fn delivered(&mut self, now: Instant) {
+        let since = *self.since.get_or_insert(now);
+        self.blocks += 1;
+        let took = now.saturating_duration_since(since);
+        if took < WINDOW_EVERY {
+            return;
+        }
+        let a_second = (f64::from(self.blocks) / took.as_secs_f64()) as usize;
+        self.size = a_second.clamp(MAX_PIPELINE.min(self.cap), self.cap);
+        self.since = Some(now);
+        self.blocks = 0;
+    }
+}
 /// How long a peer may hold a piece without sending a block of it before the
 /// piece is given back, blocks and all.
 ///
@@ -39,7 +93,8 @@ const MAX_PIPELINE: usize = 32; // max in-flight requests (was 16; bumped — MA
 ///
 /// 120 s, not less: a piece's first block can wait behind a full pipeline of
 /// the previous one (32 blocks, 512 KiB), so a peer delivering 4.3 KiB/s still
-/// gets each piece's first block in time. Not more: it is well inside the
+/// gets each piece's first block in time. A wider `Window` holds about a second
+/// of what the peer was delivering. Not more: it is well inside the
 /// 300 s idle timeout, so it bites before a silent peer would be dropped
 /// anyway, and it bounds what a stalled torrent can hold to two minutes of
 /// whatever its peers sent.
@@ -54,12 +109,11 @@ const STALL_COOLDOWN: Duration = Duration::from_secs(30);
 /// those fetching it crawl: how often "nothing to ask" is looked at again then.
 const ENDGAME_RECHECK: Duration = Duration::from_secs(10);
 
-/// Most pieces one session may hold started at once. An honest peer needs
-/// about `MAX_PIPELINE` blocks in flight, so even single-block pieces fit; a
-/// peer that answers requests with blocks that are refused (a slot freed
-/// without the piece advancing) stops here instead of reserving a whole
-/// torrent.
-const MAX_STARTED_PIECES: usize = MAX_PIPELINE;
+/// Most pieces one session may hold started at once, however wide its `Window`:
+/// 32 pieces of 256 KiB already hold more blocks than the widest. A peer that
+/// answers requests with blocks that are refused (a slot freed without the
+/// piece advancing) stops here instead of reserving a whole torrent.
+const MAX_STARTED_PIECES: usize = 32;
 /// Share of the engine's download memory budget one session may reserve: a
 /// quarter, so that other peers and torrents keep making progress while this
 /// one holds its pieces. One piece is always allowed, however large.
@@ -95,11 +149,17 @@ pub struct DownloadState {
     /// FIFO of blocks already picked from the picker (via start_piece) but not
     /// yet emitted on the wire. Emptied by get_requests as pipeline budget
     /// allows. Required because start_piece returns ALL blocks of a piece at
-    /// once (typically ~128 for 2MB pieces) but MAX_PIPELINE caps how many we
+    /// once (typically ~128 for 2MB pieces) but `window` caps how many we
     /// can have in flight. Previously the remainder was silently discarded —
     /// pieces never completed on large torrents (only tiny ones with <16
     /// blocks fit in one pipeline).
     pending_block_queue: VecDeque<(u32, u32, u32)>,
+    /// How many requests `inflight` may hold.
+    window: Window,
+    /// The last piece started was already being fetched by another peer
+    /// (endgame): every block asked ahead may come twice, so no more than
+    /// `MAX_PIPELINE` are.
+    shared: bool,
     /// Pieces this peer has reserved on the shared picker. Each is given back
     /// when the peer chokes us before sending any of it, rejects a request for
     /// it, sends none of it for `PIECE_STALL_TIMEOUT`, or disconnects -- a
@@ -152,6 +212,8 @@ impl DownloadState {
             owner: piece_picker::new_owner(),
             inflight: VecDeque::new(),
             pending_block_queue: VecDeque::new(),
+            window: Window::new(),
+            shared: false,
             started: HashMap::new(),
             held_back: false,
             bad_pieces: 0,
@@ -329,6 +391,20 @@ impl DownloadState {
         stats
             .requests_in_flight
             .store(self.inflight.len() as u32, Ordering::Relaxed);
+    }
+
+    /// The peer's extension handshake said how many requests it keeps.
+    pub fn on_reqq(&mut self, reqq: u32) {
+        self.window.accepts(reqq);
+    }
+
+    /// How many requests may wait at this peer now.
+    fn pipeline(&self) -> usize {
+        if self.shared {
+            self.window.size.min(MAX_PIPELINE)
+        } else {
+            self.window.size
+        }
     }
 
     pub fn on_unchoke(&mut self) {
@@ -573,7 +649,7 @@ impl DownloadState {
     /// on the wire), then picks a new piece when the queue runs dry. A piece's
     /// blocks all go into the queue in order, so we always finish requesting
     /// one piece before starting another. This matters for torrents where
-    /// num_blocks_per_piece > MAX_PIPELINE (typical: 128 blocks for 2MB
+    /// num_blocks_per_piece > the pipeline (typical: 128 blocks for 2MB
     /// piece) — otherwise only the first 16 blocks were ever requested and
     /// pieces never completed.
     pub fn get_requests(&mut self) -> Vec<(u32, u32, u32)> {
@@ -632,7 +708,7 @@ impl DownloadState {
         let now = Instant::now();
         let source = self.addr.and_then(crate::peer::memory_source);
 
-        while self.inflight.len() < MAX_PIPELINE {
+        while self.inflight.len() < self.pipeline() {
             // Drain queue first.
             if let Some(req) = self.pending_block_queue.pop_front() {
                 // Not ours to ask for any more: the block came in meanwhile
@@ -708,6 +784,7 @@ impl DownloadState {
             // already in flight (endgame) costs nothing more.
             // The check and the reservation are one step: other torrents start
             // pieces on the same budget under their own locks.
+            let shared = picker.is_pending(piece);
             let Some(piece_requests) =
                 picker.start_piece_from(piece, piece_size, BLOCK_SIZE, self.owner, source)
             else {
@@ -715,6 +792,7 @@ impl DownloadState {
                 self.refused_pick = Some((picker.epoch(), piece_size));
                 break;
             };
+            self.shared = shared;
             self.pending_block_queue.extend(piece_requests);
             self.started.insert(piece, Started { since: now, got: 0 });
         }
@@ -773,8 +851,10 @@ impl DownloadState {
         // keep pieces (and their share of the engine's download memory)
         // reserved for as long as it likes.
         if matches!(outcome, Block::Stored | Block::Complete) {
+            let now = Instant::now();
+            self.window.delivered(now);
             if let Some(s) = self.started.get_mut(&index) {
-                s.since = Instant::now();
+                s.since = now;
                 s.got += 1;
             }
         }
@@ -2147,6 +2227,76 @@ mod release_tests {
 
     fn block() -> Vec<u8> {
         vec![0xA5; BLOCK_SIZE as usize]
+    }
+
+    /// Have the peer deliver `blocks` over a second, ending at `at`.
+    fn a_second(dl: &mut DownloadState, at: Instant, blocks: u32) {
+        dl.window.since = Some(at - Duration::from_secs(1));
+        dl.window.blocks = blocks - 1;
+        dl.window.delivered(at);
+    }
+
+    /// The window follows what the peer delivers, between the floor and what
+    /// the peer said it takes, and comes back down with it.
+    #[test]
+    fn the_window_follows_the_peer_both_ways() {
+        let t = torrent(64, 4 << 20);
+        let mut a = peer(&t);
+        let now = Instant::now();
+        a_second(&mut a, now, 5000);
+        assert_eq!(a.pipeline(), MAX_PIPELINE, "it never said it takes more");
+
+        a.on_reqq(250);
+        assert_eq!(a.pipeline(), MAX_PIPELINE, "nor has it shown it needs more");
+        a_second(&mut a, now, 100);
+        assert_eq!(a.pipeline(), 100);
+        assert_eq!(a.get_requests().len(), 100);
+        a_second(&mut a, now, 5000);
+        assert_eq!(a.pipeline(), 250, "no more than it takes");
+        a_second(&mut a, now, 5);
+        assert_eq!(a.pipeline(), MAX_PIPELINE, "it slowed down");
+        assert!(
+            a.get_requests().is_empty(),
+            "nothing more until it catches up"
+        );
+
+        a.on_reqq(u32::MAX);
+        a_second(&mut a, now, 1_000_000);
+        assert_eq!(a.pipeline(), MAX_WINDOW, "our own ceiling");
+        a.on_reqq(10);
+        assert_eq!(a.pipeline(), 10, "a peer that takes fewer gets fewer");
+    }
+
+    /// A block that was not asked for, or that we had, earns nothing.
+    #[test]
+    fn a_block_we_did_not_need_does_not_widen_the_window() {
+        let t = torrent(64, 4 << 20);
+        let mut a = peer(&t);
+        a.on_reqq(500);
+        let p = a.get_requests()[0].0;
+        rt().block_on(a.on_piece(p, 0, &block()));
+        assert_eq!(a.window.blocks, 1);
+        rt().block_on(a.on_piece(p, 0, &block()));
+        rt().block_on(a.on_piece((p + 1) % 64, 0, &block()));
+        assert_eq!(a.window.blocks, 1);
+    }
+
+    /// In the endgame every block asked ahead may come twice: a fast peer
+    /// joining a piece others are fetching is asked no more than before.
+    #[test]
+    fn a_shared_piece_is_not_asked_far_ahead() {
+        let t = torrent(1, 8 << 20);
+        let mut a = peer(&t);
+        a.on_reqq(500);
+        a_second(&mut a, Instant::now(), 5000);
+        assert_eq!(a.get_requests().len(), 500, "its own piece");
+
+        let mut b = peer(&t);
+        b.on_reqq(500);
+        a_second(&mut b, Instant::now(), 5000);
+        let asked = b.get_requests().len();
+        assert!(asked > 0, "it does join");
+        assert_eq!(asked, MAX_PIPELINE);
     }
 
     /// ⭐ A choke gives back the pieces this peer sent nothing of, keeps the
