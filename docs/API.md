@@ -281,6 +281,8 @@ A **quota** is for a volume shared with other data (a seedbox slot): with one, t
 
 **TRIM after drain** (off by default, per volume): once a drain pass has deleted torrents and the disk gave space back, the volume is trimmed (`FITRIM`, Linux) on a thread of its own. Each volume in `GET /api/drain/status` carries `trim_after_drain` and `last_trim`: `null`, or `{"at","secs","bytes"}` (`bytes` is the filesystem's own count: XFS reports the whole range it walked, not what it discarded), or `{"at","secs","error"}` when it was refused. A refusal (no `CAP_SYS_ADMIN`; ZFS, network or FUSE filesystems, hard disks; Windows, which trims on delete itself) is logged once and turns the trim off for that volume until it is switched on again or the daemon restarts. Like the quota, setting it alone does not turn the watermarks into an override. Each volume also carries `trim_blocked`, what forbids a TRIM before one is tried: `"no_cap"` (the daemon has no `CAP_SYS_ADMIN`, a Docker container without `cap_add: [SYS_ADMIN]`), `"unsupported"` (no `FITRIM` on this system), or `null` when nothing the daemon can see stands in the way; the filesystem may still refuse, which only an attempt shows.
 
+The drain and the transit sweep only take **finished** torrents: a download that does not hold all its data yet, or that is being checked, is neither deleted nor graduated, whatever it owes. If unfinished downloads keep a volume over its low watermark, the drain counts them as `stuck` and the log says so once while it lasts.
+
 See [Race Drain, Graduation and Seed Obligations](https://github.com/Kheopsian/Hydranos/wiki/Race-Drain-and-Graduation).
 
 ## Nodes

@@ -240,6 +240,18 @@ pub(crate) fn holds_everything(t: &typhon_engine::torrent::meta::TorrentState) -
     }
 }
 
+/// Whether an automatic clean-up may take this torrent: it holds everything,
+/// and no check is under way that may yet say otherwise. A download that is not
+/// finished is never removed, nor moved, by a clean-up.
+///
+/// Unlike the share limits, which act on seeds, a finished torrent in error or
+/// stopped by the operator counts: the space is what is wanted back.
+fn finished(t: &typhon_engine::torrent::meta::TorrentState) -> bool {
+    t.status.load(Ordering::Relaxed) != TorrentStatus::Checking as u8
+        && !t.rechecking.load(Ordering::SeqCst)
+        && holds_everything(t)
+}
+
 /// Is this running torrent slow enough to stop counting? Notes it in `next`
 /// while it is under the threshold, keeping the time it went under.
 fn slow_long_enough(
@@ -1233,7 +1245,8 @@ const SEED_SYNC_YIELD: Duration = Duration::from_millis(250);
 /// has already met. The library is not transit; nothing graduates into it.
 ///
 /// No pressure condition: the obligation is a property of the torrent, so the
-/// moment it is paid the torrent has no reason to hold the space.
+/// moment it is paid the torrent has no reason to hold the space. A torrent that
+/// is not `finished` stays, whatever it owes.
 pub fn spawn_transit_sweep(
     state: crate::api::AppState,
     manager: Arc<TorrentManager>,
@@ -1254,6 +1267,9 @@ pub fn spawn_transit_sweep(
                 let now = typhon_engine::torrent::meta::now_secs();
                 let mut removed = 0usize;
                 for t in manager.all() {
+                    if !finished(&t) {
+                        continue;
+                    }
                     let hash = typhon_engine::torrent::hex_encode(&t.info_hash);
                     if !targets.contains(&crate::api::category_of_hash(&state, &hash, &engine_id)) {
                         continue;
@@ -1310,6 +1326,10 @@ pub struct DrainOutcome {
     pub graduated: usize,
     pub stuck: usize,
     pub freed_bytes: u64,
+    /// Among `stuck`, the unfinished downloads, when the pass left the volume
+    /// over its low watermark. For the worker's log.
+    #[serde(skip)]
+    pub unfinished: usize,
 }
 
 /// Free space on the race volumes by removing what has earned its keep.
@@ -1342,6 +1362,7 @@ pub fn spawn_race_drain(
         Duration::from_secs(300)
     };
     tokio::spawn(async move {
+        let mut said = std::collections::HashSet::new();
         if !crate::shutdown::sleep(Duration::from_secs(10)).await {
             return;
         }
@@ -1364,22 +1385,50 @@ pub fn spawn_race_drain(
             // A stat per torrent, then removals: blocking work, off the
             // async workers.
             let (state, manager, engine_id) = (state.clone(), manager.clone(), engine_id.clone());
-            let _ = tokio::task::spawn_blocking(move || {
-                for volume in crate::volumes::discover(&state, &manager, &cfg.race_drain) {
-                    if !volume.policy.enabled {
-                        continue;
-                    }
-                    // ALLOCATION, not occupancy: the add is refused on what is
-                    // promised, so the drain must start on what is promised too.
-                    if volume.alloc_pct() < volume.policy.high as f64 {
-                        continue;
-                    }
-                    drain_once(&state, &manager, &volume, &cfg, &engine_id);
-                }
+            let mut book = std::mem::take(&mut said);
+            said = tokio::task::spawn_blocking(move || {
+                drain_pass(&state, &manager, &cfg, &engine_id, &mut book);
+                book
             })
-            .await;
+            .await
+            .unwrap_or_default();
         }
     });
+}
+
+/// One tick of the race drain: every volume over its own high watermark.
+///
+/// `said` holds the volumes already reported as held by unfinished downloads:
+/// that lasts as long as the downloads do, so it is said once, and again only
+/// after a pass that no longer found it.
+fn drain_pass(
+    state: &crate::api::AppState,
+    manager: &Arc<TorrentManager>,
+    cfg: &crate::config::Config,
+    engine_id: &str,
+    said: &mut std::collections::HashSet<String>,
+) {
+    for volume in crate::volumes::discover(state, manager, &cfg.race_drain) {
+        // ALLOCATION, not occupancy: the add is refused on what is
+        // promised, so the drain must start on what is promised too.
+        if !volume.policy.enabled || volume.alloc_pct() < volume.policy.high as f64 {
+            said.remove(&volume.id);
+            continue;
+        }
+        let out = drain_once(state, manager, &volume, cfg, engine_id);
+        if out.unfinished == 0 {
+            said.remove(&volume.id);
+        } else if said.insert(volume.id.clone()) {
+            tracing::warn!(
+                engine = %engine_id,
+                volume = %volume.id,
+                unfinished = out.unfinished,
+                "race drain: the volume stays over its low watermark because of downloads that are \
+                 not finished, which the drain never removes nor moves; let them finish, remove \
+                 some by hand, or give the volume more room (said once while it lasts)"
+            );
+        }
+    }
 }
 
 /// Whether this torrent has served the seeding time of EVERY declared tracker
@@ -1449,6 +1498,8 @@ enum Why {
     /// mounted: removing it frees nothing here, and loses it for when they
     /// are back.
     OutOfReach(String),
+    /// Not `finished`: a clean-up never takes a download under way.
+    Unfinished,
     NoTarget,
     PointsHere(String),
     DestTaken(String),
@@ -1471,6 +1522,7 @@ enum Why {
 /// can still be six hours old.
 ///
 ///   files not there    -> neither, whatever is owed (`Why::OutOfReach`)
+///   not finished       -> neither, whatever is owed (`Why::Unfinished`)
 ///   obligation met     -> delete, the ratio is earned
 ///   obligation not met -> graduate, it has to keep seeding elsewhere
 ///
@@ -1490,6 +1542,9 @@ fn fate_of(
     if torrent.files_out_of_reach() {
         let category = crate::api::category_of_hash(state, hash, engine_id);
         return (Fate::Stuck(Why::OutOfReach(category)), host);
+    }
+    if !finished(torrent) {
+        return (Fate::Stuck(Why::Unfinished), host);
     }
     if met {
         return (Fate::Delete, host);
@@ -1647,6 +1702,7 @@ pub fn drain_once(
     let mut deleted_bytes = 0u64;
     let mut graduated = 0usize;
     let mut stuck = 0usize;
+    let mut unfinished = 0usize;
     // Categories whose `graduate_to` lands back on this same engine, with a
     // count each. A silent `stuck += 1` here is how 142 torrents piled up over
     // ten hours on 2026-09-16 with nothing in the log to explain it.
@@ -1705,10 +1761,16 @@ pub fn drain_once(
     let wanted = wanted - elsewhere;
     // A graduation that has just failed may well fail again: the space it would
     // give back, queued again or still to be, is not what a deletion counts on.
+    // Nor is that of a torrent that is not finished: its copy may be refused.
     let retried: f64 = leaving
         .counted
         .iter()
-        .filter(|(h, _)| failed.contains(h))
+        .filter(|(h, _)| {
+            failed.contains(h)
+                || crate::store::hex20(h)
+                    .and_then(|ih| manager.get(&ih))
+                    .is_some_and(|t| !finished(&t))
+        })
         .map(|(_, bytes)| *bytes as f64)
         .sum();
     let certain: f64 = planned
@@ -1732,7 +1794,7 @@ pub fn drain_once(
         tracing::warn!(
             volume = %volume.id,
             "race drain: nothing is deleted, the low watermark is only in reach if graduations \
-             that have just failed succeed; see their jobs"
+             that have just failed, or of torrents that are not finished, succeed; see their jobs"
         );
     }
     if unreachable {
@@ -1768,6 +1830,7 @@ pub fn drain_once(
                 stuck += 1;
                 match why {
                     Why::OutOfReach(cat) => *stuck_out_of_reach.entry(cat).or_insert(0usize) += 1,
+                    Why::Unfinished => unfinished += 1,
                     // Nowhere to put it and no right to delete it. Said out
                     // loud, with the category, because a silent counter here
                     // is exactly how this drain spent a day doing nothing.
@@ -1947,6 +2010,7 @@ pub fn drain_once(
             deleted,
             graduated,
             stuck,
+            unfinished,
             "race drain could not free enough"
         );
     }
@@ -1998,6 +2062,7 @@ pub fn drain_once(
         graduated,
         stuck,
         freed_bytes: freed,
+        unfinished: if to_free > 0.0 { unfinished } else { 0 },
     }
 }
 
@@ -3573,6 +3638,199 @@ mod decision_tests {
         let out = drain_once(&s.state, &mgr, &v, &s.cfg(), "race");
         assert_eq!((out.deleted, out.graduated), (0, 0), "while it runs");
         assert!(paid.exists());
+    }
+
+    /// Give a torrent of `put` a picker that lacks its only piece.
+    fn missing_a_piece(t: &TorrentState) {
+        let p = typhon_engine::torrent::piece_picker::PiecePicker::new(t.meta.num_pieces());
+        assert!(t.picker.set(Arc::new(std::sync::Mutex::new(p))).is_ok());
+    }
+
+    /// ⭐ The drain takes finished torrents only: a download that owes nobody
+    /// anything stays with its files, and the finished one beside it goes.
+    #[test]
+    fn the_drain_spares_an_unfinished_download_and_takes_a_finished_one() {
+        for (tag, tracker) in [("fin-drain-none", ""), ("fin-drain-zero", TRACKER)] {
+            let s = st(
+                tag,
+                "\n[announce_min_seed_hours]\n\"tracker.example\" = \"0\"\n",
+            );
+            let mgr = engine_manager(&s, "race");
+            let (h, t, f) = put(&s, "race", "ufa", "", tracker, 0);
+            t.status
+                .store(TorrentStatus::Downloading as u8, Ordering::Relaxed);
+            // 10 000 to free, a torrent is 16 384.
+            let v = volume_on(&s, NO_SUCH_MOUNT, 100_000, 90_000, 80);
+            let out = drain_once(&s.state, &mgr, &v, &s.cfg(), "race");
+            assert_eq!((out.deleted, out.graduated, out.stuck), (0, 0, 1), "{tag}");
+            assert!(in_store(&s, &h) && f.exists(), "{tag}");
+
+            let (done, _, done_file) = put(&s, "race", "ufb", "", tracker, 0);
+            let out = drain_once(&s.state, &mgr, &v, &s.cfg(), "race");
+            assert_eq!((out.deleted, out.graduated), (1, 0), "{tag}");
+            assert!(!in_store(&s, &done) && !done_file.exists(), "{tag}");
+            assert!(in_store(&s, &h) && f.exists(), "{tag}");
+        }
+    }
+
+    /// What counts as finished, state by state: every byte held, and no check
+    /// under way that may say otherwise.
+    #[test]
+    fn the_drain_tells_a_finished_torrent_in_every_state() {
+        use TorrentStatus::*;
+        // (status, a piece is missing, a check is under way, it goes)
+        for (i, (status, missing, checking, goes)) in [
+            (Seeding, false, false, true),
+            (Stopped, false, false, true),
+            (Error, false, false, true),
+            (Stopped, true, false, false),
+            (Error, true, false, false),
+            (Downloading, true, false, false),
+            (Checking, false, true, false),
+            (Stopped, false, true, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let s = st(
+                &format!("fin-drain-state-{i}"),
+                "\n[announce_min_seed_hours]\n\"tracker.example\" = \"0\"\n",
+            );
+            let mgr = engine_manager(&s, "race");
+            let (h, t, f) = put(&s, "race", "ufc", "", TRACKER, 0);
+            if missing {
+                missing_a_piece(&t);
+            }
+            t.status.store(status as u8, Ordering::Relaxed);
+            t.is_paused
+                .store(status as u8 == Stopped as u8, Ordering::Relaxed);
+            t.rechecking.store(checking, Ordering::SeqCst);
+            let v = volume_on(&s, NO_SUCH_MOUNT, 100_000, 90_000, 80);
+            let out = drain_once(&s.state, &mgr, &v, &s.cfg(), "race");
+            assert_eq!(out.deleted == 1, goes, "case {i}");
+            assert_eq!(out.stuck == 0, goes, "case {i}");
+            assert_eq!(f.exists() && in_store(&s, &h), !goes, "case {i}");
+        }
+    }
+
+    /// An unfinished download is not graduated either: the copy of one that
+    /// runs is refused, and one that is stopped is not the drain's to move.
+    #[test]
+    fn the_drain_does_not_graduate_an_unfinished_download() {
+        let s = graduation_state("fin-drain-grad", "72", "hoard");
+        let mgr = engine_manager(&s, "race");
+        let (h, t, f) = put(&s, "race", "ufd", "ssd", TRACKER, 0);
+        t.status
+            .store(TorrentStatus::Downloading as u8, Ordering::Relaxed);
+        let v = volume_on(&s, NO_SUCH_MOUNT, 100_000, 90_000, 80);
+        let out = drain_once(&s.state, &mgr, &v, &s.cfg(), "race");
+        assert_eq!((out.deleted, out.graduated, out.stuck), (0, 0, 1));
+        assert!(!s.store.read().unwrap().job_pending_for("graduate", &h));
+        assert!(f.exists());
+    }
+
+    /// ⭐ The size of an unfinished download is not space to come: when the
+    /// target needs it, nothing is deleted on the strength of it. The same
+    /// goes for one whose graduation is already queued.
+    #[test]
+    fn an_unfinished_download_is_not_counted_on_to_delete() {
+        for queued in [false, true] {
+            let s = graduation_state(&format!("fin-drain-count-{queued}"), "1", "hoard");
+            let mgr = engine_manager(&s, "race");
+            let (h, t, _) = put(&s, "race", "ufe", "ssd", TRACKER, 7200);
+            t.status
+                .store(TorrentStatus::Downloading as u8, Ordering::Relaxed);
+            if queued {
+                let params = serde_json::json!({"from_engine": "race"}).to_string();
+                let store = s.store.lock().unwrap();
+                store
+                    .create_job("graduate", &h, &params, SIZE as i64)
+                    .unwrap();
+            }
+            let (_, _, paid) = put(&s, "race", "uff", "ssd", TRACKER, 7200);
+            // 20 000 to free: both of them.
+            let v = volume_on(&s, NO_SUCH_MOUNT, 100_000, 100_000, 80);
+            let out = drain_once(&s.state, &mgr, &v, &s.cfg(), "race");
+            assert_eq!((out.deleted, out.graduated), (0, 0), "queued {queued}");
+            assert!(paid.exists(), "queued {queued}");
+        }
+    }
+
+    /// A volume that only unfinished downloads keep over its mark is said once,
+    /// not at every pass, and again when it comes back after having cleared.
+    #[test]
+    fn a_volume_held_by_unfinished_downloads_is_said_once_while_it_lasts() {
+        let (s, mgr, _, _, mount) = race_drain_setup("fin-drain-said", "", SIZE, 100);
+        let t = mgr.all().remove(0);
+        t.status
+            .store(TorrentStatus::Downloading as u8, Ordering::Relaxed);
+        let log = capture();
+        let mut said = HashSet::new();
+        let mut pass = || {
+            drain_pass(&s.state, &mgr, &s.cfg(), "race", &mut said);
+            lines(&log, "downloads that are not finished")
+        };
+        assert_eq!(pass().len(), 1);
+        let again = pass();
+        assert_eq!(again.len(), 1, "{again:?}");
+        assert!(
+            again[0].starts_with("WARN") && again[0].contains("unfinished=1"),
+            "{again:?}"
+        );
+        // Room again, then none.
+        crate::volumes::save_quota(&s.state, &mount, Some(10 * SIZE)).unwrap();
+        assert_eq!(pass().len(), 1);
+        crate::volumes::save_quota(&s.state, &mount, Some(SIZE)).unwrap();
+        assert_eq!(pass().len(), 2, "a new time over the mark");
+        assert_eq!(mgr.all().len(), 1);
+        // Finished: it goes, and nothing more is said.
+        t.status
+            .store(TorrentStatus::Seeding as u8, Ordering::Relaxed);
+        assert_eq!(pass().len(), 2);
+        assert!(mgr.all().is_empty());
+    }
+
+    /// ⭐ The transit sweep takes finished torrents only.
+    #[tokio::test(start_paused = true)]
+    async fn the_transit_sweep_spares_an_unfinished_download_and_takes_a_finished_one() {
+        let s = st(
+            "fin-transit",
+            "\n[announce_min_seed_hours]\n\"tracker.example\" = \"0\"\n",
+        );
+        let mgr = engine_manager(&s, "hoard");
+        write_categories(
+            &s,
+            serde_json::json!({
+                "ssd": {"save_path": s.dir.join("data").to_str().unwrap(), "mode": "race", "graduate_to": "transit"},
+                "transit": {"save_path": s.dir.join("data").to_str().unwrap(), "mode": "hoard", "transit": true},
+            }),
+        );
+        let (running, t, running_file) = put(&s, "hoard", "uta", "transit", "", 0);
+        t.status
+            .store(TorrentStatus::Downloading as u8, Ordering::Relaxed);
+        let (stopped, t, stopped_file) = put(&s, "hoard", "utb", "transit", TRACKER, 0);
+        missing_a_piece(&t);
+        t.status
+            .store(TorrentStatus::Stopped as u8, Ordering::Relaxed);
+        let (checked, t, checked_file) = put(&s, "hoard", "utc", "transit", TRACKER, 0);
+        t.status
+            .store(TorrentStatus::Checking as u8, Ordering::Relaxed);
+        let (done, _, done_file) = put(&s, "hoard", "utd", "transit", "", 0);
+        let (parked, t, parked_file) = put(&s, "hoard", "ute", "transit", TRACKER, 0);
+        t.status
+            .store(TorrentStatus::Stopped as u8, Ordering::Relaxed);
+        spawn_transit_sweep(s.state.clone(), mgr, s.config.clone(), "hoard".into());
+        after(91).await;
+        for (h, f) in [(&done, &done_file), (&parked, &parked_file)] {
+            assert!(!in_store(&s, h) && !f.exists(), "finished: it goes");
+        }
+        for (what, h, f) in [
+            ("running", &running, &running_file),
+            ("stopped", &stopped, &stopped_file),
+            ("checked", &checked, &checked_file),
+        ] {
+            assert!(in_store(&s, h) && f.exists(), "{what}: not finished");
+        }
     }
 
     /// A torrent whose file is not on the disk is refused by the job: queued

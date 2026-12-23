@@ -481,6 +481,8 @@ iperf3_server = "ping.online.net"
 # ─────────────────────────────────────────────
 # RACE DRAIN - automatic NVMe purge (hand back space)
 # ─────────────────────────────────────────────
+# Only finished torrents are removed or graduated: a volume filled by downloads
+# that are not finished stays full, and the log says so.
 [race_drain]
 enabled = true
 check_interval_seconds = 60
