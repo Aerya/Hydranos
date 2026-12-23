@@ -1710,7 +1710,7 @@ pub fn now_secs() -> i64 {
 /// measured on. The wall clock can be set forward by a month in one go (a
 /// machine with no clock battery, then NTP); this one stays where it was and
 /// goes on from there. A clock set back is followed.
-fn steady_now_secs() -> i64 {
+pub fn steady_now_secs() -> i64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     static LEAD: AtomicI64 = AtomicI64::new(i64::MAX);
     let ran = START

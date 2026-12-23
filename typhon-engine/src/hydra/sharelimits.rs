@@ -948,6 +948,20 @@ mod worker_tests {
         );
     }
 
+    /// The inactivity is measured on time that went by, as the seeding time
+    /// is: a clock set forward between two passes stops nothing.
+    #[test]
+    fn a_clock_set_forward_makes_no_seed_inactive() {
+        let s = state("sl-clock", "max_inactive_seeding_time = 30", Some("0"));
+        let (hash, t, _) = seed(&s, "clock", 0, 0);
+        let mut book = ShareLimitBook::default();
+        let now = typhon_engine::torrent::meta::now_secs();
+        assert_eq!(pass(&s, &mut book, now).stopped, 0);
+        assert_eq!(pass(&s, &mut book, now + 30 * 86_400).stopped, 0);
+        assert!(!t.is_paused.load(Ordering::Relaxed));
+        assert!(!user_paused(&s, &hash));
+    }
+
     /// ⭐⭐ A seed still owing its tracker seeding time is never touched, by
     /// any action, and neither is one on a tracker with no declaration --
     /// the race drain's rule. Declaring the hours is what opts it in.

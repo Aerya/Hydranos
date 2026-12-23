@@ -1,0 +1,1 @@
+- The inactivity share limit is measured on time that went by: a system clock set forward no longer stops or removes a seed that was active a moment ago.

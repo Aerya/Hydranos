@@ -606,6 +606,8 @@ pub fn share_limits_pass(
     book.pass = book.pass.wrapping_add(1);
     let stamp = book.pass;
     let mut actions = 0usize;
+    // An inactivity is an interval: a clock set forward has let nothing idle.
+    let idle_now = now.min(typhon_engine::torrent::meta::steady_now_secs());
     for t in candidates {
         if t.is_removed.load(Ordering::Relaxed) {
             continue;
@@ -628,12 +630,15 @@ pub fn share_limits_pass(
         }
         let idle = if eff.inactive_minutes >= 0 {
             let up = t.total_uploaded.load(Ordering::Relaxed);
-            let e = book.idle.entry(t.info_hash).or_insert((up, now, stamp));
+            let e = book
+                .idle
+                .entry(t.info_hash)
+                .or_insert((up, idle_now, stamp));
             if e.0 != up {
-                *e = (up, now, stamp);
+                *e = (up, idle_now, stamp);
             }
             e.2 = stamp;
-            Some(now - e.1)
+            Some(idle_now - e.1)
         } else {
             None
         };
