@@ -5648,6 +5648,80 @@ mod tests {
         );
         assert!(why(&t).contains("refused to overwrite"), "{}", why(&t));
     }
+    /// A torrent added with `skip_checking` over a file another one holds at
+    /// the same size, one byte apart: nothing isolates it, the caller vouched
+    /// for the bytes. The false piece is not sent and no longer counted as
+    /// held; Verify holds the torrent, saying why; and set downloading all the
+    /// same, the piece it fetches is refused over the other one's file, which
+    /// the real probe names, and the torrent stops in error rather than ask
+    /// for that piece again and again.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_skip_checking_add_over_a_file_one_byte_apart_never_harms_it() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use typhon_engine::torrent::meta::TorrentStatus;
+        let s =
+            crate::api::testing::state_from("pathclaim-skip", "[daemon]\napi_key = \"k-verify\"\n");
+        install_claim_probe(&s.state);
+        let blobs = wire_blobs(&s);
+        let dir = s.dir.join("d");
+        std::fs::create_dir_all(dir.join("P")).unwrap();
+        let first: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+        let mut second = first.clone();
+        second[20_000] ^= 1;
+        let file = dir.join("P").join("x.bin");
+        std::fs::write(&file, &first).unwrap();
+        age(&file);
+        let ta = torrent_over("P", &[("x.bin", &first)], 16384);
+        let a = add(&s, &ta, &dir, false, true).unwrap();
+        learn(&blobs, &a, &ta);
+        let tb = torrent_over("P", &[("x.bin", &second)], 16384);
+        let b = add(&s, &tb, &dir, false, true).unwrap();
+        learn(&blobs, &b, &tb);
+        let before = stamp(&file);
+        assert_eq!(engine_save_path(&s, &b), dir, "isolated: not this case");
+        let (ta, t) = (held(&s, &a), held(&s, &b));
+
+        // Asked for by a peer: the piece that differs is not sent.
+        use typhon_engine::torrent::proof::may_send;
+        assert!(may_send(&t, 0).await && may_send(&t, 2).await);
+        assert!(!may_send(&t, 1).await, "a false piece was sent");
+        assert!(is_error(&t), "still shown as a good seed");
+        assert!(t.data_lost_msg().contains("piece 1 "));
+
+        // Verify: held, saying why, and nothing written.
+        press_verify(&s, &b).await;
+        assert!(is_error(&t) && is_paused(&t));
+        assert!(why(&t).contains("1 not matching"), "{}", why(&t));
+        assert_eq!(stamp(&file), before);
+
+        // After a restart, which forgets the guard Verify left in memory, only
+        // the probe knows whose file it is. A peer brings the piece.
+        t.guard_files(HashSet::new());
+        t.forget_write_verdicts();
+        let manager = s.state.engines.get("hoard").unwrap().manager.clone();
+        manager.recheck(&t.info_hash).unwrap();
+        settled(&t).await;
+        assert_eq!(missing(&t), vec![1]);
+        t.is_paused.store(false, Relaxed);
+        t.status.store(TorrentStatus::Downloading as u8, Relaxed);
+        let mut asked = 0;
+        while status_of(&t) == TorrentStatus::Downloading as u8 && asked < 50 {
+            let (sent, owned) = fetch_missing(&s, &t, &second).await;
+            assert_eq!((sent, owned), (1, 0), "the piece was accepted");
+            asked += 1;
+        }
+        assert!(is_error(&t), "asked {asked} times and still downloading");
+        assert!(asked <= 3, "asked {asked} times before it stopped");
+        assert!(why(&t).contains("refused to overwrite"), "{}", why(&t));
+        assert_eq!(missing(&t), vec![1]);
+        assert_eq!(stamp(&file), before, "the other torrent's file changed");
+        for p in 0..3 {
+            assert!(may_send(&ta, p).await, "the first one no longer serves {p}");
+        }
+        assert!(!is_error(&ta), "{}", why(&ta));
+    }
+
     /// The common production case: a torrent injected into the folder of another
     /// one that is already seeding it, file with ONE link, the roots index of
     /// the write probe built BEFORE the injection (a third torrent wrote an
