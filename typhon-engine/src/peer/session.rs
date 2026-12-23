@@ -958,11 +958,24 @@ pub async fn run_noting_seed(
             }
         }
 
+        // A slot that came while this turn was under way (a short wait, a busy
+        // machine): the top of the loop serves it now. Left to the timer below,
+        // which arms for the future only, nothing would wake this session but
+        // the peer's next message, and a peer that waits for its blocks sends
+        // none. Each condition is the one the top of the loop acts on, so a
+        // turn taken here always spends or moves the wait.
+        let now = tokio::time::Instant::now();
+        let came = |t: &Option<tokio::time::Instant>| t.is_some_and(|t| t <= now);
+        if (!ul_queue.is_empty() && came(&ul_wait))
+            || (dl.is_downloading() && !dl.peer_choking && came(&dl_wait))
+        {
+            continue;
+        }
+
         // One timer for both caps, armed only while one of them makes us wait,
         // and moved only when the instant changes: resetting a Sleep is a
         // timer-wheel operation (see DEADLINE_GRANULARITY). A wait already in
         // the past is not re-armed -- it would fire at once, every turn.
-        let now = tokio::time::Instant::now();
         let next = [if ul_queue.is_empty() { None } else { ul_wait }, dl_wait]
             .into_iter()
             .flatten()
@@ -2053,6 +2066,68 @@ mod checked_before_upload_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    /// ⭐ A block held back by an upload cap goes out when its slot comes,
+    /// however short the wait. A slot that came before the timer was armed
+    /// used to be forgotten, and the session slept with the peer's requests in
+    /// hand until that peer said something.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_capped_session_never_sleeps_over_requests_it_holds() {
+        const ROUND: u32 = 400;
+        let shelf = Shelf::new("capped");
+        let bytes = content();
+        std::fs::write(shelf.file(), &bytes).unwrap();
+        let t = shelf.trust(&bytes);
+        // A block every quarter of a millisecond.
+        t.set_rate_limits(Some(4 << 20), None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let disk = shelf.disk.clone();
+        let server = tokio::spawn(async move {
+            let (s, addr) = listener.accept().await.unwrap();
+            run(
+                plain(s),
+                addr,
+                t,
+                disk,
+                [7u8; 20],
+                [9u8; 20],
+                false,
+                true,
+                false,
+                None,
+                0,
+                false,
+            )
+            .await;
+        });
+        let mut c = plain(tokio::net::TcpStream::connect(at).await.unwrap());
+        c.send(Message::Interested).await.unwrap();
+        for round in 0..20 {
+            for i in 0..ROUND {
+                c.feed(Message::Request {
+                    index: i % 3,
+                    begin: i * 8,
+                    length: 1024,
+                })
+                .await
+                .unwrap();
+            }
+            c.flush().await.unwrap();
+            let mut served = 0;
+            while served < ROUND {
+                match tokio::time::timeout(Duration::from_secs(5), c.next()).await {
+                    Ok(Some(Ok(Message::Piece { .. }))) => served += 1,
+                    Ok(Some(Ok(Message::Reject { .. }))) => panic!("a request was refused"),
+                    Ok(Some(Ok(_))) => {}
+                    Ok(end) => panic!("the session ended: {end:?}"),
+                    Err(_) => panic!("round {round}: silent after {served} blocks of {ROUND}"),
+                }
+            }
+        }
+        drop(c);
+        let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
     }
 
     fn content() -> Vec<u8> {
