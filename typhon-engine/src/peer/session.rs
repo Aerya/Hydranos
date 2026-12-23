@@ -1893,11 +1893,8 @@ mod checked_before_upload_tests {
         )
     }
 
-    /// Ask a real session, over a real socket, for the first block of each of
-    /// `pieces` of a torrent added without a check over `on_disk`. True for a
-    /// piece that came, with the right bytes; false for one refused.
-    async fn answers(tag: &str, on_disk: impl Fn(&mut Vec<u8>), pieces: &[u32]) -> Vec<bool> {
-        let content: Vec<u8> = (0..3 * PIECE).map(|i| (i % 249) as u8).collect();
+    /// The bytes of a `.torrent` naming one file, `p.bin`, holding `content`.
+    fn torrent_of(content: &[u8]) -> Vec<u8> {
         let hashes: Vec<u8> = content
             .chunks(PIECE)
             .flat_map(|c| Sha1::digest(c).to_vec())
@@ -1910,86 +1907,147 @@ mod checked_before_upload_tests {
         .into_bytes();
         bytes.extend_from_slice(&hashes);
         bytes.extend_from_slice(b"ee");
+        bytes
+    }
 
-        let root =
-            std::env::temp_dir().join(format!("typhon-upcheck-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let data = root.join("data");
-        std::fs::create_dir_all(&data).unwrap();
-        let mut disk_bytes = content.clone();
-        on_disk(&mut disk_bytes);
-        std::fs::write(data.join("p.bin"), &disk_bytes).unwrap();
-        let disk = Arc::new(DiskManager::new(16));
-        let mgr = Arc::new(TorrentManager::new(
-            data.to_string_lossy().into_owned(),
-            root.join("resume").to_string_lossy().into_owned(),
-            disk.clone(),
-        ));
-        let blob = bytes.clone();
-        mgr.set_blob_source(Arc::new(move |_: &str| Some(blob.clone())));
-        let (ih, _) = mgr
-            .add_torrent_bytes(&bytes, data.to_str().unwrap(), false, true)
-            .unwrap();
-        let t = mgr.get(&ih).unwrap();
-        t.status
-            .store(TorrentStatus::Seeding as u8, Ordering::Relaxed);
+    /// Torrents of one manager, all saved in the same folder.
+    struct Shelf {
+        root: std::path::PathBuf,
+        disk: Arc<DiskManager>,
+        mgr: Arc<TorrentManager>,
+        blobs: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+    }
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let at = listener.local_addr().unwrap();
-        let served = t.clone();
-        let server = tokio::spawn(async move {
-            let (s, addr) = listener.accept().await.unwrap();
-            run(
-                plain(s),
-                addr,
-                served,
+    impl Shelf {
+        fn new(tag: &str) -> Shelf {
+            let root =
+                std::env::temp_dir().join(format!("typhon-upcheck-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("data")).unwrap();
+            let disk = Arc::new(DiskManager::new(16));
+            let mgr = Arc::new(TorrentManager::new(
+                root.join("data").to_string_lossy().into_owned(),
+                root.join("resume").to_string_lossy().into_owned(),
+                disk.clone(),
+            ));
+            let blobs: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>> =
+                Default::default();
+            let from = blobs.clone();
+            mgr.set_blob_source(Arc::new(move |ih: &str| {
+                from.lock().unwrap().get(&ih.to_lowercase()).cloned()
+            }));
+            Shelf {
+                root,
                 disk,
-                [7u8; 20],
-                [9u8; 20],
-                false,
-                true,
-                false,
-                None,
-                0,
-                false,
-            )
-            .await;
-        });
-        let mut c = plain(tokio::net::TcpStream::connect(at).await.unwrap());
-        c.send(Message::Interested).await.unwrap();
-        let mut out = Vec::new();
-        for index in pieces {
-            c.send(Message::Request {
-                index: *index,
-                begin: 0,
-                length: 16384,
-            })
-            .await
-            .unwrap();
-            let came = tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    match c.next().await.expect("the session ended").unwrap() {
-                        Message::Piece { index: i, data, .. } if i == *index => {
-                            let from = i as usize * PIECE;
-                            assert!(
-                                data[..] == content[from..from + 16384],
-                                "piece {i} was sent with bytes that are not the torrent's"
-                            );
-                            return true;
-                        }
-                        Message::Reject { index: i, .. } if i == *index => return false,
-                        _ => {}
-                    }
-                }
-            })
-            .await
-            .expect("no answer to a request");
-            out.push(came);
+                mgr,
+                blobs,
+            }
         }
-        drop(c);
-        let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
-        let _ = std::fs::remove_dir_all(&root);
-        out
+
+        fn file(&self) -> std::path::PathBuf {
+            self.root.join("data").join("p.bin")
+        }
+
+        /// Add the torrent of `content` without a check, seeding.
+        fn trust(&self, content: &[u8]) -> Arc<TorrentState> {
+            let bytes = torrent_of(content);
+            let hex: String = Sha1::digest(&bytes[7..bytes.len() - 1])
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            self.blobs.lock().unwrap().insert(hex, bytes.clone());
+            let data = self.root.join("data");
+            let (ih, _) = self
+                .mgr
+                .add_torrent_bytes(&bytes, data.to_str().unwrap(), false, true)
+                .unwrap();
+            let t = self.mgr.get(&ih).unwrap();
+            t.status
+                .store(TorrentStatus::Seeding as u8, Ordering::Relaxed);
+            t
+        }
+
+        /// Ask a real session, over a real socket, for the first block of each
+        /// of `pieces` of `t`. True for a piece that came, with the bytes of
+        /// `content`; false for one refused.
+        async fn ask(&self, t: &Arc<TorrentState>, content: &[u8], pieces: &[u32]) -> Vec<bool> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = listener.local_addr().unwrap();
+            let served = t.clone();
+            let disk = self.disk.clone();
+            let server = tokio::spawn(async move {
+                let (s, addr) = listener.accept().await.unwrap();
+                run(
+                    plain(s),
+                    addr,
+                    served,
+                    disk,
+                    [7u8; 20],
+                    [9u8; 20],
+                    false,
+                    true,
+                    false,
+                    None,
+                    0,
+                    false,
+                )
+                .await;
+            });
+            let mut c = plain(tokio::net::TcpStream::connect(at).await.unwrap());
+            c.send(Message::Interested).await.unwrap();
+            let mut out = Vec::new();
+            for index in pieces {
+                c.send(Message::Request {
+                    index: *index,
+                    begin: 0,
+                    length: 16384,
+                })
+                .await
+                .unwrap();
+                let came = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        match c.next().await.expect("the session ended").unwrap() {
+                            Message::Piece { index: i, data, .. } if i == *index => {
+                                let from = i as usize * PIECE;
+                                assert!(
+                                    data[..] == content[from..from + 16384],
+                                    "piece {i} was sent with bytes that are not the torrent's"
+                                );
+                                return true;
+                            }
+                            Message::Reject { index: i, .. } if i == *index => return false,
+                            _ => {}
+                        }
+                    }
+                })
+                .await
+                .expect("no answer to a request");
+                out.push(came);
+            }
+            drop(c);
+            let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+            out
+        }
+    }
+
+    impl Drop for Shelf {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn content() -> Vec<u8> {
+        (0..3 * PIECE).map(|i| (i % 249) as u8).collect()
+    }
+
+    /// What a torrent added without a check over `on_disk` answers.
+    async fn answers(tag: &str, on_disk: impl Fn(&mut Vec<u8>), pieces: &[u32]) -> Vec<bool> {
+        let shelf = Shelf::new(tag);
+        let mut disk_bytes = content();
+        on_disk(&mut disk_bytes);
+        std::fs::write(shelf.file(), &disk_bytes).unwrap();
+        let t = shelf.trust(&content());
+        shelf.ask(&t, &content(), pieces).await
     }
 
     #[tokio::test]
@@ -2004,5 +2062,55 @@ mod checked_before_upload_tests {
     async fn a_piece_that_does_not_match_is_refused_and_the_others_served() {
         let got = answers("bad", |d| d[2 * PIECE - 1] ^= 1, &[0, 1, 2]).await;
         assert_eq!(got, [true, false, true]);
+    }
+
+    /// Two torrents of the same file name and size, one byte apart, the second
+    /// added without a check over the first one's file. It sends nothing
+    /// false, a recheck then finds what it lacks, and what it fetches is not
+    /// written over the first one's file, which is still served whole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_torrent_of_the_same_file_sends_nothing_false_and_leaves_the_first_whole() {
+        let shelf = Shelf::new("twins");
+        let first = content();
+        let mut second = first.clone();
+        second[2 * PIECE - 1] ^= 1;
+        std::fs::write(shelf.file(), &first).unwrap();
+        shelf
+            .disk
+            .set_claim_probe(Arc::new(|_| ["p.bin".into()].into_iter().collect()));
+        let a = shelf.trust(&first);
+        let b = shelf.trust(&second);
+        assert_ne!(a.info_hash, b.info_hash);
+
+        assert_eq!(
+            shelf.ask(&b, &second, &[0, 1, 2]).await,
+            [true, false, true]
+        );
+
+        shelf.mgr.recheck(&b.info_hash).unwrap();
+        for _ in 0..1000 {
+            if !b.rechecking.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !b.rechecking.load(Ordering::SeqCst),
+            "the check never ended"
+        );
+        {
+            let p = b.picker.get().unwrap().lock().unwrap();
+            assert_eq!(p.num_have(), 2, "the recheck saw the false piece");
+        }
+
+        let piece = second[PIECE..2 * PIECE].to_vec();
+        let why = shelf.disk.write_piece(&b, 1, piece).await.unwrap_err();
+        assert!(why.starts_with("refused to overwrite"), "{why}");
+        assert!(
+            std::fs::read(shelf.file()).unwrap() == first,
+            "the first torrent's file was written to"
+        );
+        assert_eq!(shelf.ask(&a, &first, &[0, 1, 2]).await, [true; 3]);
+        assert_eq!(shelf.ask(&b, &second, &[0, 2]).await, [true; 2]);
     }
 }

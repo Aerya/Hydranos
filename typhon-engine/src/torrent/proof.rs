@@ -322,6 +322,13 @@ impl Proofs {
             .collect()
     }
 
+    fn has_date(&self, file: u32) -> bool {
+        self.lock()
+            .as_ref()
+            .and_then(|i| i.stamp_of(file))
+            .is_some_and(|s| s.stamp.is_some())
+    }
+
     /// We are about to write to `files`: their dates are ours from here.
     fn writing(&self, files: &[u32]) {
         let now = Instant::now();
@@ -684,6 +691,22 @@ fn look_again(t: &TorrentState, files: Range<usize>) -> std::io::Result<Vec<(u32
 }
 
 fn forget_changed(t: &TorrentState, stamps: &[(u32, Stamp)]) {
+    // A file never looked at: the handles are shared by path, and another
+    // torrent may have left one on a file replaced since. Read through it,
+    // the old bytes would be proven under the new date. The read cache may
+    // hold some too, from before the check was switched on.
+    let first: Vec<_> = {
+        let save = t.save_path.read().clone();
+        stamps
+            .iter()
+            .filter(|(i, _)| !t.proofs.has_date(*i))
+            .map(|(i, _)| t.meta.disk_path(&save, *i as usize))
+            .collect()
+    };
+    if !first.is_empty() {
+        crate::disk::evict_fds(&first);
+        t.forget_cached_reads();
+    }
     let changed = t.proofs.looked(&t.meta, stamps, Instant::now());
     if !changed.is_empty() {
         CHANGED_FILES.fetch_add(changed.len() as u64, Ordering::Relaxed);
@@ -1176,6 +1199,37 @@ mod tests {
         std::fs::rename(&new, &p).unwrap();
         age(&f.torrent);
         assert!(!ask(&f, 0).await);
+    }
+
+    /// The same before the first check: a handle another torrent of the same
+    /// file left behind must not have the old bytes proven.
+    #[tokio::test]
+    async fn a_handle_left_on_a_replaced_file_proves_nothing() {
+        let c = content(2);
+        let (f, _) = trusted("proof-oldhandle", &c, &c);
+        assert!(f.disk.read_block(&f.torrent, 0, 0, 16384).await.is_ok());
+        let p = f.file("payload.bin");
+        let new = p.with_extension("new");
+        std::fs::write(&new, vec![0u8; c.len()]).unwrap();
+        written_ago(&new, 3600);
+        std::fs::rename(&new, &p).unwrap();
+        assert!(!ask(&f, 0).await, "the old file vouched for the new one");
+    }
+
+    /// The other way round: blocks sent with the check off stay in the read
+    /// cache, and must not go out once the new file is the one proven.
+    #[tokio::test]
+    async fn blocks_cached_before_the_first_check_are_not_sent_after_it() {
+        let c = content(2);
+        let (f, _) = trusted("proof-oldcache", &c, &vec![0u8; c.len()]);
+        assert!(f.disk.read_block(&f.torrent, 0, 0, 16384).await.is_ok());
+        let p = f.file("payload.bin");
+        let new = p.with_extension("new");
+        std::fs::write(&new, &c).unwrap();
+        std::fs::rename(&new, &p).unwrap();
+        assert!(ask(&f, 0).await);
+        let sent = f.disk.read_block(&f.torrent, 0, 0, 16384).await.unwrap();
+        assert!(sent[..] == c[..16384], "the old bytes were sent");
     }
 
     /// Only the file that changed loses its proofs.
