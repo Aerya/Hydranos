@@ -121,10 +121,22 @@ const DEADLINE_GRANULARITY: Duration = Duration::from_secs(1);
 /// Cadence at which a downloading session wakes to flush choking decisions.
 const CHOKE_TICK: Duration = Duration::from_secs(10);
 /// Most block requests a session holds back while an upload cap makes them
-/// wait. Clients pipeline a few hundred at most (libtorrent's default ceiling
-/// is 500); beyond this one is refused rather than queued, so a peer that
-/// floods requests cannot make us buffer an unbounded list on its behalf.
-const MAX_DEFERRED_REQUESTS: usize = 512;
+/// wait: as many as our handshake says we take, so a peer that keeps to the
+/// number is never refused for asking too much. Beyond it one is refused
+/// rather than queued, so a peer that floods requests cannot make us buffer an
+/// unbounded list on its behalf.
+const MAX_DEFERRED_REQUESTS: usize = crate::peer::extension::REQUESTS_TAKEN as usize;
+/// Room an empty queue keeps, so that a peer asking a few blocks at a time
+/// does not allocate for each.
+const UL_QUEUE_KEPT: usize = 64;
+
+/// A queue that was long and is empty gives its memory back: it grows to what
+/// the peer asked once, and a session can last for days.
+fn give_back_if_empty(queue: &mut std::collections::VecDeque<(u32, u32, u32)>) {
+    if queue.is_empty() && queue.capacity() > UL_QUEUE_KEPT {
+        *queue = std::collections::VecDeque::new();
+    }
+}
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -828,6 +840,8 @@ pub async fn run_noting_seed(
                 }
             }
         }
+
+        give_back_if_empty(&mut ul_queue);
 
         // Deferred uploads whose slot has come.
         if !ul_queue.is_empty() && ul_wait.is_none_or(|t| tokio::time::Instant::now() >= t) {
@@ -2128,6 +2142,127 @@ mod checked_before_upload_tests {
         }
         drop(c);
         let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+    }
+
+    /// Under an upload cap, send as many requests as the session's own
+    /// handshake says it takes, all at once. `(announced, served, refused)`.
+    /// `beyond`: how many more than it says. `cap` in bytes/s.
+    async fn ask_all_it_takes(tag: &str, fast_ext: bool, beyond: u32, cap: u64) -> (u32, u32, u32) {
+        let shelf = Shelf::new(tag);
+        let bytes = content();
+        std::fs::write(shelf.file(), &bytes).unwrap();
+        let t = shelf.trust(&bytes);
+        t.set_rate_limits(Some(cap), None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let disk = shelf.disk.clone();
+        let server = tokio::spawn(async move {
+            let (s, addr) = listener.accept().await.unwrap();
+            run(
+                plain(s),
+                addr,
+                t,
+                disk,
+                [7u8; 20],
+                [9u8; 20],
+                false,
+                fast_ext,
+                true,
+                None,
+                6881,
+                false,
+            )
+            .await;
+        });
+        let mut c = plain(tokio::net::TcpStream::connect(at).await.unwrap());
+        c.send(Message::Interested).await.unwrap();
+        let mut announced = None;
+        while announced.is_none() {
+            let message = tokio::time::timeout(Duration::from_secs(10), c.next())
+                .await
+                .expect("no handshake")
+                .expect("the session ended")
+                .unwrap();
+            if let Message::Extended { ext_id: 0, payload } = message {
+                let hs = crate::peer::extension::parse_extension_handshake_full(
+                    &payload,
+                    &crate::peer::extension::DEFAULT_POLICY,
+                )
+                .unwrap();
+                announced = Some(hs.reqq.expect("we say how many we take"));
+            }
+        }
+        let announced = announced.unwrap();
+        // 1 KiB each, no two alike.
+        for i in 0..announced + beyond {
+            c.feed(Message::Request {
+                index: i % 3,
+                begin: i / 3 * 8,
+                length: 1024,
+            })
+            .await
+            .unwrap();
+        }
+        c.flush().await.unwrap();
+        let (mut served, mut refused) = (0, 0);
+        while served + refused < announced + beyond {
+            match tokio::time::timeout(Duration::from_secs(3), c.next()).await {
+                Ok(Some(Ok(Message::Piece { .. }))) => served += 1,
+                Ok(Some(Ok(Message::Reject { .. }))) => refused += 1,
+                Ok(Some(Ok(_))) => {}
+                // Nothing more comes: without the fast extension a refusal
+                // is a silence.
+                Err(_) => break,
+                Ok(end) => panic!("the session ended after {served} blocks: {end:?}"),
+            }
+        }
+        drop(c);
+        let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+        (announced, served, refused)
+    }
+
+    /// ⭐ A peer far away needs many requests waiting to keep its line full:
+    /// we say 2000, as other clients do, and serve every one of them even
+    /// when a cap makes them wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_request_we_say_we_take_is_served_under_a_cap() {
+        assert_eq!(
+            ask_all_it_takes("reqq-fast", true, 0, 512 * 1024).await,
+            (2000, 2000, 0)
+        );
+    }
+
+    /// The same for a peer we could not even tell.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_request_we_say_we_take_is_served_without_the_fast_extension() {
+        assert_eq!(
+            ask_all_it_takes("reqq-plain", false, 0, 512 * 1024).await,
+            (2000, 2000, 0)
+        );
+    }
+
+    /// The memory of a long queue goes once it is empty, not before.
+    #[test]
+    fn an_emptied_request_queue_gives_its_memory_back() {
+        let mut q: std::collections::VecDeque<_> = (0..MAX_DEFERRED_REQUESTS as u32)
+            .map(|i| (0, i, 1024))
+            .collect();
+        q.truncate(1);
+        give_back_if_empty(&mut q);
+        assert_eq!(q.len(), 1, "a request still waiting is kept");
+        q.clear();
+        give_back_if_empty(&mut q);
+        assert_eq!(q.capacity(), 0);
+    }
+
+    /// Past the number, a request is refused and not kept: the list stays
+    /// bounded whatever a peer sends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_past_what_we_say_we_take_is_refused() {
+        // At 100 bytes/s a burst of 33 blocks leaves at once, then one every
+        // ten seconds: none while the refusals are counted.
+        let (announced, served, refused) = ask_all_it_takes("reqq-past", true, 100, 100).await;
+        assert_eq!((announced, served, refused), (2000, 33, 67));
     }
 
     fn content() -> Vec<u8> {
