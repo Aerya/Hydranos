@@ -1246,6 +1246,43 @@ static PROOFS_DONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 #[cfg(test)]
 static THREADED_PROOFS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// `THREADED_PROOFS`, once no proof is running any more, the counts back to
+/// zero. A proof lets go of its torrent, which is all a test can wait for, a
+/// moment before it is counted out: a count set to zero in that moment went
+/// below it, and the next proof panicked on it.
+#[cfg(test)]
+async fn proofs_alone() -> tokio::sync::MutexGuard<'static, ()> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let alone = THREADED_PROOFS.lock().await;
+    while PROOFS_NOW.load(SeqCst) > 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    PROOFS_MAX.store(0, SeqCst);
+    PROOFS_DONE.store(0, SeqCst);
+    alone
+}
+
+/// Counts a proof in, and out however it ends.
+#[cfg(test)]
+struct ProofCounted;
+
+#[cfg(test)]
+impl ProofCounted {
+    fn new() -> Self {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = PROOFS_NOW.fetch_add(1, SeqCst) + 1;
+        PROOFS_MAX.fetch_max(now, SeqCst);
+        ProofCounted
+    }
+}
+
+#[cfg(test)]
+impl Drop for ProofCounted {
+    fn drop(&mut self) {
+        PROOFS_NOW.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// What a test does at the moment a proof of this torrent has read its files
 /// and not yet used what it read, keyed by info hash: once.
 #[cfg(test)]
@@ -1573,14 +1610,11 @@ impl Job {
             let _turn = (disk, slot);
             #[cfg(test)]
             {
-                use std::sync::atomic::Ordering::SeqCst;
-                let now = PROOFS_NOW.fetch_add(1, SeqCst) + 1;
-                PROOFS_MAX.fetch_max(now, SeqCst);
+                let _counted = ProofCounted::new();
                 // Long enough for every proof the test started to overlap.
                 std::thread::sleep(Duration::from_millis(200));
                 self.run();
-                PROOFS_NOW.fetch_sub(1, SeqCst);
-                PROOFS_DONE.fetch_add(1, SeqCst);
+                PROOFS_DONE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             #[cfg(not(test))]
             self.run();
@@ -3719,6 +3753,25 @@ mod tests {
             .any(|e| e.info_hash == b && e.action == "isolated"));
     }
 
+    /// A proof still on its way out when a test ends is waited for by the next
+    /// one: the count never goes below zero.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_test_that_counts_proofs_waits_for_the_last_one() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let before = proofs_alone().await;
+        let last = ProofCounted::new();
+        let leaving = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(last);
+        });
+        drop(before);
+        let _alone = proofs_alone().await;
+        leaving.join().unwrap();
+        // Put right before the assertion, for the tests that come after.
+        let now = PROOFS_NOW.swap(0, SeqCst);
+        assert_eq!(now, 0, "it was counted out of a count started again");
+    }
+
     /// A bulk add of releases sharing one folder started one full read per
     /// torrent at once. The real threaded path runs here (the test asks for it
     /// on this thread; inline is the default under test): five adds, four
@@ -3728,7 +3781,7 @@ mod tests {
     /// kernel reports on Linux, so the expected maximum is read from the disk.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_bulk_add_runs_no_more_proofs_than_the_recheck_limit() {
-        let _alone = THREADED_PROOFS.lock().await;
+        let _alone = proofs_alone().await;
         use std::sync::atomic::Ordering::SeqCst;
         let s = crate::api::testing::state("pathclaim-cap");
         let dir = s.dir.join("movies");
@@ -3736,9 +3789,6 @@ mod tests {
         let video: Vec<u8> = (0..32_768u32).map(|i| (i % 251) as u8).collect();
         std::fs::write(dir.join("Film").join("a.mkv"), &video).unwrap();
         std::fs::write(dir.join("Film").join("a.nfo"), b"notes v0........").unwrap();
-        PROOFS_NOW.store(0, SeqCst);
-        PROOFS_MAX.store(0, SeqCst);
-        PROOFS_DONE.store(0, SeqCst);
         let held_a = typhon_engine::torrent::recheck_slot().await;
         let held_b = typhon_engine::torrent::recheck_slot().await;
         THREADED.with(|t| t.set(true));
@@ -3783,7 +3833,7 @@ mod tests {
     /// on, and the proof links, checks and starts it where it landed.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_torrent_moved_while_its_proof_waits_is_proven_where_it_lands() {
-        let _alone = THREADED_PROOFS.lock().await;
+        let _alone = proofs_alone().await;
         use std::sync::atomic::Ordering::SeqCst;
         const KEY: &str = "0123456789abcdef0123456789abcdef";
         let s = crate::api::testing::state_from(
@@ -3879,10 +3929,8 @@ mod tests {
     /// when the turn comes the proof leaves without touching it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_torrent_stopped_while_its_proof_waits_reads_stopped_and_stays_so() {
-        let _alone = THREADED_PROOFS.lock().await;
+        let _alone = proofs_alone().await;
         use std::sync::atomic::Ordering::SeqCst;
-        PROOFS_NOW.store(0, SeqCst);
-        PROOFS_DONE.store(0, SeqCst);
         let s = crate::api::testing::state("pathclaim-stop-queued");
         let dir = s.dir.join("movies");
         std::fs::create_dir_all(dir.join("Film")).unwrap();
@@ -5518,7 +5566,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_named_while_the_proof_waits_is_not_linked() {
-        let _alone = THREADED_PROOFS.lock().await;
+        let _alone = proofs_alone().await;
         let (s, dir, movie_b, nfo_a) = flat_library("pathclaim-free-window").await;
         let other_nfo: Vec<u8> = nfo_a.iter().map(|c| c ^ 0x20).collect();
         let tb = torrent_over(
