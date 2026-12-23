@@ -1698,6 +1698,23 @@ pub fn drain_once(
         })
         .sum();
     let wanted = wanted - elsewhere;
+    // A graduation that has just failed may well fail again: the space it would
+    // give back, queued again or still to be, is not what a deletion counts on.
+    let retried: f64 = leaving
+        .counted
+        .iter()
+        .filter(|(h, _)| failed.contains(h))
+        .map(|(_, bytes)| *bytes as f64)
+        .sum();
+    let certain: f64 = planned
+        .iter()
+        .filter(|(_, h, _, fate)| match fate {
+            Fate::Delete => true,
+            Fate::Graduate { .. } => !failed.contains(h),
+            Fate::Stuck(_) => false,
+        })
+        .map(|(t, _, _, _)| t.meta.total_size as f64)
+        .sum();
     let mut to_free = wanted;
     let reclaimable: f64 = planned
         .iter()
@@ -1705,6 +1722,14 @@ pub fn drain_once(
         .map(|(t, _, _, _)| t.meta.total_size as f64)
         .sum();
     let unreachable = reclaimable < wanted;
+    let deletes = certain >= wanted + retried;
+    if !unreachable && !deletes {
+        tracing::warn!(
+            volume = %volume.id,
+            "race drain: nothing is deleted, the low watermark is only in reach if graduations \
+             that have just failed succeed; see their jobs"
+        );
+    }
     if unreachable {
         let giants: Vec<String> = planned
             .iter()
@@ -1767,6 +1792,7 @@ pub fn drain_once(
             }
             // Nothing is removed from a volume the target cannot be reached on.
             Fate::Delete | Fate::Graduate { .. } if unreachable => {}
+            Fate::Delete if !deletes => {}
             Fate::Graduate {
                 to_engine,
                 to_category,
@@ -3520,6 +3546,28 @@ mod decision_tests {
         let first = pass();
         assert_ne!(pass(), first, "the other one has its turn");
         pass();
+    }
+
+    /// ⭐ A drain that needs a graduation that has just failed deletes nothing on
+    /// the strength of it, neither when it queues it again nor while it runs.
+    #[test]
+    fn a_failed_graduation_is_not_counted_on_to_delete() {
+        let s = graduation_state("dec-drain-doubt", "1", "hoard");
+        let mgr = engine_manager(&s, "race");
+        let (owes, _, _) = put(&s, "race", "wg", "ssd", TRACKER, 60);
+        let (_, _, paid) = put(&s, "race", "wh", "ssd", TRACKER, 7200);
+        {
+            let store = s.store.lock().unwrap();
+            let id = store.create_job("graduate", &owes, "{}", 0).unwrap();
+            store.job_finish(&id, "the copy failed").unwrap();
+        }
+        // 20 000 to free: both of them.
+        let v = volume_on(&s, NO_SUCH_MOUNT, 100_000, 100_000, 80);
+        let out = drain_once(&s.state, &mgr, &v, &s.cfg(), "race");
+        assert_eq!((out.deleted, out.graduated), (0, 1), "tried again");
+        let out = drain_once(&s.state, &mgr, &v, &s.cfg(), "race");
+        assert_eq!((out.deleted, out.graduated), (0, 0), "while it runs");
+        assert!(paid.exists());
     }
 
     /// A torrent whose file is not on the disk is refused by the job: queued

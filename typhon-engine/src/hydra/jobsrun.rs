@@ -139,6 +139,8 @@ pub struct Leaving {
     pub bytes: u64,
     /// The torrents they take: no longer the drain's to choose.
     pub hashes: std::collections::HashSet<String>,
+    /// What each adds to `bytes`.
+    pub counted: Vec<(String, u64)>,
 }
 
 /// The graduations that already have torrents of `volume` to take away, for
@@ -188,6 +190,7 @@ pub fn leaving(
         }
         if volume.quota.is_none() || (held.is_some() && from == engine) {
             out.bytes = out.bytes.saturating_add(bytes);
+            out.counted.push((job.info_hash.clone(), bytes));
         }
         if from == engine {
             out.hashes.insert(job.info_hash);
