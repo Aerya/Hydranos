@@ -16,6 +16,11 @@
 //! and no other: that failure is counted under `url_key`, so wrong paths on a
 //! tracker's server do not pause the right one. A tracker whose own URL keeps
 //! failing is still set aside: its torrents share it.
+//!
+//! A gateway that says the server behind it is down (502, 503, 504, 520 to 524) speaks for
+//! both. Where each torrent has its own URL no URL ever fails enough, so that
+//! one also counts against the endpoint, once per torrent and per URL: one bad
+//! URL, or one torrent listing several, is not an outage.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -61,6 +66,9 @@ pub fn url_key(tracker_url: &str) -> String {
 struct State {
     fails: u32,
     until: Option<Instant>,
+    /// The (URL, torrent) hashes behind the `record_down` failures in `fails`.
+    /// Never as many as `FAIL_THRESHOLD`: reaching it trips and empties this.
+    down: Vec<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -86,14 +94,27 @@ impl Breaker {
     /// A success clears the host outright: this exists to spare a dead
     /// tracker, not to hold an old hiccup against one that recovered.
     pub fn record(&self, host: &str, ok: bool, now: Instant) {
+        if ok {
+            self.hosts.lock().unwrap().remove(host);
+        } else {
+            self.fail(host, None, now);
+        }
+    }
+
+    /// `tracker_url`, asked for `torrent`, was answered that the server is
+    /// down. Counts against `host` only if neither the URL nor the torrent is
+    /// behind a failure counted since its last success.
+    pub fn record_down(&self, host: &str, tracker_url: &str, torrent: &str, now: Instant) {
+        use typhon_engine::torrent::meta::tracker_key;
+        let from = (tracker_key(tracker_url), tracker_key(torrent));
+        self.fail(host, Some(from), now);
+    }
+
+    fn fail(&self, host: &str, down: Option<(u64, u64)>, now: Instant) {
         if host.is_empty() {
             return;
         }
         let mut hosts = self.hosts.lock().unwrap();
-        if ok {
-            hosts.remove(host);
-            return;
-        }
         if hosts.len() >= MAX_KEYS && !hosts.contains_key(host) {
             hosts.retain(|_, s| s.until.is_some_and(|u| now < u));
             if hosts.len() >= MAX_KEYS {
@@ -101,11 +122,21 @@ impl Breaker {
             }
         }
         let state = hosts.entry(host.to_string()).or_default();
+        if let Some(from) = down {
+            // Already set aside: a late answer adds nothing.
+            if state.until.is_some_and(|u| now <= u)
+                || state.down.iter().any(|d| d.0 == from.0 || d.1 == from.1)
+            {
+                return;
+            }
+            state.down.push(from);
+        }
         state.fails += 1;
         let expired = state.until.map(|u| now > u).unwrap_or(true);
         if state.fails >= FAIL_THRESHOLD && expired {
             state.until = Some(now + COOLDOWN);
             state.fails = 0;
+            state.down.clear();
             tracing::warn!(
                 host,
                 fails = FAIL_THRESHOLD,
@@ -187,6 +218,51 @@ mod tests {
         }
         assert!(b.hosts.lock().unwrap().len() <= MAX_KEYS);
         assert!(!b.allows("dead.example", now));
+    }
+
+    /// A server said to be down is set aside once enough torrents were told so
+    /// on enough URLs, and what is kept to tell them apart stays small.
+    #[test]
+    fn a_server_said_to_be_down_takes_distinct_urls_and_torrents() {
+        let b = Breaker::default();
+        let host = "https://t.example:443";
+        let mut now = Instant::now();
+        for round in 0..3 {
+            for n in 0..FAIL_THRESHOLD {
+                assert!(b.allows(host, now), "round {round}, failure {n}");
+                b.record_down(host, &format!("u{n}"), &format!("t{n}"), now);
+            }
+            assert!(!b.allows(host, now), "round {round}");
+            for n in 0..100 {
+                b.record_down(host, &format!("late{n}"), &format!("late{n}"), now);
+            }
+            assert!(b.hosts.lock().unwrap()[host].down.len() < FAIL_THRESHOLD as usize);
+            now += COOLDOWN + Duration::from_secs(1);
+        }
+    }
+
+    /// One URL that insists for hours, for many torrents, or one torrent with
+    /// many URLs, is not an outage, even when nobody else announces meanwhile.
+    /// A success starts the count again.
+    #[test]
+    fn one_url_or_one_torrent_that_insists_is_not_an_outage() {
+        let b = Breaker::default();
+        let host = "https://t.example:443";
+        let start = Instant::now();
+        for n in 0..1000 {
+            let now = start + Duration::from_secs(60 * n);
+            b.record_down(host, "same", &format!("t{n}"), now);
+            b.record_down(host, &format!("u{n}"), "one", now);
+            assert!(b.allows(host, now), "{n}");
+        }
+        let now = start + Duration::from_secs(60_000);
+        for n in 0..FAIL_THRESHOLD * 4 {
+            if n % (FAIL_THRESHOLD - 1) == 0 {
+                b.record(host, true, now);
+            }
+            b.record_down(host, &format!("v{n}"), &format!("w{n}"), now);
+            assert!(b.allows(host, now), "{n}");
+        }
     }
 
     #[test]

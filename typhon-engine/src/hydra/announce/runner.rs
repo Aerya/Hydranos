@@ -94,6 +94,26 @@ fn server_answered(err: &str) -> bool {
     })
 }
 
+/// Whether that answer is a gateway's, saying the server behind it is down:
+/// the standard ones, and 520 to 524, which a CDN gives for its origin.
+fn server_down(err: &str) -> bool {
+    err.split(" | v6: ").any(|leg| {
+        let leg = leg.strip_prefix("v4: ").unwrap_or(leg);
+        [
+            "http 502 ",
+            "http 503 ",
+            "http 504 ",
+            "http 520 ",
+            "http 521 ",
+            "http 522 ",
+            "http 523 ",
+            "http 524 ",
+        ]
+        .iter()
+        .any(|p| leg.starts_with(p))
+    })
+}
+
 /// Whether the breaker lets an announce to this URL go out: neither its
 /// endpoint nor the URL itself is set aside.
 fn breaker_allows(breaker: &Breaker, endpoint: &str, tracker_url: &str) -> bool {
@@ -101,12 +121,13 @@ fn breaker_allows(breaker: &Breaker, endpoint: &str, tracker_url: &str) -> bool 
     breaker.allows(endpoint, now) && breaker.allows(&url_key(tracker_url), now)
 }
 
-/// Tell the breaker what an announce to this URL met. `failed` is the class and
-/// the message of a failure.
+/// Tell the breaker what an announce to this URL, for the torrent `info_hash`,
+/// met. `failed` is the class and the message of a failure.
 fn breaker_record(
     breaker: &Breaker,
     endpoint: &str,
     tracker_url: &str,
+    info_hash: &str,
     failed: Option<(&str, &str)>,
 ) {
     let now = std::time::Instant::now();
@@ -117,6 +138,9 @@ fn breaker_record(
             // for all the others. A UDP tracker has no path.
             if !typhon_engine::tracker::udp::is_udp(tracker_url) && server_answered(e) {
                 breaker.record(&url_key(tracker_url), false, now);
+                if server_down(e) {
+                    breaker.record_down(endpoint, tracker_url, info_hash, now);
+                }
             } else {
                 breaker.record(endpoint, false, now);
             }
@@ -380,13 +404,13 @@ async fn send_stopped(
         };
         match result {
             Ok(_) => {
-                breaker_record(breaker, &endpoint, &url, None);
+                breaker_record(breaker, &endpoint, &url, &ih, None);
                 acknowledged += 1;
             }
             Err(e) => {
                 let e = scrub_url_secrets(&e, &req.url);
                 let kind = classify(&redact(e.split(" | v6: ").next().unwrap_or(&e)));
-                breaker_record(breaker, &endpoint, &url, Some((kind, e.as_str())));
+                breaker_record(breaker, &endpoint, &url, &ih, Some((kind, e.as_str())));
             }
         }
     }
@@ -933,7 +957,7 @@ pub(super) async fn announce_one(
                             throttled: false,
                             timed_out: false,
                         });
-                        breaker_record(breaker, &endpoint, tracker_url, None);
+                        breaker_record(breaker, &endpoint, tracker_url, &job.info_hash, None);
                         cache.count_ok(&host);
                         // UDP (BEP 15) has no `min interval`: None, not 0.
                         cache.record_interval(
@@ -1081,7 +1105,13 @@ pub(super) async fn announce_one(
                         // "unregistered torrent" in a row -- 35 seconds of a
                         // race's registration retries -- would set the whole
                         // host aside for ten minutes.
-                        breaker_record(breaker, &endpoint, tracker_url, Some((kind, e.as_str())));
+                        breaker_record(
+                            breaker,
+                            &endpoint,
+                            tracker_url,
+                            &job.info_hash,
+                            Some((kind, e.as_str())),
+                        );
                         if event != "stopped"
                             && (proves_alive(kind)
                                 || book::is_refusal(&e)
@@ -1792,6 +1822,26 @@ mod announce_one_tests {
             "I2P SAM disconnected; restart the daemon",
         ] {
             assert!(!server_answered(met), "{met}");
+        }
+    }
+
+    /// The status is read where it is written, not in the words around it.
+    #[test]
+    fn a_server_that_is_down_is_told_by_its_status() {
+        for down in [
+            "http 502 Bad Gateway",
+            "http 503 Service Unavailable: busy [retry-after 60s]",
+            "v4: http request: timed out | v6: http 504 Gateway Timeout",
+        ] {
+            assert!(server_down(down), "{down}");
+        }
+        for up in [
+            "http 500 Internal Server Error",
+            "http 404 Not Found: http 503 Service Unavailable",
+            "http request: error 503 ",
+            "response not a dict",
+        ] {
+            assert!(!server_down(up), "{up}");
         }
     }
 
@@ -3354,13 +3404,13 @@ mod announce_one_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// A tracker that answers every announce with a bare HTTP status.
+    /// A tracker that answers every announce, on any path, with a bare HTTP
+    /// status.
     async fn status_tracker(status: u16, retry_after: Option<&'static str>) -> Recording {
         let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let s2 = seen.clone();
-        let app = axum::Router::new().route(
-            "/announce",
-            axum::routing::get(move |axum::extract::RawQuery(q): axum::extract::RawQuery| {
+        let app = axum::Router::new().fallback(
+            move |axum::extract::RawQuery(q): axum::extract::RawQuery| {
                 let s3 = s2.clone();
                 async move {
                     s3.lock().unwrap().push(q.unwrap_or_default());
@@ -3374,7 +3424,7 @@ mod announce_one_tests {
                     }
                     r
                 }
-            }),
+            },
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3517,6 +3567,9 @@ mod announce_one_tests {
             (404, ""),
             (403, "no"),
             (500, ""),
+            (502, ""),
+            (503, ""),
+            (504, ""),
             (200, "<html>home</html>"),
         ]
         .into_iter()
@@ -3629,6 +3682,49 @@ mod announce_one_tests {
         age_book(&mgr, &hash, 60);
         run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
         assert_eq!(second.queries().len(), 2, "the fail-over is due again");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// ⭐ A tracker that gives each torrent its own announce URL, and whose
+    /// server is down behind its gateway: no URL fails five times, the server
+    /// does. Any other status stays the business of the URL asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_server_that_is_down_is_set_aside_whatever_the_url() {
+        for (status, asked) in [
+            (502, 5),
+            (503, 5),
+            (504, 5),
+            (520, 5),
+            (524, 5),
+            (500, 8),
+            (404, 8),
+        ] {
+            let t = status_tracker(status, None).await;
+            let (mgr, root) = manager(&format!("own{status}"));
+            let (policy, breaker, cache) = parts();
+            for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+                let hash = add(&mgr, name, &t.url.replace("announce", name));
+                run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+            }
+            assert_eq!(t.queries().len(), asked, "{status}");
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    /// ⭐ One URL that answers 503, however many torrents insist on it, does not
+    /// set aside the server that answers the others.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_url_that_is_down_does_not_set_its_server_aside() {
+        let t = tracker_with_other_paths(503, "").await;
+        let (mgr, root) = manager("oneurl503");
+        let (policy, breaker, cache) = parts();
+        for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+            let hash = add(&mgr, name, &t.url.replace("announce", "x"));
+            run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        }
+        let honest = add(&mgr, "honest", &t.url);
+        run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &honest).await;
+        assert_eq!(t.queries().len(), 1, "the tracker itself was not asked");
         let _ = std::fs::remove_dir_all(root);
     }
 
