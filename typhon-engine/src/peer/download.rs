@@ -93,8 +93,9 @@ impl Window {
 ///
 /// 120 s, not less: a piece's first block can wait behind a full pipeline of
 /// the previous one (32 blocks, 512 KiB), so a peer delivering 4.3 KiB/s still
-/// gets each piece's first block in time. A wider `Window` holds about a second
-/// of what the peer was delivering. Not more: it is well inside the
+/// gets each piece's first block in time. A `Window` opened wide by a peer that
+/// then drops under 68 KiB/s (500 blocks in 120 s) loses it the pieces at the
+/// end of its queue: others may take them, or this peer again once caught up. Not more: it is well inside the
 /// 300 s idle timeout, so it bites before a silent peer would be dropped
 /// anyway, and it bounds what a stalled torrent can hold to two minutes of
 /// whatever its peers sent.
@@ -2993,13 +2994,17 @@ mod poison_tests {
     /// A torrent whose every piece is `good()`, its hash table in the store,
     /// so a wrong piece fails its hash rather than the write.
     fn torrent(num_pieces: u32) -> Arc<TorrentState> {
+        torrent_of(num_pieces, PIECE)
+    }
+
+    fn torrent_of(num_pieces: u32, piece_length: u32) -> Arc<TorrentState> {
         let t = Arc::new(TorrentState::new(
             TorrentMeta {
                 info_hash: [5u8; 20],
                 name: "t".into(),
                 num_pieces,
-                piece_length: PIECE,
-                total_size: num_pieces as u64 * PIECE as u64,
+                piece_length,
+                total_size: num_pieces as u64 * piece_length as u64,
                 files: Vec::new(),
                 trackers: Vec::new(),
                 url_list: Vec::new(),
@@ -3014,7 +3019,7 @@ mod poison_tests {
         ));
         t.status
             .store(TorrentStatus::Downloading as u8, Ordering::Relaxed);
-        let h = Sha1::digest(good());
+        let h = Sha1::digest(vec![0x5A; piece_length as usize]);
         let mut blob = format!("d4:infod6:pieces{}:", num_pieces * 20).into_bytes();
         for _ in 0..num_pieces {
             blob.extend_from_slice(&h);
@@ -3080,6 +3085,52 @@ mod poison_tests {
             }
             assert_eq!(mem.committed(), 0);
         }
+    }
+
+    /// ⭐ A lone peer fast enough to be asked for 500 blocks drops at once to
+    /// three a second. It cannot answer them before the stall delay: pieces at
+    /// the end of its queue are taken back while it still sends. The download
+    /// must finish all the same, with next to nothing fetched twice.
+    #[test]
+    fn a_fast_peer_that_turns_slow_still_finishes() {
+        const PIECES: u32 = 16;
+        const BLOCKS: u32 = PIECES * 64;
+        let t = torrent_of(PIECES, 64 * BLOCK_SIZE);
+        let picker = t.picker.get().unwrap();
+        let mut a = peer(&t);
+        a.on_reqq(500);
+        a.window.size = 500;
+        let mut wire: VecDeque<_> = a.get_requests().into();
+        assert_eq!(wire.len(), 500);
+
+        let step = Duration::from_millis(333);
+        let (rt, block) = (rt(), vec![0x5A; BLOCK_SIZE as usize]);
+        let (mut sent, mut taken_back) = (0u32, 0usize);
+        while !picker.lock().unwrap().is_complete() {
+            // The clock is moved by ageing what the session remembers.
+            for s in a.started.values_mut() {
+                s.since -= step;
+            }
+            a.window.since = a.window.since.map(|t| t - step);
+            for (_, until) in &mut a.cooling {
+                *until -= step;
+            }
+            a.empty_pick_at -= step;
+            for p in a.started.keys() {
+                picker.lock().unwrap().age_fetch(*p, step);
+            }
+            if let Some((i, b, _)) = wire.pop_front() {
+                sent += 1;
+                rt.block_on(a.on_piece(i, b, &block));
+            }
+            let cancels = a.release_stalled(Instant::now());
+            taken_back += cancels.len();
+            wire.retain(|r| !cancels.contains(r));
+            wire.extend(a.get_requests());
+            assert!(sent < 2 * BLOCKS, "the same pieces go round");
+        }
+        assert!(taken_back > 0, "the case this test is about did not happen");
+        assert!(sent <= BLOCKS + 64, "{sent} blocks sent for {BLOCKS}");
     }
 
     /// A task that panicked holding the picker poisons it. The destructor of
