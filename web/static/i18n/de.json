@@ -1,4 +1,6 @@
 {
+  "Unreadable in the config file: off the network": "In der Konfigurationsdatei nicht lesbar: vom Netz getrennt",
+  "A key of this engine's block in the config file cannot be read. Correct it, then restart.": "Ein Schlüssel im Block dieser Engine ist in der Konfigurationsdatei nicht lesbar. Korrigiere ihn und starte dann neu.",
   "Duplicate data": "Doppelte Daten",
   "about {d} left": "noch etwa {d}",
   "Actions": "Aktionen",

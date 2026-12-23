@@ -182,6 +182,22 @@ pub const UDP_BEHIND_PROXY: &str = typhon_engine::tracker::udp::UDP_PROXIED_REFU
 /// the operator hears it when saving rather than finding fewer peers later.
 pub const DHT_OFF_BEHIND_PROXY: &str = "DHT is off behind the SOCKS5 proxy: it is plain UDP, which the proxy does not carry, and DHT nodes would see this host's address. Peer exchange (PEX) stays on, it goes through the proxied peer connections.";
 
+/// The engines kept off the network because a key that decides how they leave
+/// has a value of the wrong type, each with its keys.
+pub fn unreadable_ways_out(cfg: &Config) -> Vec<String> {
+    cfg.local_engines()
+        .iter()
+        .map(|e| (&e.id, cfg.unreadable_way_out(&e.id)))
+        .filter(|(_, keys)| !keys.is_empty())
+        .map(|(id, keys)| {
+            format!(
+                "{id}: kept off the network, {} has a value of the wrong type in its block of the config file. Correct it there, then restart.",
+                keys.join(", ")
+            )
+        })
+        .collect()
+}
+
 /// What the operator should know about the config now on disk, said when
 /// they save it rather than discovered later on the Trackers tab.
 ///
@@ -214,6 +230,7 @@ pub fn warnings(cfg: &Config, has_udp: &dyn Fn(&str) -> bool) -> Vec<String> {
     if mode == "proxy_v2" && cfg.race.socks5_outbound_host.trim().is_empty() {
         out.push("No SOCKS5 proxy is set: incoming peers come through the relay, but outgoing connections and announces leave directly.".to_string());
     }
+    out.extend(unreadable_ways_out(cfg));
     // Said when saved, not discovered as an engine that seeds nothing.
     for v in crate::killswitch::plan(cfg).engines {
         if let Some(why) = v.exit.blocked {

@@ -4259,7 +4259,7 @@ async function updateNodes() {
                      <td><strong>${esc(e.id)}</strong></td>
                      <td>${esc(e.role)}</td>
                      <td>${e.network === "i2p" ? "-" : (e.listen_port || "-")}</td>
-                     <td>${esc(e.network === "i2p" ? "I2P SAM · " + e.i2p_sam : (e.bind_interface || "any"))}</td>
+                     <td>${esc(e.network === "i2p" ? "I2P SAM · " + e.i2p_sam : (_ifaceName(e.bind_interface) || "any"))}</td>
                      <td>${e.network === "i2p" ? "-" : (e.enable_ipv6 ? "yes" : "no")}</td>
                      <td>${e.listening
                         ? `<span class="sev sev-green"></span><span class="sev-label">listening</span>`
@@ -4319,6 +4319,14 @@ async function showEngineForm() {
         i.placeholder = t("Linux only");
         i.title = _bindIfaceWhy();
     }
+}
+
+// What the daemon answers as the interface of an engine whose way out cannot be
+// read in the config file (NO_WAY_OUT, config.rs). Sent back as is, it leaves
+// the file alone; shown, it is said in words.
+const _NO_WAY_OUT = "unreadable/key";
+function _ifaceName(name) {
+    return name === _NO_WAY_OUT ? t("Unreadable in the config file: off the network") : name;
 }
 
 // Whether `bind_interface` can be applied on this host (`/api/network/mode`).
@@ -10113,14 +10121,14 @@ function _configEngineNetworkMarkup(engines, measured, cfg, interfaces = [], sup
         const status = probe.state === "ok" && probe.exit_ip ? "" : `<span class="sr-desc">${esc(_netStateWord(probe.state || "unknown"))}</span>`;
         return `<div class="settings-row" style="flex-wrap:wrap;gap:12px">
             <div class="sr-label"><strong>${esc(e.id)} · ${esc(e.role)}</strong>
-                <div class="sr-desc">${esc(t("Active interface"))}: ${esc(e.bind_interface || t("Default interface"))}</div>
+                <div class="sr-desc">${esc(t("Active interface"))}: ${esc(_ifaceName(e.bind_interface) || t("Default interface"))}</div>
                 <div class="sr-desc">${esc(policy)}</div></div>
             <div class="sr-field" style="display:flex;flex-wrap:wrap;gap:12px;align-items:center">
                 <select id="config-net-${i}" style="width:auto;min-width:180px;max-width:100%;flex:0 1 240px" aria-label="${esc(t("Network interface"))} ${esc(e.id)}"${supported ? "" : " disabled"}>${options}</select>
                 <button class="btn-small" data-engine="${esc(e.id)}" data-index="${i}" data-on-click="saveConfigEngineNetwork(this.dataset.engine, this.dataset.index)"${supported ? "" : " disabled"}>${t("Save")}</button>
                 <span>${esc(t("Exit IP"))}: ${esc(probe.exit_ip ? incoExitIP(probe.exit_ip) : "—")}</span>${status}
             </div>
-            <div id="config-net-result-${i}" role="status" class="sr-desc" style="flex-basis:100%">${pending ? esc(t("Saved interface differs from the active one. Restart to apply.")) : ""}</div>
+            <div id="config-net-result-${i}" role="status" class="sr-desc" style="flex-basis:100%">${e.bind_interface === _NO_WAY_OUT ? esc(t("A key of this engine's block in the config file cannot be read. Correct it, then restart.")) : pending ? esc(t("Saved interface differs from the active one. Restart to apply.")) : ""}</div>
         </div>`;
     }).join("");
 }
@@ -12579,7 +12587,7 @@ function _netSelect(id, label, value, options, hint) {
     const opts = options.slice();
     if (value && !opts.includes(value)) opts.push(value);
     let html = `<option value=""${value ? "" : " selected"}>${esc(t("Select an interface"))}</option>`;
-    for (const o of opts) html += `<option value="${esc(o)}"${o === value ? " selected" : ""}>${esc(o)}</option>`;
+    for (const o of opts) html += `<option value="${esc(o)}"${o === value ? " selected" : ""}>${esc(_ifaceName(o))}</option>`;
     return `<div class="settings-row">
         <div class="sr-label"><span class="sr-key">${esc(t(label))}</span>${hint ? `<span class="sr-desc">${esc(t(hint))}</span>` : ""}</div>
         <div class="sr-field"><select class="sr-input" id="${id}">${html}</select></div>
@@ -13057,7 +13065,7 @@ function netModeCollectExtras() {
         return {
             id: e.id,
             role: e.role,
-            bind_interface: !_bindIfaceOK() ? "" : iface ? iface.value.trim() : (e.bind_interface || ""),
+            bind_interface: !_bindIfaceOK() && e.bind_interface !== _NO_WAY_OUT ? "" : iface ? iface.value.trim() : (e.bind_interface || ""),
             listen_port: port ? Number(port.value || 0) : (e.listen_port || 0),
         };
     });
@@ -13523,7 +13531,7 @@ function _netPanelRowsMarkup(engines) {
         const i2p = e.network === "i2p";
         const addresses = i2p ? esc(t("No public IP (I2P)"))
             : [e.exit_ip, e.exit_ip_v6].filter(Boolean).map(ip => esc(incoExitIP(ip))).join("<br>") || esc(t("Exit address unknown"));
-        const where = e.bind_interface ? " · " + esc(e.bind_interface) : "";
+        const where = e.bind_interface ? " · " + esc(_ifaceName(e.bind_interface)) : "";
         const port = e.listen_port ? " · " + esc(t("port {port}", {port: e.listen_port})) : "";
         const state = i2p ? (e.state === "ok" ? t("I2P session active") : t("I2P session unavailable")) : _netStateWord(e.state);
         return `<div class="net-row">

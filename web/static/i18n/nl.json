@@ -1,4 +1,6 @@
 {
+  "Unreadable in the config file: off the network": "Onleesbaar in het configuratiebestand: van het netwerk gehouden",
+  "A key of this engine's block in the config file cannot be read. Correct it, then restart.": "Een sleutel in het blok van deze engine is onleesbaar in het configuratiebestand. Corrigeer die en herstart daarna.",
   "Duplicate data": "Dubbele gegevens",
   "about {d} left": "nog ongeveer {d}",
   "Actions": "Acties",

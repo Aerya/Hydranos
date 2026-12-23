@@ -394,3 +394,156 @@ async fn a_reset_over_an_unreadable_file_keeps_what_is_running() {
         "the file as it was is still backed up"
     );
 }
+
+/// A node whose extra engine has `block` as its own session.
+fn with_vpn7(tag: &str, block: &str) -> TestState {
+    let s = state_from(
+        tag,
+        &format!(
+            "[daemon]\napi_key = \"{KEY}\"\nkill_switch = false\n\
+             [race]\nlisten_port = 16171\n[hoard]\nlisten_port = 16172\n\
+             [[engine]]\nname = \"vpn7\"\nrole = \"race\"\n\
+             [engine.session]\nlisten_port = 16999\n{block}\n"
+        ),
+    );
+    assert_eq!(way_out(&s), crate::config::NO_WAY_OUT, "control: {block}");
+    s
+}
+
+fn way_out(s: &TestState) -> String {
+    let engines = s.cfg().local_engines();
+    let e = engines.into_iter().find(|e| e.id == "vpn7").unwrap();
+    e.session.bind_interface
+}
+
+/// What the file still says after a save, and what the engine makes of it.
+fn assert_kept(s: &TestState, block: &str, what: &str) {
+    let text = std::fs::read_to_string(&s.config_path).unwrap();
+    for line in block.lines() {
+        assert!(
+            text.lines().any(|l| l.trim() == line),
+            "{what}: {line:?} is gone from\n{text}"
+        );
+    }
+    assert!(!text.contains(crate::config::NO_WAY_OUT), "{what}:\n{text}");
+    assert_eq!(way_out(s), crate::config::NO_WAY_OUT, "{what}: {block}");
+}
+
+async fn network_tab(s: &TestState) -> serde_json::Value {
+    let r = get_network_mode(State(s.state.clone()), RawQuery(None), keyed(KEY)).await;
+    body_json(r).await
+}
+
+/// Save the Network tab as the page does: everything it was given, with one
+/// port changed.
+async fn save_network_tab(s: &TestState, extras: &serde_json::Value) -> serde_json::Value {
+    let body = serde_json::json!({
+        "mode": "direct",
+        "fields": {"race_listen_port": 16171, "hoard_listen_port": 16555},
+        "extra_engines": extras,
+    });
+    let r = post_network_mode(
+        State(s.state.clone()),
+        RawQuery(None),
+        keyed(KEY),
+        body.to_string(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(s.cfg().hoard.listen_port, 16555);
+    body_json(r).await
+}
+
+const UNREADABLE_WAYS_OUT: &[(&str, &str)] = &[
+    ("bind_interface", "bind_interface = 5"),
+    (
+        "socks5_outbound_host",
+        "bind_interface = \"lo\"\nsocks5_outbound_host = 5",
+    ),
+    (
+        "wireguard_enabled",
+        "wireguard_enabled = \"yes\"\nwireguard_config = \"a.conf\"",
+    ),
+    ("allow_direct", "allow_direct = \"false\""),
+];
+
+/// Saving another setting of the Network tab leaves an engine whose way out
+/// cannot be read as it was: the file keeps what its owner wrote, the engine
+/// stays off the network, and both answers say so.
+#[tokio::test]
+async fn a_network_save_keeps_a_way_out_that_cannot_be_read() {
+    for (key, block) in UNREADABLE_WAYS_OUT {
+        let s = with_vpn7(&format!("cfgw-wayout-{key}"), block);
+        let page = network_tab(&s).await;
+        let saved = save_network_tab(&s, &page["extra_engines"]).await;
+        assert_kept(&s, block, key);
+        for answer in [&page, &saved] {
+            let said = answer["warnings"].to_string();
+            assert!(said.contains("vpn7") && said.contains(key), "{key}: {said}");
+        }
+        let verdict = page["kill_switch"]["engines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["engine"] == "vpn7")
+            .unwrap()["how"]
+            .to_string();
+        assert!(verdict.contains("kept off the network"), "{key}: {verdict}");
+    }
+}
+
+/// The daemon traffic card sends every engine's "Direct on purpose" box.
+#[tokio::test]
+async fn an_egress_save_keeps_an_allow_direct_that_cannot_be_read() {
+    let block = "allow_direct = \"false\"";
+    let s = with_vpn7("cfgw-wayout-egress", block);
+    let body = r#"{"egress":"direct","allow_direct":{"race":false,"vpn7":false}}"#;
+    let r = crate::killswitch::post_egress(
+        State(s.state.clone()),
+        RawQuery(None),
+        keyed(KEY),
+        body.to_string(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(s.cfg().daemon.egress, "direct", "control: it saved");
+    assert_kept(&s, block, "egress");
+}
+
+/// The WireGuard block sends "none" for an engine it shows as unassigned.
+#[tokio::test]
+async fn a_wireguard_save_keeps_a_way_out_that_cannot_be_read() {
+    for (key, block) in UNREADABLE_WAYS_OUT {
+        let s = with_vpn7(&format!("cfgw-wayout-wg-{key}"), block);
+        let body = serde_json::json!({"engines": [
+            {"engine_id": "hoard", "assignment": "direct"},
+            {"engine_id": "vpn7", "assignment": "none", "config_file": ""},
+        ]});
+        let r = post_wireguard_engines(
+            State(s.state.clone()),
+            RawQuery(None),
+            keyed(KEY),
+            body.to_string(),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let said = body_json(r).await["warnings"].to_string();
+        assert!(s.cfg().hoard.allow_direct, "control: it saved");
+        assert_kept(&s, block, key);
+        assert!(said.contains("vpn7") && said.contains(key), "{key}: {said}");
+    }
+}
+
+/// An interface picked for the engine, or none, replaces the unreadable value.
+#[tokio::test]
+async fn picking_an_interface_corrects_the_unreadable_one() {
+    for picked in ["lo", ""] {
+        let s = with_vpn7("cfgw-wayout-pick", "bind_interface = 5");
+        let extras = serde_json::json!([{"id": "vpn7", "bind_interface": picked}]);
+        let saved = save_network_tab(&s, &extras).await;
+        assert_eq!(way_out(&s), picked);
+        assert!(s.cfg().unreadable_engine_keys().is_empty());
+        assert!(!saved["warnings"].to_string().contains("vpn7"), "{saved}");
+        assert_eq!(saved["restart_required"], true, "{saved}");
+    }
+}

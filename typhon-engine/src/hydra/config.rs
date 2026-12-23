@@ -1722,6 +1722,36 @@ impl Config {
             })
             .collect()
     }
+
+    /// The keys that leave engine `id` with [`NO_WAY_OUT`]; none for an engine
+    /// whose way out can be read.
+    pub fn unreadable_way_out(&self, id: &str) -> Vec<String> {
+        self.agent
+            .iter()
+            .chain(self.engine.iter())
+            .filter(|a| a.addr.trim().is_empty() && a.local_id() == id)
+            .filter_map(|a| {
+                Some(merge_session(
+                    self.profile_for_role(a.role.trim())?,
+                    &a.session,
+                ))
+            })
+            .filter(|(s, _)| s.bind_interface == NO_WAY_OUT)
+            .flat_map(|(_, unreadable)| unreadable)
+            .filter(|k| WAY_OUT_KEYS.contains(&k.as_str()))
+            .collect()
+    }
+}
+
+/// Remove `key` from the own block of engine `id`, for a save that did not
+/// choose a way out for this engine. While that way cannot be read the block
+/// stays whole: without the unreadable key the engine would leave by its
+/// role's way or by the default route, and the others go with it.
+pub fn drop_engine_key(doc: &str, id: &str, key: &str) -> String {
+    if toml::from_str::<Config>(doc).is_ok_and(|c| !c.unreadable_way_out(id).is_empty()) {
+        return doc.to_string();
+    }
+    crate::tomledit::delete_agent_session_key(doc, id, key).unwrap_or_else(|| doc.to_string())
 }
 
 impl Agent {

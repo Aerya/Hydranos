@@ -1,4 +1,6 @@
 {
+  "Unreadable in the config file: off the network": "Ilegible en el archivo de configuración: fuera de la red",
+  "A key of this engine's block in the config file cannot be read. Correct it, then restart.": "Una clave del bloque de este motor es ilegible en el archivo de configuración. Corrígela y reinicia.",
   "Duplicate data": "Datos duplicados",
   "about {d} left": "quedan unos {d}",
   "Actions": "Acciones",

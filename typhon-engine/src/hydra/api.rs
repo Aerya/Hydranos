@@ -9339,6 +9339,11 @@ async fn post_wireguard_engines(
             }
             _ => vec!["wireguard_enabled", "allow_direct"],
         };
+        // Shown as "none" because its way out cannot be read: sent back, that
+        // is not a choice, and its block stays as it is.
+        if assignment == "none" && !cfg.unreadable_way_out(&id).is_empty() {
+            continue;
+        }
         if assignment == "none" {
             warnings.push(format!("{id}: no tunnel and not direct. The kill switch keeps this engine off the network until it is given one."));
         }
@@ -9383,9 +9388,7 @@ async fn post_wireguard_engines(
                     out = crate::tomledit::delete_toml_key(&out, section, key);
                 }
                 for id in &extra_ids {
-                    if let Some(next) = crate::tomledit::delete_agent_session_key(&out, id, key) {
-                        out = next;
-                    }
+                    out = crate::config::drop_engine_key(&out, id, key);
                 }
             }
             out = crate::tomledit::set_toml_table(
@@ -9405,6 +9408,7 @@ async fn post_wireguard_engines(
         );
     }
     let now = state.cfg();
+    warnings.extend(crate::netmode::unreadable_ways_out(&now));
     let running: Vec<(String, crate::config::Session)> = state
         .engines
         .engines()
@@ -18537,7 +18541,10 @@ fn interface_pin_allowed(supported: bool, body: &serde_json::Value) -> Result<()
             serde_json::Value::Object(m) => {
                 for (k, x) in m {
                     match x.as_str() {
-                        Some(s) if k.ends_with("bind_interface") && !s.trim().is_empty() => {
+                        Some(s)
+                            if k.ends_with("bind_interface")
+                                && !["", crate::config::NO_WAY_OUT].contains(&s.trim()) =>
+                        {
                             out.push(s.trim().to_string())
                         }
                         _ => named(x, out),
@@ -18875,9 +18882,7 @@ async fn post_network_mode(
                 out = crate::tomledit::delete_toml_key(&out, section, key);
             }
             for id in &extra_ids {
-                if let Some(next) = crate::tomledit::delete_agent_session_key(&out, id, key) {
-                    out = next;
-                }
+                out = crate::config::drop_engine_key(&out, id, key);
             }
         }
         out = crate::tomledit::set_toml_table(
@@ -18903,7 +18908,13 @@ async fn post_network_mode(
                     }
                 }
             }
-            if let Some(i) = e.get("bind_interface").and_then(|v| v.as_str()) {
+            // The stand-in for a way out that cannot be read is sent back by a
+            // save that changed something else: it is nobody's choice.
+            if let Some(i) = e
+                .get("bind_interface")
+                .and_then(|v| v.as_str())
+                .filter(|i| i.trim() != crate::config::NO_WAY_OUT)
+            {
                 if let Some(next) =
                     crate::tomledit::set_agent_session_key(&out, id, "bind_interface", &q(i))
                 {
