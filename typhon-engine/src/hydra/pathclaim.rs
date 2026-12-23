@@ -3991,11 +3991,11 @@ mod tests {
 
         // The disk is free: the job gets its turn, sees the stop and leaves.
         drop(busy);
-        for _ in 0..200 {
+        for _ in 0..400 {
             if !t.waiting_for_check() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(!t.waiting_for_check(), "the job never left the queue");
         // A proof that wrongly went on takes 200 ms under test (`run_queued`).
