@@ -291,9 +291,9 @@ fn handshake_saying(
 }
 
 /// The handshake of a private torrent that is a partial seed on an engine with
-/// no listen port: BEP 21's `upload_only: 1` and nothing else. `m` is there because BEP 10 readers
-/// expect it (ours drops a handshake without one), and it is empty: no PEX, no
-/// metadata, no hole punch is offered.
+/// no listen port: BEP 21's `upload_only: 1` and nothing else. `m` is there
+/// because BEP 10 readers expect it (ours drops a handshake without one), and it
+/// is empty: no PEX, no metadata, no hole punch is offered.
 pub fn build_upload_only_handshake() -> Vec<u8> {
     let mut root = BTreeMap::new();
     root.insert(b"m".to_vec(), Bencode::Dict(BTreeMap::new()));
