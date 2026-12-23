@@ -896,6 +896,7 @@
   "nothing to do": "niente da fare",
   "Edit tags": "Modifica tag",
   "Remove {n} torrents?": "Rimuovere {n} torrent?",
+  "Remove {n} torrent and delete its files?": "Rimuovere {n} torrent ed eliminarne i file?",
   "Remove {n} torrents and delete their files?": "Rimuovere {n} torrent ed eliminarne i file?",
   "Force download": "Forza download",
   "Stop forcing": "Smetti di forzare",

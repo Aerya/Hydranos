@@ -6407,9 +6407,10 @@ async function _removeSelected(deleteFiles) {
     const n = _selCount();
     const selection = _selectionPayload();
     const hashes = new Set([..._selected.values()].map(v => _selHash(v)));
-    if (n > BULK_CONFIRM_THRESHOLD) {
+    // Deleted files do not come back: that is asked from the first torrent on.
+    if (deleteFiles || n > BULK_CONFIRM_THRESHOLD) {
         if (!await hydraConfirm(deleteFiles
-            ? t("Remove {n} torrents and delete their files?", { n: fmtInt(n) })
+            ? tp(n, "Remove {n} torrent and delete its files?", "Remove {n} torrents and delete their files?", { n: fmtInt(n) })
             : t("Remove {n} torrents?", { n: fmtInt(n) }), undefined, t("Remove"), true)) return;
     }
     const j = await _runSelection("remove", { delete_files: !!deleteFiles },
