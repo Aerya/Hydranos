@@ -131,6 +131,9 @@ pub struct WebseedState {
     /// is on a local address and resolves the name where internal services
     /// are. `start` sets it from the config (`names_refused_behind_proxy`).
     names_refused: std::sync::atomic::AtomicBool,
+    /// Whose turn it is to book under the engine's or the client's download
+    /// cap: one torrent at a time (see `book`).
+    booking: tokio::sync::Mutex<()>,
 }
 
 impl WebseedState {
@@ -710,6 +713,40 @@ tokio::task_local! {
     static MOVED: std::cell::Cell<u64>;
 }
 
+/// Book `bytes` on the download caps of `t`, half a second's worth at a time,
+/// each waited for before the next is booked, as long as `keep` says so.
+/// Answers how many were booked.
+///
+/// A peer waits behind whatever is booked, and gives its pieces back after
+/// `PIECE_STALL_TIMEOUT` without a block. Whatever the size of a piece, all it
+/// ever finds ahead of it here is one such step.
+///
+/// Under a cap shared with other torrents they book in turn: together they
+/// would put a step each in front of the peers, and all wait for their first
+/// piece until every one of them had enough for its own.
+async fn book(t: &TorrentState, ws: &WebseedState, bytes: u64, keep: impl Fn() -> bool) -> u64 {
+    let Some(rate) = t.rate_chain(Dir::Down).narrowest() else {
+        return 0;
+    };
+    let _turn = if bytes == 0 || t.rate_limits().1 == rate {
+        None
+    } else {
+        Some(ws.booking.lock().await)
+    };
+    let mut booked = 0;
+    while booked < bytes && keep() {
+        // Read anew at each step: a cap may be set, changed or lifted meanwhile.
+        let chain = t.rate_chain(Dir::Down);
+        let Some(rate) = chain.narrowest() else {
+            break;
+        };
+        let step = (rate / 2).clamp(1, SPAN_TARGET_BYTES).min(bytes - booked);
+        ratelimit::acquire(step, &chain).await;
+        booked += step;
+    }
+    booked
+}
+
 /// Why a walk of the mirrors ended without the span.
 struct WalkEnd {
     err: String,
@@ -812,6 +849,21 @@ fn files_in_span(meta: &TorrentMeta, first: u32, last: u32) -> usize {
     meta.files[lo..hi].iter().filter(|f| f.length > 0).count()
 }
 
+/// Under a download cap: the byte target of a run that starts at `first`, and
+/// the most such a run can take. `slice` bytes rounded up to whole pieces, a
+/// piece being the least a run can be.
+fn run_cost(meta: &TorrentMeta, first: Option<u32>, max_pieces: u32, slice: u64) -> (u64, u64) {
+    let piece = (meta.piece_length as u64).max(1);
+    let pieces = slice
+        .clamp(1, SPAN_TARGET_BYTES)
+        .div_ceil(piece)
+        .min(max_pieces as u64)
+        .min(SPAN_MAX_PIECES as u64);
+    let target = pieces * piece;
+    let left = first.map_or(0, |i| meta.total_size.saturating_sub(i as u64 * piece));
+    (target, target.min(left))
+}
+
 /// `reserve_run_of` with the usual byte target.
 #[cfg(test)]
 fn reserve_run(
@@ -883,6 +935,22 @@ async fn drive_torrent(
     disk: &Arc<DiskManager>,
     ws: &WebseedState,
 ) -> Result<u32, String> {
+    let mut owed = 0;
+    let out = drive_runs(client, t, disk, ws, &mut owed).await;
+    book(t, ws, owed, || true).await;
+    out
+}
+
+/// The runs of `drive_torrent`. `owed` is what the mirrors sent beyond what was
+/// booked for it (a mirror that failed after it agreed, then another one): it
+/// is booked once no piece is held.
+async fn drive_runs(
+    client: &reqwest::Client,
+    t: &Arc<TorrentState>,
+    disk: &Arc<DiskManager>,
+    ws: &WebseedState,
+    owed: &mut u64,
+) -> Result<u32, String> {
     // Availability is deliberately NOT incremented anywhere for a webseed:
     // the swarm availability figure describes peers, and an HTTP mirror is
     // not one.
@@ -891,6 +959,8 @@ async fn drive_torrent(
     // This run's identity on the picker, as a peer session has one: its
     // releases cannot take a piece away from a peer that joined it.
     let owner = crate::torrent::piece_picker::new_owner();
+    // How long the last run waited for its bytes under a download cap.
+    let mut waited = Duration::ZERO;
 
     while budget > 0 {
         if !wants_webseed_in(t, ws) {
@@ -901,25 +971,30 @@ async fn drive_torrent(
             None => break,
         };
 
-        // The download caps, as the peers have them: half a second's worth is
+        // The download caps, as the peers have them: what the run will take is
         // booked and waited for BEFORE any piece is reserved, so a wait holds
-        // no piece and no memory. The booking is then corrected to the run,
-        // and to what the mirrors sent.
+        // no piece and no memory, and no debt is left for the peers to sit
+        // out. The booking is then corrected to the run, and to what the
+        // mirrors sent.
         let chain = t.rate_chain(Dir::Down);
-        let (target, booked) = match chain.narrowest() {
+        let (target, mut booked) = match chain.narrowest() {
             Some(rate) => {
-                if done > 0 && chain.behind() > CAP_PATIENCE {
+                if done > 0 && (waited > CAP_PATIENCE || chain.behind() > CAP_PATIENCE) {
                     break;
                 }
-                let slice = (rate / 2).clamp(BLOCK_SIZE as u64, SPAN_TARGET_BYTES);
-                ratelimit::acquire(slice, &chain).await;
+                let began = tokio::time::Instant::now();
+                book(t, ws, std::mem::take(owed), || true).await;
+                let first = picker.lock().unwrap().first_missing();
+                let (target, need) = run_cost(&t.meta, first, budget, rate / 2);
+                let booked = book(t, ws, need, || wants_webseed_in(t, ws)).await;
+                waited = began.elapsed();
                 if !wants_webseed_in(t, ws) {
-                    chain.give_back(slice);
+                    chain.give_back(booked);
                     break;
                 }
-                (slice, slice)
+                (target, Some(booked))
             }
-            None => (SPAN_TARGET_BYTES, 0),
+            None => (SPAN_TARGET_BYTES, None),
         };
 
         // Reserve a contiguous run of pieces. The picker chooses the head; the
@@ -932,7 +1007,11 @@ async fn drive_torrent(
             reserve_run_of(&mut p, &t.meta, owner, budget, target)
         };
         let span: u64 = run.iter().map(|&i| t.meta.piece_size(i) as u64).sum();
-        chain.settle(booked, span);
+        if let Some(b) = booked.as_mut() {
+            let kept = span.min(*b);
+            chain.settle(*b, kept);
+            *b = kept;
+        }
         if run.is_empty() {
             // Nothing missing, or the engine's budget is spent: come back when
             // pieces in flight have been written, not in a tight loop.
@@ -967,7 +1046,8 @@ async fn drive_torrent(
                 (walked, MOVED.with(|m| m.get()))
             })
             .await;
-        chain.settle(span, moved);
+        *owed += moved.saturating_sub(booked.unwrap_or(span));
+        chain.give_back(booked.unwrap_or(0).saturating_sub(moved));
         let (data, last_err, stopped) = match walked {
             Ok(d) => (Some(d), String::new(), false),
             Err(end) => (None, end.err, end.stopped),
@@ -2409,6 +2489,159 @@ mod gate_tests {
         assert!(out.unwrap_err().contains("internal address"));
         assert_eq!(ws.n_reqs.load(Ordering::Relaxed), 2000, "still counted");
         assert_eq!(URLS_BUILT.with(|n| n.get()), 0, "addresses built to count");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A torrent of one file cut in `piece`-byte pieces, with these mirrors.
+    fn mirrored(
+        mgr: &Arc<TorrentManager>,
+        name: &str,
+        (pieces, piece): (usize, usize),
+        urls: &[String],
+    ) -> Arc<TorrentState> {
+        let mut t = format!(
+            "d4:infod6:lengthi{}e4:name{}:{name}12:piece lengthi{piece}e6:pieces{}:",
+            pieces * piece,
+            name.len(),
+            pieces * 20
+        )
+        .into_bytes();
+        t.extend(std::iter::repeat_n(7u8, pieces * 20));
+        t.extend_from_slice(b"e8:url-listl");
+        for u in urls {
+            t.extend_from_slice(format!("{}:{u}", u.len()).as_bytes());
+        }
+        t.extend_from_slice(b"ee");
+        let (ih, _) = mgr.add_torrent_bytes(&t, "/tmp", false, false).unwrap();
+        let t = mgr.get(&ih).unwrap();
+        assert!(wants_webseed(&t), "the fixture must want its web seed");
+        t
+    }
+
+    /// The longest a peer's next block would have had to wait, looked at for
+    /// `during`.
+    async fn worst_wait(t: &TorrentState, during: Duration) -> Duration {
+        let began = std::time::Instant::now();
+        let mut worst = Duration::ZERO;
+        while began.elapsed() < during {
+            worst = worst.max(t.rate_chain(Dir::Down).behind());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        worst
+    }
+
+    /// Far below the delay after which a peer gives its pieces back.
+    const SHORT: Duration =
+        Duration::from_secs(crate::peer::download::PIECE_STALL_TIMEOUT.as_secs() / 8);
+
+    /// ⭐ Pieces that take minutes under the cap do not put the peers minutes
+    /// behind, however many torrents pull from a mirror.
+    #[tokio::test]
+    async fn large_pieces_do_not_put_the_peers_behind() {
+        // Connects, and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = [format!("http://{}/f", listener.local_addr().unwrap())];
+        let (mgr, root) = manager("largepieces");
+        mgr.rates().engine.down.set_rate(8 * 1024);
+        mgr.webseed().allow_internal.store(true, Ordering::Relaxed);
+        let disk = Arc::new(DiskManager::new(16));
+        let all: Vec<_> = (0..8)
+            .map(|i| mirrored(&mgr, &format!("large{i}"), (4, 1 << 20), &url))
+            .collect();
+        let mut tasks = tokio::task::JoinSet::new();
+        for t in all.clone() {
+            let (mgr, disk) = (mgr.clone(), disk.clone());
+            tasks.spawn(async move {
+                let _ = drive_torrent(&reqwest::Client::new(), &t, &disk, mgr.webseed()).await;
+            });
+        }
+        let worst = worst_wait(&all[0], Duration::from_secs(2)).await;
+        assert!(worst < SHORT, "a peer's next block would wait {worst:?}");
+        drop(tasks);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// ⭐ What a list of failing mirrors sent is charged to the cap a little at
+    /// a time too.
+    #[tokio::test]
+    async fn failing_mirrors_do_not_put_the_peers_behind() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = hits.clone();
+        // Agrees to send the range, and sends one byte.
+        let app = axum::Router::new().fallback(move || {
+            h.fetch_add(1, Ordering::Relaxed);
+            async { (axum::http::StatusCode::PARTIAL_CONTENT, "x") }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let urls: Vec<_> = (0..8).map(|i| format!("http://{addr}/m{i}")).collect();
+        let (mgr, root) = manager("failingmirrors");
+        mgr.rates().engine.down.set_rate(1024);
+        mgr.webseed().allow_internal.store(true, Ordering::Relaxed);
+        let t = mirrored(&mgr, "failing", (1, 32768), &urls);
+        let (m, u) = (mgr.clone(), t.clone());
+        let drive = tokio::spawn(async move {
+            let disk = Arc::new(DiskManager::new(16));
+            drive_torrent(&reqwest::Client::new(), &u, &disk, m.webseed()).await
+        });
+        let worst = worst_wait(&t, Duration::from_secs(3)).await;
+        assert_eq!(hits.load(Ordering::Relaxed), 8, "every mirror was asked");
+        assert!(worst < SHORT, "a peer's next block would wait {worst:?}");
+        assert!(!drive.is_finished(), "what was sent is still to be paid");
+        assert!(!t.picker.get().unwrap().lock().unwrap().is_pending(0));
+        drive.abort();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// ⭐ Mirrors that book large pieces under a shared cap keep to it, and a
+    /// peer goes on getting its blocks. A torrent waiting on a cap of its own
+    /// does not hold the others up.
+    #[tokio::test(start_paused = true)]
+    async fn mirrors_book_in_turn_and_a_peer_keeps_its_share() {
+        use crate::torrent::ratelimit::{Admit, Gate};
+        const RATE: u64 = 100 * 1024;
+        const PIECE: u64 = 4 << 20;
+        let (mgr, root) = manager("bookinturn");
+        mgr.rates().engine.down.set_rate(RATE);
+        let url = ["http://127.0.0.1:9/f".to_string()];
+        let slow = mirrored(&mgr, "slow", (1, PIECE as usize), &url);
+        slow.set_rate_limits(None, Some(1024));
+        let began = tokio::time::Instant::now();
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut own = tokio::task::JoinSet::new();
+        let m = mgr.clone();
+        own.spawn(async move { book(&slow, m.webseed(), PIECE, || true).await });
+        tokio::task::yield_now().await;
+        for i in 0..4 {
+            let t = mirrored(&mgr, &format!("turn{i}"), (1, PIECE as usize), &url);
+            let m = mgr.clone();
+            tasks.spawn(async move { book(&t, m.webseed(), PIECE, || true).await });
+        }
+        let t = mirrored(&mgr, "peer", (1, PIECE as usize), &url);
+        let (mut gate, mut last, mut gap, mut got) = (Gate::default(), began, Duration::ZERO, 0u64);
+        while !tasks.is_empty() {
+            match gate.admit(16384, &t.rate_chain(Dir::Down)) {
+                Admit::Now => {
+                    got += 16384;
+                    gap = gap.max(last.elapsed());
+                    last = tokio::time::Instant::now();
+                }
+                Admit::Wait(at) => tokio::time::sleep_until(at).await,
+            }
+            while let Some(n) = tasks.try_join_next() {
+                assert_eq!(n.unwrap(), PIECE);
+            }
+        }
+        assert!(gap < Duration::from_secs(5), "a block came after {gap:?}");
+        let (moved, took) = (4 * PIECE + got, began.elapsed().as_secs_f64());
+        assert!(
+            moved as f64 <= RATE as f64 * (took + 1.0),
+            "{moved} bytes in {took} s"
+        );
+        assert!(own.try_join_next().is_none(), "the slow one still waits");
         let _ = std::fs::remove_dir_all(root);
     }
 }
