@@ -600,6 +600,11 @@ fn graduate(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
             if let Some((_, why)) = plan.refusal() {
                 return Err(format!("{why}; nothing was moved"));
             }
+            if let (_, Some(why)) =
+                named_at_destination(state, &t, &metainfo, std::path::Path::new(&dest_root))
+            {
+                return Err(format!("{why}; nothing was moved"));
+            }
             // The torrent's own resume record, captured BEFORE it leaves the
             // engine: pieces, edited trackers, byte counters, seed time,
             // stopped state. 4.3 re-added the .torrent in seed mode instead,
@@ -696,8 +701,24 @@ fn graduate(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
     type Places = (std::path::PathBuf, std::path::PathBuf);
     let put_back = |moved: &[Places], copied: &[Places], why: String| -> String {
         let mut problems = Vec::new();
+        // What another torrent names there by now is no longer ours to remove.
+        let (named, _) =
+            named_at_destination(state, &transit, &metainfo, std::path::Path::new(&dest_root));
+        // What a run before this one copied and this one has not come to yet.
+        let earlier = files.iter().filter(|(from_path, to_path)| {
+            resumed
+                && from_path.exists()
+                && destination_taken(from_path, to_path)
+                && !copied.iter().any(|(_, c)| c == to_path)
+                && !named.contains(to_path)
+                && is_partial_copy_of(from_path, to_path)
+        });
         // The original of a copy never left.
-        for (_, to_path) in copied {
+        for (_, to_path) in copied
+            .iter()
+            .filter(|(_, to_path)| !named.contains(to_path))
+            .chain(earlier)
+        {
             if let Err(e) = std::fs::remove_file(to_path) {
                 tracing::warn!(file = %to_path.display(), error = %e, "a copy could not be removed");
             }
@@ -866,11 +887,20 @@ fn graduate(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
             .collect();
     }
     // From the last look at who reads the originals until they are gone, no
-    // add gets in.
-    let held = hold_source(&transit);
+    // add gets in, at either end.
+    let held = hold_both_ends(&transit, std::path::Path::new(&dest_root));
     let readers = read_by_another(state, &transit);
     if let (Some(why), false) = (&readers, adopted) {
         return Err(put_back(&moved, &copied, why.clone()));
+    }
+    // One added at the destination while the files were copied writes its own
+    // bytes over ours: the originals stay.
+    if !adopted {
+        if let (_, Some(why)) =
+            named_at_destination(state, &transit, &metainfo, std::path::Path::new(&dest_root))
+        {
+            return Err(put_back(&moved, &copied, why));
+        }
     }
     // Looked at again: it may have appeared while the files were copied.
     if let (Some(to_path), false) = (
@@ -2045,6 +2075,17 @@ fn move_data(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
         std::fs::write(path, bytes).unwrap();
     }
 
+    if let (_, Some(why)) = named_at_destination(state, &t, &metainfo, &plan.new_root) {
+        return Err(format!("{why}; nothing was moved"));
+    }
+    // What another torrent names there by now is no longer ours to remove.
+    let drop_copies = |copied: &[std::path::PathBuf]| {
+        let (named, _) = named_at_destination(state, &t, &metainfo, &plan.new_root);
+        for c in copied.iter().filter(|c| !named.contains(*c)) {
+            let _ = std::fs::remove_file(c);
+        }
+    };
+
     // 1. Copies, while it seeds.
     let mut copied: Vec<std::path::PathBuf> = Vec::new();
     let mut done: i64 = 0;
@@ -2055,18 +2096,14 @@ fn move_data(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
         if destination_taken(&f.from, &f.to) {
             if is_partial_copy_of(&f.from, &f.to) {
                 if let Err(e) = std::fs::remove_file(&f.to) {
-                    for c in &copied {
-                        let _ = std::fs::remove_file(c);
-                    }
+                    drop_copies(&copied);
                     return Err(format!(
                         "{} holds a partial copy that cannot be removed: {e}; the copies were removed, nothing moved",
                         f.to.display()
                     ));
                 }
             } else {
-                for c in &copied {
-                    let _ = std::fs::remove_file(c);
-                }
+                drop_copies(&copied);
                 return Err(format!(
                     "{} already holds another file; the copies were removed, nothing moved",
                     f.to.display()
@@ -2078,9 +2115,7 @@ fn move_data(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
         // `copy_new` creates the file exclusively and removes only the partial
         // file it created: nothing is removed here, whatever sits at `f.to`.
         if let Err(e) = crate::jobs::copy_new(&f.from, &f.to) {
-            for c in &copied {
-                let _ = std::fs::remove_file(c);
-            }
+            drop_copies(&copied);
             return Err(copy_failure(&f.from, &f.to, &e));
         }
         copied.push(f.to.clone());
@@ -2092,11 +2127,11 @@ fn move_data(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
 
     // From the last look at who reads the originals until they are gone, no
     // add gets in: a cross-seed added while they were copied is seen here.
-    let held = hold_source(&t);
-    if let Some(why) = read_by_another(state, &t) {
-        for c in &copied {
-            let _ = std::fs::remove_file(c);
-        }
+    // Nor one at the destination, whose bytes would go over the copies.
+    let held = hold_both_ends(&t, &plan.new_root);
+    let (_, at_destination) = named_at_destination(state, &t, &metainfo, &plan.new_root);
+    if let Some(why) = read_by_another(state, &t).or(at_destination) {
+        drop_copies(&copied);
         return Err(format!("{why}; the copies were removed, nothing moved"));
     }
 
@@ -2105,9 +2140,7 @@ fn move_data(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
     let original = match engine.manager.export_state(&ih) {
         Some(rd) => rd,
         None => {
-            for c in &copied {
-                let _ = std::fs::remove_file(c);
-            }
+            drop_copies(&copied);
             return Err(
                 "the engine no longer holds it; the copies were removed, nothing moved".into(),
             );
@@ -2120,9 +2153,7 @@ fn move_data(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
         && (original.bitfield != before.bitfield
             || original.total_downloaded != before.total_downloaded)
     {
-        for c in &copied {
-            let _ = std::fs::remove_file(c);
-        }
+        drop_copies(&copied);
         return Err(
             "the torrent received data while its files were being copied; stop it or let it \
              finish first; the copies were removed, nothing moved"
@@ -2133,9 +2164,7 @@ fn move_data(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
     carrying["files_present"] = plan.present_indices();
     // Looked at again: it may have appeared while the files were copied.
     if let Some(to) = stranger(&t.meta, &files, &original, &files_present(&carrying)) {
-        for c in &copied {
-            let _ = std::fs::remove_file(c);
-        }
+        drop_copies(&copied);
         return Err(format!(
             "{} already holds another file; the copies were removed, nothing moved",
             to.display()
@@ -2145,18 +2174,14 @@ fn move_data(state: &AppState, job: &crate::store::Job) -> Result<(), String> {
     // here and the re-import finishes the move from it when the job runs
     // again, instead of failing on a torrent no engine holds.
     if let Err(e) = set_carried_record(state, job, &carrying, Some(&original)) {
-        for c in &copied {
-            let _ = std::fs::remove_file(c);
-        }
+        drop_copies(&copied);
         return Err(format!(
             "cannot write down the torrent's record: {e}; the copies were removed, nothing moved"
         ));
     }
     let _in_transit = InTransit::enter(state, &hash, &engine_id, &t);
     if let Err(e) = engine.manager.remove_torrent(&ih, true) {
-        for c in &copied {
-            let _ = std::fs::remove_file(c);
-        }
+        drop_copies(&copied);
         return Err(format!(
             "the engine refused to release it: {e}; nothing moved"
         ));
@@ -2361,8 +2386,10 @@ fn finish_interrupted_move(
             }
         }
     }
-    let _held = hold_source(&transit);
-    if let Some(why) = read_by_another(state, &transit) {
+    let dest = std::path::Path::new(save_path);
+    let _held = hold_both_ends(&transit, dest);
+    let (_, at_destination) = named_at_destination(state, &transit, &metainfo, dest);
+    if let Some(why) = read_by_another(state, &transit).or(at_destination) {
         return Err(give_up(why));
     }
     if let Some(to) = stranger(&transit.meta, &files, &original, &present) {
@@ -2432,13 +2459,63 @@ fn torrent_of(
     ))
 }
 
-/// Hold the folder `t` reads its files from against every add, for the end of
-/// a move: from the last look at who reads them until they have left. The same
-/// hold an add takes, so a cross-seed is either seen by that look or added
-/// once the files are gone, and then finds them gone.
-fn hold_source(t: &typhon_engine::torrent::meta::TorrentState) -> crate::pathclaim::Reservation {
-    let root = t.save_path.read().clone();
-    crate::pathclaim::reserve(&root.join(t.meta.common_root().unwrap_or_default()))
+/// Hold the folder `t` reads its files from, and the one it goes to under
+/// `dest`, against every add, for the end of a move: from the last look at who
+/// else names them until the originals have left. The same hold an add takes,
+/// so a cross-seed is either seen by that look or added once the files are
+/// gone, and then finds them gone.
+fn hold_both_ends(
+    t: &typhon_engine::torrent::meta::TorrentState,
+    dest: &std::path::Path,
+) -> Vec<crate::pathclaim::Reservation> {
+    let top = t.meta.common_root().unwrap_or_default();
+    let source = t.save_path.read().join(&top);
+    crate::pathclaim::reserve_all(&[&source, &dest.join(&top)])
+}
+
+/// The files of `t` under `dest`, where a move takes them, that another torrent
+/// names: they are not the move's to remove. And why the move cannot end there:
+/// one of those torrents has other bytes, which it writes over the copies.
+fn named_at_destination(
+    state: &AppState,
+    t: &typhon_engine::torrent::meta::TorrentState,
+    metainfo: &[u8],
+    dest: &std::path::Path,
+) -> (
+    std::collections::HashSet<std::path::PathBuf>,
+    Option<String>,
+) {
+    let mine: Vec<(std::path::PathBuf, u64)> = rel_paths(t)
+        .into_iter()
+        .zip(&t.meta.files)
+        .map(|(rel, f)| (dest.join(rel), f.length))
+        .collect();
+    let claimants = crate::pathclaim::claimants(
+        state,
+        metainfo,
+        dest,
+        top_entry(t).as_deref(),
+        &mine,
+        &|other| other.meta.info_hash == t.meta.info_hash,
+    );
+    let with = crate::pathclaim::overlap(&mine, &claimants).with;
+    let named: std::collections::HashSet<std::path::PathBuf> = claimants
+        .iter()
+        .flat_map(|c| &c.files)
+        .map(|(p, _)| crate::pathclaim::path_key(p))
+        .collect();
+    let named = mine
+        .into_iter()
+        .map(|(p, _)| p)
+        .filter(|p| named.contains(&crate::pathclaim::path_key(p)))
+        .collect();
+    let why = (!with.is_empty()).then(|| {
+        format!(
+            "another torrent writes files of the same names at the destination ({})",
+            with.join(", ")
+        )
+    });
+    (named, why)
 }
 
 /// Why the files of `t` cannot leave where they are: another torrent reads

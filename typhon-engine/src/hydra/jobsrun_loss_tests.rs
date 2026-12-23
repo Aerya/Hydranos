@@ -651,3 +651,111 @@ fn a_torrent_added_by_another_path_over_the_files_in_transit_is_set_apart() {
     said.expect("graduated");
     assert!(is(w.dst.join("pair/a"), 1) && is(w.dst.join("pair/b"), 2));
 }
+
+/// Add a torrent of the same names and other bytes at `root`, to download.
+fn add_other_bytes(state: &AppState, root: &Path) {
+    crate::api::add_torrent_bytes(
+        state,
+        &blob("H", "other"),
+        "",
+        &root.display().to_string(),
+        "",
+        true,
+        false,
+        "race",
+    )
+    .expect("added");
+}
+
+/// ⭐ A torrent of the same names added at the destination while the files are
+/// copied writes over the copies: the originals stay, and its files too.
+#[test]
+fn a_torrent_added_at_the_destination_during_the_copy_leaves_the_originals() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _in = rt.enter();
+    each(|kind| {
+        let w = world("dest", kind, true, &[]);
+        let _copying = Copying::on();
+        let dst = w.dst.clone();
+        AFTER_FIRST_FILE.with(|c| {
+            c.replace(Some(Box::new(move |s: &AppState| {
+                add_other_bytes(s, &dst);
+                std::fs::write(dst.join("pair/a"), vec![7u8; LEN]).unwrap();
+            })))
+        });
+
+        let said = w.run();
+
+        assert!(
+            is(w.src.join("pair/a"), 1) && is(w.src.join("pair/b"), 2),
+            "{kind}: the originals went: {said:?}"
+        );
+        said.expect_err("given up");
+        w.back_at_the_source(kind);
+        assert!(is(w.dst.join("pair/a"), 7), "{kind}: the other one's file");
+    });
+}
+
+/// The same when it was added while the job was stopped by a crash.
+#[test]
+fn a_torrent_added_at_the_destination_during_an_interruption_leaves_the_originals() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _in = rt.enter();
+    each(|kind| {
+        let mut w = world("dest-crash", kind, true, &[]);
+        let _copying = Copying::on();
+        w.crash();
+        add_other_bytes(&w.s.state, &w.dst);
+
+        let said = w.run();
+
+        assert!(
+            is(w.src.join("pair/a"), 1) && is(w.src.join("pair/b"), 2),
+            "{kind}: the originals went: {said:?}"
+        );
+        said.expect_err("given up");
+        w.back_at_the_source(kind);
+    });
+}
+
+/// A cross-seed of the very same bytes at the destination is no reason to give
+/// up: the two share the files.
+#[test]
+fn a_cross_seed_added_at_the_destination_shares_the_files() {
+    each(|kind| {
+        let w = world("dest-same", kind, true, &[]);
+        let _copying = Copying::on();
+        let dst = w.dst.clone();
+        AFTER_FIRST_FILE.with(|c| {
+            c.replace(Some(Box::new(move |s: &AppState| {
+                add_cross_seed(s, &dst);
+            })))
+        });
+        w.run().expect("moved");
+        assert!(is(w.dst.join("pair/a"), 1) && is(w.dst.join("pair/b"), 2));
+        assert!(!w.src.join("pair/a").exists(), "{kind}");
+    });
+}
+
+/// ⭐ A graduation cancelled across a restart takes away what it had copied
+/// before it, whole or cut short: left there, it refused the next one.
+#[test]
+fn a_graduation_cancelled_across_a_restart_leaves_no_copy() {
+    let mut w = world("cancel-restart", "graduate", true, &[]);
+    let _copying = Copying::on();
+    w.crash();
+    std::fs::create_dir_all(w.dst.join("pair")).unwrap();
+    std::fs::write(w.dst.join("pair/a"), vec![1u8; LEN]).unwrap();
+    std::fs::write(w.dst.join("pair/b"), vec![2u8; LEN / 2]).unwrap();
+    w.s.state.store.lock().unwrap().cancel_job(&w.job.id);
+
+    let said = w.run().expect_err("cancelled");
+
+    assert!(said.starts_with("cancelled"), "{said}");
+    assert!(
+        !w.dst.join("pair/a").exists() && !w.dst.join("pair/b").exists(),
+        "copies left behind: {said}"
+    );
+    w.back_at_the_source(&said);
+    assert!(is(w.src.join("pair/a"), 1) && is(w.src.join("pair/b"), 2));
+}

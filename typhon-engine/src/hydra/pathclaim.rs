@@ -576,17 +576,30 @@ const RESERVE_PATIENCE: Duration = Duration::from_secs(30);
 /// would both pass a check that ran before either was added. Adds on
 /// unrelated paths never wait for each other.
 pub fn reserve(root: &Path) -> Reservation {
+    reserve_all(&[root]).remove(0)
+}
+
+/// `reserve` for several folders taken together: one may lie in another, which
+/// is not a wait of the caller on itself.
+pub fn reserve_all(roots: &[&Path]) -> Vec<Reservation> {
     let deadline = Instant::now() + RESERVE_PATIENCE;
     loop {
         {
             let mut g = inflight().lock().unwrap_or_else(|e| e.into_inner());
-            let busy = g.iter().any(|p| p.starts_with(root) || root.starts_with(p));
+            let busy = g.iter().any(|p| {
+                roots
+                    .iter()
+                    .any(|root| p.starts_with(root) || root.starts_with(p))
+            });
             if !busy || Instant::now() >= deadline {
                 if busy {
-                    tracing::warn!(path = %root.display(), "path claim: waited too long on another add, going ahead");
+                    tracing::warn!(paths = ?roots, "path claim: waited too long on another add, going ahead");
                 }
-                g.push(root.to_path_buf());
-                return Reservation(root.to_path_buf());
+                g.extend(roots.iter().map(|root| root.to_path_buf()));
+                return roots
+                    .iter()
+                    .map(|root| Reservation(root.to_path_buf()))
+                    .collect();
             }
         }
         std::thread::sleep(Duration::from_millis(20));
