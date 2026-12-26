@@ -5002,6 +5002,28 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// The same list for the start of the program, which has no later pass to
+    /// leave the decision to: every pause that can be read, and what kept the
+    /// others from being read.
+    pub fn paused_hashes_readable(&self, session: &str) -> (Vec<String>, Option<anyhow::Error>) {
+        let mut paused = Vec::new();
+        let mut unread = None;
+        let mut read = || -> anyhow::Result<()> {
+            let mut stmt = self.conn.prepare(PAUSED_HASHES_SQL)?;
+            for row in stmt.query_map(rusqlite::params![session], |r| r.get::<_, String>(0))? {
+                match row {
+                    Ok(hash) => paused.push(hash),
+                    Err(e) => unread = Some(e.into()),
+                }
+            }
+            Ok(())
+        };
+        if let Err(e) = read() {
+            unread = Some(e);
+        }
+        (paused, unread)
+    }
+
     /// Whether any torrent is stored, in any session. `Ok(false)` only when
     /// the query answers with no row: a locked, damaged or table-less store is
     /// an error, never "empty" -- a guard that reads it as empty opens.
@@ -6941,6 +6963,36 @@ mod tests {
         store.set_paused(&b, "hoard", true).unwrap();
         store.set_paused(&a, "hoard", false).unwrap();
         assert_eq!(store.paused_hashes("hoard").unwrap(), vec![b]);
+    }
+
+    /// ⭐ One row that cannot be read does not undo the other pauses at the
+    /// start of the program, and it is reported.
+    #[test]
+    fn one_unreadable_row_does_not_lose_the_other_pauses_at_startup() {
+        let store = fresh();
+        let hashes = ["a", "b", "c"].map(|h| h.repeat(40));
+        for h in &hashes {
+            store
+                .insert_torrent(h, "hoard", b"x", "", "", 0.0, true, "")
+                .unwrap();
+        }
+        let (all, unread) = store.paused_hashes_readable("hoard");
+        assert_eq!(all.len(), 3);
+        assert!(unread.is_none());
+
+        store
+            .conn
+            .execute(
+                "UPDATE torrents SET info_hash = x'ff00' WHERE info_hash = ?1",
+                [&hashes[1]],
+            )
+            .unwrap();
+        let (mut paused, unread) = store.paused_hashes_readable("hoard");
+        paused.sort();
+        assert_eq!(paused, vec![hashes[0].clone(), hashes[2].clone()]);
+        assert!(unread.is_some(), "the unread row is reported");
+        // The passes that can wait still get the whole list or nothing.
+        assert!(store.paused_hashes("hoard").is_err());
     }
 
     /// Plan and work of a statement over a populated store: the plan lines and
