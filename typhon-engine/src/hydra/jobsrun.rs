@@ -154,6 +154,10 @@ pub struct Leaving {
 /// Under a quota the volume counts what `engine` holds: a torrent already out
 /// of it is no longer in the figure, nor is one of another engine.
 ///
+/// A graduation between two engines of the same mode may keep to the volume,
+/// and then gives nothing back: it is not counted, except under a quota, where
+/// leaving the engine is what counts.
+///
 /// An error when the jobs cannot be read: "nothing is leaving" would have the
 /// drain take that much more.
 pub fn leaving(
@@ -188,7 +192,11 @@ pub fn leaving(
         if crate::volumes::device_of_nearest(&root) != Some(volume.dev) {
             continue;
         }
-        if volume.quota.is_none() || (held.is_some() && from == engine) {
+        let frees = match volume.quota {
+            None => !stays_on_volume(state, &p, volume.dev),
+            Some(_) => held.is_some() && from == engine,
+        };
+        if frees {
             out.bytes = out.bytes.saturating_add(bytes);
             out.counted.push((job.info_hash.clone(), bytes));
         }
@@ -197,6 +205,17 @@ pub fn leaving(
         }
     }
     Ok(out)
+}
+
+/// Does this graduation, between two engines of the same mode, leave the data
+/// on the volume `dev`?
+fn stays_on_volume(state: &AppState, params: &serde_json::Value, dev: u64) -> bool {
+    let of = |key: &str| params.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    let role = |id: &str| state.engines.get(id).map(|e| e.role.as_str());
+    let from = role(of("from_engine"));
+    from.is_some()
+        && from == role(of("to_engine"))
+        && crate::volumes::device_of_nearest(std::path::Path::new(of("save_path"))) == Some(dev)
 }
 
 /// Record what a queued job will copy, for `reserved_copy_bytes`.

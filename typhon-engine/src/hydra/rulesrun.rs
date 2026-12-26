@@ -2108,9 +2108,10 @@ pub fn apply(
     delete_hook: &dyn Fn(&str, &str, bool) -> Result<(), String>,
     // Queue a data move (engine, hash, folder, allow breaking hardlinks).
     move_hook: &dyn Fn(&str, &str, &str, bool) -> Result<(), String>,
-    // Queue a graduation (engine, hash, target category, allow breaking
-    // hardlinks): the job the graduate route queues, after its checks.
-    graduate_hook: &dyn Fn(&str, &str, &str, bool) -> Result<(), String>,
+    // Queue a graduation (engine, hash, target category, target engine or
+    // empty, allow breaking hardlinks): the job the graduate route queues,
+    // after its checks.
+    graduate_hook: &dyn Fn(&str, &str, &str, &str, bool) -> Result<(), String>,
     // May this engine's torrent wear this label (engine, category)? Refuses a
     // category of the other mode: only a graduation moves the data there.
     category_hook: &dyn Fn(&str, &str) -> Result<(), String>,
@@ -2213,12 +2214,14 @@ pub fn apply(
             }
             Action::Graduate {
                 to,
+                engine,
                 allow_breaking_hardlinks,
             } => {
                 graduate_hook(
                     &m.engine,
                     &m.info_hash,
                     to.trim(),
+                    engine.trim(),
                     *allow_breaking_hardlinks,
                 )?;
             }
@@ -2813,6 +2816,7 @@ mod tests {
     fn a_pass_that_graduates_keeps_the_cap_of_its_workflow() {
         let grad = Action::Graduate {
             to: "films".into(),
+            engine: String::new(),
             allow_breaking_hardlinks: false,
         };
         let w = wf(vec![grad.clone()], 500);
@@ -3073,7 +3077,7 @@ mod tests {
             &|_, _, _| {},
             &hook,
             &|_, _, _, _| Ok(()),
-            &|_, _, _, _| Ok(()),
+            &|_, _, _, _, _| Ok(()),
             &|_, _| Ok(()),
             &|_, _, _| Ok(false),
             facts,
@@ -3470,7 +3474,7 @@ mod tests {
                 &|_, _, _| {},
                 &hook,
                 &|_, _, _, _| Ok(()),
-                &|_, _, _, _| Ok(()),
+                &|_, _, _, _, _| Ok(()),
                 &|_, _| Ok(()),
                 &|_, _, _| Ok(false),
                 None,

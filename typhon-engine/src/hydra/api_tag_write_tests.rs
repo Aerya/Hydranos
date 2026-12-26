@@ -167,7 +167,7 @@ async fn a_workflow_tag_keeps_what_each_copy_wears() {
         &|_, _, _| {},
         &|_, _, _| Ok(()),
         &|_, _, _, _| Ok(()),
-        &|_, _, _, _| Ok(()),
+        &|_, _, _, _, _| Ok(()),
         &|_, _| Ok(()),
         &|_, _, _| Ok(false),
         None,

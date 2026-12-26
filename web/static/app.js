@@ -2185,7 +2185,8 @@ function _wfTabAction(a) {
     let s = t(known ? known.label : type);
     // Never the URL of a webhook: it often carries a secret.
     if (a.type === "set_location" && a.to) s += `: ${a.to}`;
-    else if ((a.type === "set_category" || a.type === "graduate") && a.to) s += `: ${a.to}`;
+    else if (a.type === "graduate" && a.to) s += `: ${a.to}` + (a.engine ? ` (${a.engine})` : "");
+    else if (a.type === "set_category" && a.to) s += `: ${a.to}`;
     else if ((a.type === "add_tags" || a.type === "remove_tags") && a.tags) s += `: ${a.tags.join(", ")}`;
     return s;
 }
@@ -14304,9 +14305,9 @@ const WF_ACTIONS = [
     // moved nothing, the opposite of what the word promised.
     { type: "set_category", label: "set category (files stay)" },
     { type: "set_location", label: "move files to a folder" },
-    // The one that moves the data to the OTHER engine and files it under a
+    // The one that moves the data to ANOTHER engine and files it under a
     // category there: "set category" only writes the label.
-    { type: "graduate", label: "move to the other engine (graduate)" },
+    { type: "graduate", label: "move to another engine (graduate)" },
     { type: "add_trackers", label: "add trackers" },
     { type: "add_tags", label: "add tags" },
     { type: "remove_tags", label: "remove tags" },
@@ -14326,6 +14327,18 @@ function _wfCategorySelect(value) {
     const opts = list.slice();
     if (value && !opts.includes(value)) opts.unshift(value);
     return `<select class="wf-a-arg">`
+        + opts.map(o => `<option value="${esc(o)}" ${o === value ? "selected" : ""}>${esc(o)}</option>`).join("")
+        + `</select>`;
+}
+
+/// The engine a graduation goes to: the one the category names, or one picked
+/// here. A saved engine this node no longer runs stays in the list, so that a
+/// save does not quietly send the torrents elsewhere.
+function _wfEngineSelect(value) {
+    const opts = ((_wfChoices && _wfChoices.engines) || []).slice();
+    if (value && !opts.includes(value)) opts.unshift(value);
+    return `<select class="wf-a-engine" aria-label="${esc(t("Engine"))}">`
+        + `<option value="" ${value ? "" : "selected"}>${esc(t("engine of the category's mode"))}</option>`
         + opts.map(o => `<option value="${esc(o)}" ${o === value ? "selected" : ""}>${esc(o)}</option>`).join("")
         + `</select>`;
 }
@@ -14354,6 +14367,7 @@ function _wfArgControl(type, value, act) {
         const allow = !!(act && act.allow_breaking_hardlinks);
         return `<span class="wf-a-arg-wrap" style="display:flex;flex-direction:column;gap:4px;flex:1">`
             + _wfCategorySelect(value)
+            + _wfEngineSelect((act && act.engine) || "")
             + `<label class="sr-desc"><input type="checkbox" class="wf-a-allow" ${allow ? "checked" : ""}> ${esc(t("copy hardlinked files across disks anyway (breaks the link, uses the space twice)"))}</label>`
             + `</span>`;
     }
@@ -14377,7 +14391,7 @@ function _wfActionNote(type) {
     if (type === "set_location") return t("Moves the data as Set location does, category unchanged. Hardlinked files are not copied across disks unless the box is ticked: such a torrent is reported as failed.");
     if (type === "add_trackers") return t("Never applied to a private torrent. Every tracker added learns this node's IP for the torrent.");
     if (type === "set_category") return t("Changes the label only; use \"move files to a folder\" to move the data.");
-    if (type === "graduate") return t("Moves the data to the engine of the other mode (race to hoard, or back) and files the torrent in this category, as Graduate does. A torrent whose engine is already of this category's mode, or whose graduation is refused (hardlinks, space, a folder outside the roots...), is reported as failed and takes no place: at most 20 graduations are queued per pass, and at most 200 are tried.");
+    if (type === "graduate") return t("Moves the data to another engine and files the torrent in this category, as Graduate does. Without an engine picked, it goes to the engine of the other mode (race to hoard, or back); pick one, of the category's mode, to move between two engines of the same mode. A torrent whose graduation is refused (already in that engine, hardlinks, space, a folder outside the roots...) is reported as failed and takes no place: at most 20 graduations are queued per pass, and at most 200 are tried.");
     return "";
 }
 
@@ -14429,7 +14443,10 @@ function _wfActionPayload(type, arg, extra) {
     // The checkbox is the only way to keep this: 4.3 had no control and
     // every save through the editor reset it to false.
     if (type === "set_location") return { type, to: arg, allow_breaking_hardlinks: allow };
-    if (type === "graduate") return { type, to: arg, allow_breaking_hardlinks: allow };
+    if (type === "graduate") {
+        const engine = (extra && extra.engine) || "";
+        return { type, to: arg, ...(engine ? { engine } : {}), allow_breaking_hardlinks: allow };
+    }
     if (type === "add_trackers") {
         return { type, urls: arg.split(/\s+/).map(s => s.trim()).filter(Boolean), list_url: (extra && extra.list) || "" };
     }
@@ -14458,6 +14475,7 @@ function _wfCollect() {
         return _wfActionPayload(type, arg, {
             allow: !!r.querySelector(".wf-a-allow")?.checked,
             list: (r.querySelector(".wf-a-arg2")?.value || "").trim(),
+            engine: r.querySelector(".wf-a-engine")?.value || "",
         });
     });
     return {

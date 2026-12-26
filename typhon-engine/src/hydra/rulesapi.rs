@@ -973,8 +973,8 @@ fn apply_matches(
         matches,
         links,
         report,
-        &|engine: &str, hash: &str, category: &str, allow: bool| {
-            crate::api::queue_category_graduation(state, engine, hash, category, allow)
+        &|engine: &str, hash: &str, category: &str, to: &str, allow: bool| {
+            crate::api::queue_category_graduation(state, engine, hash, category, to, allow)
         },
         timed,
     );
@@ -1021,9 +1021,10 @@ fn still_deletes(
     )
 }
 
-/// How a graduation is queued (engine, hash, category, allow breaking
-/// hardlinks): `api::queue_category_graduation`, or a stand-in in a test.
-type QueueGraduation<'a> = dyn Fn(&str, &str, &str, bool) -> Result<(), String> + 'a;
+/// How a graduation is queued (engine, hash, category, target engine or empty,
+/// allow breaking hardlinks): `api::queue_category_graduation`, or a stand-in
+/// in a test.
+type QueueGraduation<'a> = dyn Fn(&str, &str, &str, &str, bool) -> Result<(), String> + 'a;
 
 /// `apply_matches`, with the way a graduation is queued given.
 ///
@@ -1089,8 +1090,8 @@ fn apply_matches_inner(
     // A label is only what it says when the engine holds torrents of that mode.
     let category_hook =
         |engine: &str, category: &str| crate::api::check_category_label(state, engine, category);
-    let graduate_hook = |engine: &str, hash: &str, category: &str, allow: bool| {
-        let queued = queue_graduation(engine, hash, category, allow);
+    let graduate_hook = |engine: &str, hash: &str, category: &str, to: &str, allow: bool| {
+        let queued = queue_graduation(engine, hash, category, to, allow);
         budget.record(queued.is_ok());
         queued
     };
@@ -2682,8 +2683,8 @@ mod event_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A graduation moves a torrent to the engine of the OTHER mode. A
-    /// category of the mode the torrent is already in, or one that does not
+    /// With no engine named, a graduation moves a torrent to the engine of the
+    /// OTHER mode. A category of the mode the torrent is already in, or one that does not
     /// exist, is refused for that torrent with the reason, and queues nothing.
     #[tokio::test]
     async fn a_graduate_action_into_the_same_mode_or_no_category_queues_nothing() {
@@ -3948,3 +3949,7 @@ mod delete_files_tests;
 #[cfg(test)]
 #[path = "rulesapi_unreadable_tests.rs"]
 mod unreadable_tests;
+
+#[cfg(test)]
+#[path = "rulesapi_graduate_engine_tests.rs"]
+mod graduate_engine_tests;

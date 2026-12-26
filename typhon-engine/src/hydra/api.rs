@@ -10392,40 +10392,103 @@ pub(crate) fn check_category_label(
     ))
 }
 
+/// The graduation of one copy into `category`, in the engine `to` a workflow
+/// names: engine, plan, name and size.
+///
+/// What the job would refuse is refused here: it runs later and one at a time,
+/// and a torrent whose job fails still matches, so it would be queued again at
+/// every pass and take one of its places.
+fn named_engine_graduation(
+    state: &AppState,
+    engine: &str,
+    hash: &str,
+    category: &str,
+    to: &str,
+) -> Result<(String, crate::jobsrun::MovePlan, String, i64), String> {
+    let cat =
+        category_entry(state, category).ok_or_else(|| format!("unknown category {category:?}"))?;
+    if cat.save_path.is_empty() {
+        return Err(format!(
+            "category {category:?} has no save path to move the data to"
+        ));
+    }
+    let Some(target) = state.engines.get(to) else {
+        return Err(format!("this node runs no engine named {to:?}"));
+    };
+    if to == engine {
+        return Err(format!(
+            "the torrent is already in engine {to}: a graduation moves it to another engine"
+        ));
+    }
+    let role = role_of_engine(state, to).unwrap_or_default();
+    if !category_fits_role(&cat, &role) {
+        return Err(format!(
+            "category {category:?} is not of the mode of engine {to}, which holds {role} torrents"
+        ));
+    }
+    let torrent = find_copy(state, engine, hash).ok_or("torrent not found")?;
+    if state
+        .engines
+        .get(engine)
+        .is_some_and(|source| !crate::engines::same_swarm_network(source, target))
+    {
+        return Err("I2P and standard engines cannot share a torrent".into());
+    }
+    if target.manager.get(&torrent.info_hash).is_some() {
+        return Err(format!("engine {to} already holds this torrent"));
+    }
+    let dest = crate::jobsrun::category_destination(&torrent, std::path::Path::new(&cat.save_path));
+    let plan = crate::jobsrun::plan_move_checked(state, &torrent, &dest);
+    Ok((
+        to.to_string(),
+        plan,
+        torrent.meta.name.clone(),
+        torrent.meta.total_size as i64,
+    ))
+}
+
 /// Queue the graduation of one copy into `category`, as the graduate route
-/// does: the engine is the one the category's mode names, and the same plan
-/// and the same refusals apply (unsafe path, files another torrent reads,
-/// hardlinks, free space). For a workflow action.
+/// does, with the same plan and the same refusals (unsafe path, files another
+/// torrent reads, hardlinks, free space). For a workflow action.
+///
+/// `to` names the engine it goes to, of the category's mode: another engine of
+/// the mode the copy is already in will do. Empty, the engine is the one the
+/// category's mode names, and it is of the other mode.
 ///
 /// Refused, with the reason, when the category does not exist, has no folder,
-/// is of the same mode as the engine that holds the copy (that is a label or
-/// a move inside the engine, not a graduation), or names an engine this node
-/// does not run. Already being moved is not an error: the next pass sees the
-/// job settle.
+/// or when the engine is not one the copy can go to. Already being moved is
+/// not an error: the next pass sees the job settle.
 pub(crate) fn queue_category_graduation(
     state: &AppState,
     engine: &str,
     hash: &str,
     category: &str,
+    to: &str,
     allow: bool,
 ) -> Result<(), String> {
-    let change = category_change_checked(state, engine, hash, category).map_err(|(_, why)| why)?;
-    let CategoryChange::Graduate {
-        to,
-        plan,
-        name,
-        total,
-    } = change
-    else {
-        return Err(format!(
-            "category {category:?} is of the same mode as engine {engine}: there is nothing to graduate (a graduation moves a torrent to the engine of the other mode)"
-        ));
+    let (to, plan, name, total) = if to.is_empty() {
+        let change =
+            category_change_checked(state, engine, hash, category).map_err(|(_, why)| why)?;
+        let CategoryChange::Graduate {
+            to,
+            plan,
+            name,
+            total,
+        } = change
+        else {
+            return Err(format!(
+                "category {category:?} is of the same mode as engine {engine}: name the engine to graduate to (without one, a graduation moves a torrent to the engine of the other mode)"
+            ));
+        };
+        if state.engines.get(&to).is_none() {
+            return Err(format!(
+                "category {category:?} files torrents in engine {to}, which this node does not run"
+            ));
+        }
+        (to, plan, name, total)
+    } else {
+        named_engine_graduation(state, engine, hash, category, to)?
     };
-    if state.engines.get(&to).is_none() {
-        return Err(format!(
-            "category {category:?} files torrents in engine {to}, which this node does not run"
-        ));
-    }
     match queue_data_move_core(
         state,
         hash,
