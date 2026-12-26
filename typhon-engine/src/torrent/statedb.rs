@@ -67,6 +67,8 @@ pub struct Fingerprint {
     /// A check asked and not yet answered: the verdict clearing it must reach
     /// the record, or every start would run the check again.
     pub recheck_pending: bool,
+    /// Moves when a piece is proven, or no longer is.
+    pub proofs: u64,
     /// What the immediate edits change: tracker list, save path, download
     /// order, file renames. A hash, so a row that ever differs from memory
     /// for one of them is rewritten by the next sweep, whatever made it so.
@@ -290,6 +292,13 @@ impl StateDb {
         // the engine's id again.
         let _ = conn.execute(
             "ALTER TABLE torrent_state ADD COLUMN peer_id_tail TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        // The pieces checked against their hash, and the size and date of
+        // their files then, '' for none. Same migration; an older build
+        // ignores it, and what it leaves there is held to the files' dates.
+        let _ = conn.execute(
+            "ALTER TABLE torrent_state ADD COLUMN proofs TEXT NOT NULL DEFAULT ''",
             [],
         );
         let _ = conn.execute_batch(
@@ -548,7 +557,7 @@ impl StateDb {
                     total_uploaded, total_downloaded, added_time, completed_time,
                     bitfield, trackers, seed_secs, up_limit, down_limit, download_order,
                     bitfield_sum, file_renames, data_lost, seed_only, data_vol,
-                    recheck_pending, peer_id_tail
+                    recheck_pending, peer_id_tail, proofs
              FROM torrent_state",
         ) {
             Ok(s) => s,
@@ -598,6 +607,7 @@ impl StateDb {
                 data_vol: row.get::<_, i64>(18).unwrap_or(0) as u64,
                 recheck_pending: row.get::<_, i64>(19).unwrap_or(0) != 0,
                 peer_id_tail: row.get(20).unwrap_or_default(),
+                proofs: row.get(21).unwrap_or_default(),
             })
         }
         let rows = match rows {
@@ -678,8 +688,8 @@ fn put_in(conn: &Connection, rd: &ResumeData) -> Result<(), rusqlite::Error> {
              total_uploaded, total_downloaded, added_time, completed_time,
              bitfield, trackers, seed_secs, up_limit, down_limit, download_order,
              bitfield_sum, file_renames, data_lost, seed_only, data_vol,
-             recheck_pending, peer_id_tail)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+             recheck_pending, peer_id_tail, proofs)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
          ON CONFLICT(info_hash) DO UPDATE SET
             save_path=excluded.save_path,
             seed_mode=excluded.seed_mode,
@@ -700,7 +710,8 @@ fn put_in(conn: &Connection, rd: &ResumeData) -> Result<(), rusqlite::Error> {
             seed_only=excluded.seed_only,
             data_vol=excluded.data_vol,
             recheck_pending=excluded.recheck_pending,
-            peer_id_tail=excluded.peer_id_tail",
+            peer_id_tail=excluded.peer_id_tail,
+            proofs=excluded.proofs",
         params![
             rd.info_hash,
             rd.save_path,
@@ -723,6 +734,7 @@ fn put_in(conn: &Connection, rd: &ResumeData) -> Result<(), rusqlite::Error> {
             rd.data_vol as i64,
             rd.recheck_pending as i64,
             rd.peer_id_tail,
+            rd.proofs,
         ],
     )?;
     Ok(())
@@ -811,7 +823,34 @@ mod tests {
             data_vol: 0,
             recheck_pending: false,
             peer_id_tail: String::new(),
+            proofs: String::new(),
         }
+    }
+
+    /// What was proven comes back as written, and a base from before the
+    /// column opens and reads as nothing proven.
+    #[test]
+    fn the_proofs_survive_a_reopen_and_an_older_base_has_none() {
+        let p = tmpdb("proofs");
+        {
+            let db = StateDb::open(&p).unwrap();
+            let mut r = rec("aa", 1);
+            r.proofs = "1;5;*;0:10:123".into();
+            db.put(&r).unwrap();
+        }
+        let db = StateDb::open(&p).unwrap();
+        assert_eq!(db.load_all()[0].proofs, "1;5;*;0:10:123");
+        drop(db);
+        Connection::open(&p)
+            .unwrap()
+            .execute("ALTER TABLE torrent_state DROP COLUMN proofs", [])
+            .unwrap();
+        let db = StateDb::open(&p).unwrap();
+        let back = db.load_all();
+        assert_eq!(back.len(), 1, "the row is still read");
+        assert_eq!(back[0].proofs, "");
+        drop(db);
+        std::fs::remove_file(&p).ok();
     }
 
     fn tmpdb(name: &str) -> std::path::PathBuf {

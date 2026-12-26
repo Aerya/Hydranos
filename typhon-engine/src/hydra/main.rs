@@ -712,6 +712,8 @@ async fn async_main(workers: usize) -> anyhow::Result<()> {
     typhon_engine::disk::set_preallocate(config.daemon.preallocate);
     config.daemon.apply_recheck_limits();
     config.daemon.apply_read_cache();
+    config.daemon.apply_verify_on_upload();
+    bootstrap::protect_log_for_setup_code(&config, &log_path(&config_path));
     bootstrap::announce_setup_code(&config);
     // Keys the file holds and nothing reads: said once, never fatal -- an old
     // config must still start, but its owner must not believe it acts.
@@ -1075,10 +1077,17 @@ async fn async_main(workers: usize) -> anyhow::Result<()> {
     // started some of them -- it runs from a task spawned moments ago. It is
     // idempotent and self-correcting either way.
     for engine in engine_host.engines() {
-        let hashes = match shared_store.lock() {
-            Ok(store) => store.paused_hashes(&engine.id).unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
+        let (hashes, unread) = shared_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .paused_hashes_readable(&engine.id);
+        if let Some(e) = unread {
+            tracing::error!(
+                engine = %engine.id,
+                error = %e,
+                "pause: not every stopped torrent could be read from the store; some may have started"
+            );
+        }
         let mut restored = 0usize;
         for hash in &hashes {
             if let Some(info_hash) = store::hex20(hash) {

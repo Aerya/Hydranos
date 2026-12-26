@@ -1860,3 +1860,48 @@ fn admission_is_on_by_default_and_an_explicit_off_is_kept() {
         }
     }
 }
+
+/// Kept out of the drain by its own switch, a volume is not one of "every
+/// volume over its mark". Named, it is drained: that is the button of its card.
+#[tokio::test]
+async fn without_a_volume_the_button_skips_a_volume_kept_out_of_the_drain() {
+    let s = st("dnow-off", FREE_TRACKER);
+    let off = crate::volumes::Policy {
+        enabled: false,
+        high: 0,
+        low: 0,
+        inherited: false,
+    };
+    crate::volumes::save_policy(&s.state, &mount(&s), &off).unwrap();
+    quota_of_one_torrent(&s);
+    let (hash, file) = seed(&s, "race", "rg", "", 100);
+
+    let v = press(&s, None).await;
+    assert!(file.exists() && in_store(&s, &hash), "drained: {v}");
+    assert_eq!(v["status"], "no_volume", "{v}");
+
+    let v = press(&s, Some(&format!("volume={}", enc(&mount(&s))))).await;
+    assert_eq!(v["deleted"], 1, "{v}");
+}
+
+/// A volume whose saved settings cannot be read is not drained by the button
+/// either, and the answer is an error, not "nothing to do".
+#[tokio::test]
+async fn the_button_refuses_a_volume_whose_settings_cannot_be_read() {
+    let s = st("dnow-unread", FREE_TRACKER);
+    quota_of_one_torrent(&s);
+    let (hash, file) = seed(&s, "race", "rh", "", 100);
+    s.store
+        .lock()
+        .unwrap()
+        .put_meta(&format!("volume_policy:{}", mount(&s)), "{")
+        .unwrap();
+    let resp = drain_now(
+        State(s.state.clone()),
+        RawQuery(Some(format!("volume={}", enc(&mount(&s))))),
+        keyed(KEY),
+    )
+    .await;
+    assert!(file.exists() && in_store(&s, &hash), "nothing is drained");
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+}

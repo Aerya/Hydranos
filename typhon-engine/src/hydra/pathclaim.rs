@@ -198,6 +198,205 @@ pub fn path_starts_with(p: &Path, base: &Path) -> bool {
     })
 }
 
+/// `dir` with its links resolved. The part that does not exist yet is kept
+/// as it is spelled, below the nearest folder that does.
+fn real_dir(dir: &Path) -> PathBuf {
+    dir.ancestors()
+        .find_map(|a| {
+            let real = std::fs::canonicalize(a).ok()?;
+            Some(match dir.strip_prefix(a) {
+                Ok(rest) if !rest.as_os_str().is_empty() => real.join(rest),
+                _ => real,
+            })
+        })
+        .unwrap_or_else(|| dir.to_path_buf())
+}
+
+/// What tells one folder from another whatever path leads to it: its inode,
+/// the same through a link, a bind mount, or another case on a volume that
+/// folds names. `None` for a folder that is not there.
+#[cfg(unix)]
+fn dir_id(p: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(p).ok()?;
+    // A file system that numbers nothing says nothing.
+    (m.ino() != 0).then(|| (m.dev(), m.ino()))
+}
+
+/// Without inode numbers in the standard library: only the volume's root is
+/// told, by its name, so two folders are one when their resolved paths are.
+#[cfg(not(unix))]
+fn dir_id(p: &Path) -> Option<(u64, u64)> {
+    p.parent().is_none().then(|| (path_hash(p), 0))
+}
+
+/// Where a folder really is: each folder above it (itself first) that exists,
+/// with the path from there down to it. Two torrents reach one file if they
+/// meet in one of those and spell the same path below it.
+struct Place(Vec<((u64, u64), PathBuf)>);
+
+impl Place {
+    fn of(dir: &Path) -> Self {
+        let real = real_dir(dir);
+        Self(
+            real.ancestors()
+                .filter_map(|a| {
+                    let below = path_key(real.strip_prefix(a).ok()?);
+                    Some((dir_id(a)?, below))
+                })
+                .collect(),
+        )
+    }
+
+    /// The deepest folder both lie in, as the path from it down to each.
+    fn meet<'a>(&'a self, other: &'a Place) -> Option<(&'a Path, &'a Path)> {
+        self.0.iter().find_map(|(id, mine)| {
+            let (_, theirs) = other.0.iter().find(|(o, _)| o == id)?;
+            Some((mine.as_path(), theirs.as_path()))
+        })
+    }
+}
+
+/// Finds the torrents that name our files by ANOTHER path to the same folder:
+/// a link to it, a second mount of it, its name in another case where the
+/// volume folds names. Two such paths have nothing in common as text, and no
+/// folder of the library is resolved to find them: a torrent that reaches one
+/// of our files starts with a name that is on the real path of that file, so
+/// only the torrents whose top-level entry is one of those names are looked
+/// at (the store's index lists them), and only their save paths are resolved.
+///
+/// Not seen: a link INSIDE a torrent's own folder, and on platforms other than
+/// Unix a second mount or drive letter of one volume.
+pub(crate) struct Aliases<'a> {
+    root: &'a Path,
+    mine: &'a HashSet<PathBuf>,
+    place: Place,
+    /// Names a torrent reaching one of our files may start with, for the
+    /// store, which folds what it can.
+    names: HashSet<PathBuf>,
+    /// The same in lower case, for the torrents in memory.
+    tops: HashSet<PathBuf>,
+    /// Our files by lowercased path below `root`. Built for the first
+    /// candidate; almost no lookup has one.
+    by_rel: OnceLock<HashMap<PathBuf, Vec<&'a PathBuf>>>,
+    /// Save paths already resolved, for a season's worth of torrents in one.
+    places: Mutex<HashMap<PathBuf, Arc<Place>>>,
+}
+
+impl<'a> Aliases<'a> {
+    /// `mine`: `path_key`s of files below `root`.
+    pub(crate) fn new(root: &'a Path, mine: &'a HashSet<PathBuf>) -> Self {
+        let key = path_key(root);
+        let real = path_key(&real_dir(root));
+        let mut names: HashSet<PathBuf> = HashSet::new();
+        let below = mine.iter().filter_map(|f| f.strip_prefix(&key).ok());
+        for p in [key.as_path(), real.as_path()].into_iter().chain(below) {
+            for c in p.components() {
+                if let std::path::Component::Normal(n) = c {
+                    if !names.contains(Path::new(n)) {
+                        names.insert(PathBuf::from(n));
+                    }
+                }
+            }
+        }
+        let tops = names.iter().map(|n| lower(n)).collect();
+        Self {
+            root,
+            mine,
+            place: Place::of(root),
+            names,
+            tops,
+            by_rel: OnceLock::new(),
+            places: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The names to look torrents up by.
+    pub(crate) fn names(&self) -> &HashSet<PathBuf> {
+        &self.names
+    }
+
+    /// Whether `other` starts with one of those names. A torrent with renamed
+    /// files may have several: always looked at.
+    pub(crate) fn may_reach(&self, other: &TorrentState) -> bool {
+        let first = (!other.meta.files.is_empty()).then(|| other.meta.disk_rel(0));
+        first
+            .as_ref()
+            .and_then(|p| p.components().next())
+            .is_some_and(|c| self.tops.contains(&lower(Path::new(c.as_os_str()))))
+            || !other.meta.renamed_files().is_empty()
+    }
+
+    /// The files of `mine` that `other` reaches, spelled as in `mine`, with
+    /// the size it expects.
+    pub(crate) fn claim(&self, other: &TorrentState) -> Option<Vec<(PathBuf, u64)>> {
+        if !self.may_reach(other) {
+            return None;
+        }
+        let save = other.save_path.read().clone();
+        let known = {
+            let g = self.places.lock().unwrap_or_else(|e| e.into_inner());
+            g.get(&save).cloned()
+        };
+        // Resolved outside the lock: the walk of every engine runs on threads.
+        let theirs = known.unwrap_or_else(|| {
+            let p = Arc::new(Place::of(&save));
+            self.places
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(save.clone(), p.clone());
+            p
+        });
+        let (below_mine, below_theirs) = self.place.meet(&theirs)?;
+        let key = path_key(self.root);
+        let by_rel = self.by_rel.get_or_init(|| {
+            let mut m: HashMap<PathBuf, Vec<&'a PathBuf>> = HashMap::new();
+            for f in self.mine {
+                if let Ok(rel) = f.strip_prefix(&key) {
+                    m.entry(lower(rel)).or_default().push(f);
+                }
+            }
+            m
+        });
+        let above = lower(below_mine);
+        let mut hit: Vec<(PathBuf, u64)> = Vec::new();
+        for (i, f) in other.meta.files.iter().enumerate() {
+            let rel = other.meta.disk_rel(i);
+            let full = below_theirs.join(path_key(&rel));
+            let folded = lower(&full);
+            let Some(ours) = folded.strip_prefix(&above).ok().and_then(|r| by_rel.get(r)) else {
+                continue;
+            };
+            for p in ours {
+                let same_name = p
+                    .strip_prefix(&key)
+                    .is_ok_and(|r| below_mine.join(r) == full);
+                // Another case: one file only where the volume folds names.
+                if same_name || same_inode(p, &save.join(&rel)) {
+                    hit.push(((*p).clone(), f.length));
+                }
+            }
+        }
+        (!hit.is_empty()).then_some(hit)
+    }
+}
+
+/// Whether two names lead to one entry's inode, links not followed.
+#[cfg(unix)]
+fn same_inode(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+        (Ok(a), Ok(b)) => a.ino() != 0 && (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+/// `path_key` already folds case where this would matter.
+#[cfg(not(unix))]
+fn same_inode(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
 /// Which of `mine` (path, size this torrent expects) other torrents name.
 ///
 /// A path named by one claimant with another size is a conflict even if a
@@ -377,17 +576,30 @@ const RESERVE_PATIENCE: Duration = Duration::from_secs(30);
 /// would both pass a check that ran before either was added. Adds on
 /// unrelated paths never wait for each other.
 pub fn reserve(root: &Path) -> Reservation {
+    reserve_all(&[root]).remove(0)
+}
+
+/// `reserve` for several folders taken together: one may lie in another, which
+/// is not a wait of the caller on itself.
+pub fn reserve_all(roots: &[&Path]) -> Vec<Reservation> {
     let deadline = Instant::now() + RESERVE_PATIENCE;
     loop {
         {
             let mut g = inflight().lock().unwrap_or_else(|e| e.into_inner());
-            let busy = g.iter().any(|p| p.starts_with(root) || root.starts_with(p));
+            let busy = g.iter().any(|p| {
+                roots
+                    .iter()
+                    .any(|root| p.starts_with(root) || root.starts_with(p))
+            });
             if !busy || Instant::now() >= deadline {
                 if busy {
-                    tracing::warn!(path = %root.display(), "path claim: waited too long on another add, going ahead");
+                    tracing::warn!(paths = ?roots, "path claim: waited too long on another add, going ahead");
                 }
-                g.push(root.to_path_buf());
-                return Reservation(root.to_path_buf());
+                g.extend(roots.iter().map(|root| root.to_path_buf()));
+                return roots
+                    .iter()
+                    .map(|root| Reservation(root.to_path_buf()))
+                    .collect();
             }
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -1034,6 +1246,43 @@ static PROOFS_DONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 #[cfg(test)]
 static THREADED_PROOFS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// `THREADED_PROOFS`, once no proof is running any more, the counts back to
+/// zero. A proof lets go of its torrent, which is all a test can wait for, a
+/// moment before it is counted out: a count set to zero in that moment went
+/// below it, and the next proof panicked on it.
+#[cfg(test)]
+async fn proofs_alone() -> tokio::sync::MutexGuard<'static, ()> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let alone = THREADED_PROOFS.lock().await;
+    while PROOFS_NOW.load(SeqCst) > 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    PROOFS_MAX.store(0, SeqCst);
+    PROOFS_DONE.store(0, SeqCst);
+    alone
+}
+
+/// Counts a proof in, and out however it ends.
+#[cfg(test)]
+struct ProofCounted;
+
+#[cfg(test)]
+impl ProofCounted {
+    fn new() -> Self {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = PROOFS_NOW.fetch_add(1, SeqCst) + 1;
+        PROOFS_MAX.fetch_max(now, SeqCst);
+        ProofCounted
+    }
+}
+
+#[cfg(test)]
+impl Drop for ProofCounted {
+    fn drop(&mut self) {
+        PROOFS_NOW.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// What a test does at the moment a proof of this torrent has read its files
 /// and not yet used what it read, keyed by info hash: once.
 #[cfg(test)]
@@ -1361,14 +1610,11 @@ impl Job {
             let _turn = (disk, slot);
             #[cfg(test)]
             {
-                use std::sync::atomic::Ordering::SeqCst;
-                let now = PROOFS_NOW.fetch_add(1, SeqCst) + 1;
-                PROOFS_MAX.fetch_max(now, SeqCst);
+                let _counted = ProofCounted::new();
                 // Long enough for every proof the test started to overlap.
                 std::thread::sleep(Duration::from_millis(200));
                 self.run();
-                PROOFS_NOW.fetch_sub(1, SeqCst);
-                PROOFS_DONE.fetch_add(1, SeqCst);
+                PROOFS_DONE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             #[cfg(not(test))]
             self.run();
@@ -2243,7 +2489,9 @@ pub fn guarded_start(
     };
     // A seed-only torrent never downloads and refuses every write (`disk`), so
     // there is nothing to protect: whatever pieces it lacks, it only serves.
-    if t.seed_mode || t.is_seed_only() || crate::workers::holds_everything(t) {
+    // One added in seed mode is vouched for until a recheck finds a piece
+    // missing: from then on it would fetch, and write.
+    if t.is_whole() || t.is_seed_only() || crate::workers::holds_everything(t) {
         return engine.manager.start_torrent(&t.info_hash);
     }
     let guarded = guarded_files(state, t, true);
@@ -2303,7 +2551,7 @@ pub fn clear_seed_only(
     };
     let guard_needed = t.is_seed_only()
         && !t.is_paused.load(std::sync::atomic::Ordering::Relaxed)
-        && !t.seed_mode
+        && !t.is_whole()
         && !crate::workers::holds_everything(t);
     if guard_needed {
         let _ = engine.manager.stop_torrent(&t.info_hash);
@@ -2335,6 +2583,42 @@ mod tests {
 
     fn mine(files: &[(&str, u64)]) -> Vec<(PathBuf, u64)> {
         files.iter().map(|(p, l)| (PathBuf::from(p), *l)).collect()
+    }
+
+    /// ⭐ A torrent that would write other files than the one held is never
+    /// taken for the same torrent: not when it repeats a key, the held one's
+    /// name first, nor when its names differ only by bytes that are not UTF-8.
+    #[test]
+    fn a_torrent_that_writes_other_files_is_not_identical() {
+        let torrent = |entries: [&[u8]; 2]| {
+            let mut v = b"d4:infod5:filesl".to_vec();
+            v.extend_from_slice(&entries.concat());
+            v.extend_from_slice(b"e4:name4:pack12:piece lengthi16384e6:pieces20:");
+            v.extend_from_slice(&[7u8; 20]);
+            v.extend_from_slice(b"ee");
+            v
+        };
+        let held = torrent([
+            b"d6:lengthi5000e4:pathl5:a.binee",
+            b"d6:lengthi5000e4:pathl5:b.binee",
+        ]);
+        let swapped = torrent([
+            b"d6:lengthi5000e4:pathl5:a.bine4:pathl5:b.binee",
+            b"d6:lengthi5000e4:pathl5:b.bine4:pathl5:a.binee",
+        ]);
+        assert!(identical(&held, &held.clone()), "control: the same torrent");
+        assert!(!identical(&held, &swapped), "a repeated path");
+
+        let held = torrent([
+            b"d6:lengthi5000e4:pathl5:\xe8.binee",
+            b"d6:lengthi5000e4:pathl5:\xe9.binee",
+        ]);
+        let swapped = torrent([
+            b"d6:lengthi5000e4:pathl5:\xe9.binee",
+            b"d6:lengthi5000e4:pathl5:\xe8.binee",
+        ]);
+        assert!(identical(&held, &held.clone()), "control: the same torrent");
+        assert!(!identical(&held, &swapped), "names that are not UTF-8");
     }
 
     #[test]
@@ -3316,6 +3600,68 @@ mod tests {
         );
     }
 
+    /// The voucher ends where a recheck found pieces missing: the torrent would
+    /// fetch them into the file another torrent names, so its Start goes
+    /// through the proof, as for any download.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_of_a_torrent_vouched_for_then_found_incomplete_is_proven_first() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let s = crate::api::testing::state_from(
+            "pathclaim-start-vouched-gap",
+            "[dedup]\npath_collision = \"legacy\"\n",
+        );
+        let dir = s.dir.join("d");
+        std::fs::create_dir_all(dir.join("G")).unwrap();
+        std::fs::write(dir.join("G").join("g.nfo"), b"vouch first notes").unwrap();
+        add(
+            &s,
+            &torrent_over("G", &[("g.nfo", b"vouch first notes")], 16384),
+            &dir,
+            true,
+            true,
+        )
+        .unwrap();
+        let b = add(
+            &s,
+            &torrent_over("G", &[("g.nfo", b"vouch other notes")], 16384),
+            &dir,
+            true,
+            true,
+        )
+        .unwrap();
+        let mgr = s.state.engines.get("hoard").unwrap().manager.clone();
+        let t = mgr.get(&crate::store::hex20(&b).unwrap()).unwrap();
+        mgr.recheck(&t.info_hash).unwrap();
+        for _ in 0..500 {
+            if !t.rechecking.load(SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!t.rechecking.load(SeqCst), "the check ended");
+        assert!(t.seed_mode && t.is_paused.load(SeqCst));
+        assert!(
+            !crate::workers::holds_everything(&t),
+            "its bytes are not there"
+        );
+
+        guarded_start(&s.state, "hoard", &t).unwrap();
+
+        assert!(t.is_paused.load(SeqCst), "it was not started");
+        assert!(
+            recent()
+                .iter()
+                .any(|e| e.info_hash == b && e.action == "held"),
+            "{:?}",
+            recent()
+        );
+        assert_eq!(
+            std::fs::read(dir.join("G").join("g.nfo")).unwrap(),
+            b"vouch first notes",
+            "the other torrent's file is as it was"
+        );
+    }
+
     /// A Start asked while a job is already proving this torrent's files is,
     /// like a Recheck asked then, nothing to do: the job will release it. Today
     /// `guarded_start` does not look at the hold and runs a second proof over
@@ -3407,6 +3753,25 @@ mod tests {
             .any(|e| e.info_hash == b && e.action == "isolated"));
     }
 
+    /// A proof still on its way out when a test ends is waited for by the next
+    /// one: the count never goes below zero.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_test_that_counts_proofs_waits_for_the_last_one() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let before = proofs_alone().await;
+        let last = ProofCounted::new();
+        let leaving = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(last);
+        });
+        drop(before);
+        let _alone = proofs_alone().await;
+        leaving.join().unwrap();
+        // Put right before the assertion, for the tests that come after.
+        let now = PROOFS_NOW.swap(0, SeqCst);
+        assert_eq!(now, 0, "it was counted out of a count started again");
+    }
+
     /// A bulk add of releases sharing one folder started one full read per
     /// torrent at once. The real threaded path runs here (the test asks for it
     /// on this thread; inline is the default under test): five adds, four
@@ -3416,7 +3781,7 @@ mod tests {
     /// kernel reports on Linux, so the expected maximum is read from the disk.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_bulk_add_runs_no_more_proofs_than_the_recheck_limit() {
-        let _alone = THREADED_PROOFS.lock().await;
+        let _alone = proofs_alone().await;
         use std::sync::atomic::Ordering::SeqCst;
         let s = crate::api::testing::state("pathclaim-cap");
         let dir = s.dir.join("movies");
@@ -3424,9 +3789,6 @@ mod tests {
         let video: Vec<u8> = (0..32_768u32).map(|i| (i % 251) as u8).collect();
         std::fs::write(dir.join("Film").join("a.mkv"), &video).unwrap();
         std::fs::write(dir.join("Film").join("a.nfo"), b"notes v0........").unwrap();
-        PROOFS_NOW.store(0, SeqCst);
-        PROOFS_MAX.store(0, SeqCst);
-        PROOFS_DONE.store(0, SeqCst);
         let held_a = typhon_engine::torrent::recheck_slot().await;
         let held_b = typhon_engine::torrent::recheck_slot().await;
         THREADED.with(|t| t.set(true));
@@ -3471,7 +3833,7 @@ mod tests {
     /// on, and the proof links, checks and starts it where it landed.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_torrent_moved_while_its_proof_waits_is_proven_where_it_lands() {
-        let _alone = THREADED_PROOFS.lock().await;
+        let _alone = proofs_alone().await;
         use std::sync::atomic::Ordering::SeqCst;
         const KEY: &str = "0123456789abcdef0123456789abcdef";
         let s = crate::api::testing::state_from(
@@ -3567,10 +3929,8 @@ mod tests {
     /// when the turn comes the proof leaves without touching it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_torrent_stopped_while_its_proof_waits_reads_stopped_and_stays_so() {
-        let _alone = THREADED_PROOFS.lock().await;
+        let _alone = proofs_alone().await;
         use std::sync::atomic::Ordering::SeqCst;
-        PROOFS_NOW.store(0, SeqCst);
-        PROOFS_DONE.store(0, SeqCst);
         let s = crate::api::testing::state("pathclaim-stop-queued");
         let dir = s.dir.join("movies");
         std::fs::create_dir_all(dir.join("Film")).unwrap();
@@ -3631,11 +3991,11 @@ mod tests {
 
         // The disk is free: the job gets its turn, sees the stop and leaves.
         drop(busy);
-        for _ in 0..200 {
+        for _ in 0..400 {
             if !t.waiting_for_check() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(!t.waiting_for_check(), "the job never left the queue");
         // A proof that wrongly went on takes 200 ms under test (`run_queued`).
@@ -5206,7 +5566,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_named_while_the_proof_waits_is_not_linked() {
-        let _alone = THREADED_PROOFS.lock().await;
+        let _alone = proofs_alone().await;
         let (s, dir, movie_b, nfo_a) = flat_library("pathclaim-free-window").await;
         let other_nfo: Vec<u8> = nfo_a.iter().map(|c| c ^ 0x20).collect();
         let tb = torrent_over(
@@ -5648,6 +6008,80 @@ mod tests {
         );
         assert!(why(&t).contains("refused to overwrite"), "{}", why(&t));
     }
+    /// A torrent added with `skip_checking` over a file another one holds at
+    /// the same size, one byte apart: nothing isolates it, the caller vouched
+    /// for the bytes. The false piece is not sent and no longer counted as
+    /// held; Verify holds the torrent, saying why; and set downloading all the
+    /// same, the piece it fetches is refused over the other one's file, which
+    /// the real probe names, and the torrent stops in error rather than ask
+    /// for that piece again and again.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_skip_checking_add_over_a_file_one_byte_apart_never_harms_it() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use typhon_engine::torrent::meta::TorrentStatus;
+        let s =
+            crate::api::testing::state_from("pathclaim-skip", "[daemon]\napi_key = \"k-verify\"\n");
+        install_claim_probe(&s.state);
+        let blobs = wire_blobs(&s);
+        let dir = s.dir.join("d");
+        std::fs::create_dir_all(dir.join("P")).unwrap();
+        let first: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+        let mut second = first.clone();
+        second[20_000] ^= 1;
+        let file = dir.join("P").join("x.bin");
+        std::fs::write(&file, &first).unwrap();
+        age(&file);
+        let ta = torrent_over("P", &[("x.bin", &first)], 16384);
+        let a = add(&s, &ta, &dir, false, true).unwrap();
+        learn(&blobs, &a, &ta);
+        let tb = torrent_over("P", &[("x.bin", &second)], 16384);
+        let b = add(&s, &tb, &dir, false, true).unwrap();
+        learn(&blobs, &b, &tb);
+        let before = stamp(&file);
+        assert_eq!(engine_save_path(&s, &b), dir, "isolated: not this case");
+        let (ta, t) = (held(&s, &a), held(&s, &b));
+
+        // Asked for by a peer: the piece that differs is not sent.
+        use typhon_engine::torrent::proof::may_send;
+        assert!(may_send(&t, 0).await && may_send(&t, 2).await);
+        assert!(!may_send(&t, 1).await, "a false piece was sent");
+        assert!(is_error(&t), "still shown as a good seed");
+        assert!(t.data_lost_msg().contains("piece 1 "));
+
+        // Verify: held, saying why, and nothing written.
+        press_verify(&s, &b).await;
+        assert!(is_error(&t) && is_paused(&t));
+        assert!(why(&t).contains("1 not matching"), "{}", why(&t));
+        assert_eq!(stamp(&file), before);
+
+        // After a restart, which forgets the guard Verify left in memory, only
+        // the probe knows whose file it is. A peer brings the piece.
+        t.guard_files(HashSet::new());
+        t.forget_write_verdicts();
+        let manager = s.state.engines.get("hoard").unwrap().manager.clone();
+        manager.recheck(&t.info_hash).unwrap();
+        settled(&t).await;
+        assert_eq!(missing(&t), vec![1]);
+        t.is_paused.store(false, Relaxed);
+        t.status.store(TorrentStatus::Downloading as u8, Relaxed);
+        let mut asked = 0;
+        while status_of(&t) == TorrentStatus::Downloading as u8 && asked < 50 {
+            let (sent, owned) = fetch_missing(&s, &t, &second).await;
+            assert_eq!((sent, owned), (1, 0), "the piece was accepted");
+            asked += 1;
+        }
+        assert!(is_error(&t), "asked {asked} times and still downloading");
+        assert!(asked <= 3, "asked {asked} times before it stopped");
+        assert!(why(&t).contains("refused to overwrite"), "{}", why(&t));
+        assert_eq!(missing(&t), vec![1]);
+        assert_eq!(stamp(&file), before, "the other torrent's file changed");
+        for p in 0..3 {
+            assert!(may_send(&ta, p).await, "the first one no longer serves {p}");
+        }
+        assert!(!is_error(&ta), "{}", why(&ta));
+    }
+
     /// The common production case: a torrent injected into the folder of another
     /// one that is already seeding it, file with ONE link, the roots index of
     /// the write probe built BEFORE the injection (a third torrent wrote an
@@ -5996,6 +6430,249 @@ mod tests {
         );
         assert_eq!(found.len(), 1);
         assert!(rows() - before <= 4, "{} rows", rows() - before);
+    }
+
+    /// The files of `hash` other torrents read, as a delete asks it.
+    fn spared(s: &crate::api::testing::TestState, hash: &str) -> HashSet<PathBuf> {
+        crate::jobsrun::files_read_by_others(&s.state, &held(s, hash))
+    }
+
+    /// The claim index as it is before the boot pass has run.
+    fn unindex(s: &crate::api::testing::TestState) {
+        let store = s.state.store.lock().unwrap();
+        store
+            .conn_for_test("DELETE FROM claim_top; DELETE FROM meta WHERE key = 'claim_top_ready'");
+        store.forget_claim_ready_for_test();
+        assert!(!store.claim_index_ready());
+    }
+
+    /// A save path stored with a trailing separator (a category folder typed
+    /// so) is the same folder: two torrents there see each other, and so does
+    /// one saved without it, with the claim index and before it is built.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_path_with_a_trailing_separator_is_the_same_folder() {
+        for indexed in [true, false] {
+            let s = crate::api::testing::state(&format!("pathclaim-trailing-{indexed}"));
+            let tv = s.dir.join("tv");
+            std::fs::create_dir_all(&tv).unwrap();
+            std::fs::write(tv.join("e.mkv"), [5u8; 100]).unwrap();
+            let slashed = PathBuf::from(format!("{}/", tv.to_string_lossy()));
+            let a = add(
+                &s,
+                &single_over("e.mkv", &[5u8; 100], "a"),
+                &slashed,
+                true,
+                true,
+            )
+            .unwrap();
+            let b = add(
+                &s,
+                &single_over("e.mkv", &[5u8; 100], "b"),
+                &slashed,
+                true,
+                true,
+            )
+            .unwrap();
+            let c = add(&s, &single_over("e.mkv", &[5u8; 100], "c"), &tv, true, true).unwrap();
+            {
+                let store = s.state.store.lock().unwrap();
+                let row = store.facts_for_session("hoard").unwrap()[&a]
+                    .save_path
+                    .clone();
+                assert!(row.ends_with('/'), "stored as typed: {row}");
+                assert!(store.claim_index_ready());
+            }
+            if !indexed {
+                unindex(&s);
+            }
+            let sessions = ["hoard".to_string()];
+            let file = tv.join("e.mkv");
+            assert!(
+                !spared(&s, &c).is_empty(),
+                "c does not see a and b ({indexed})"
+            );
+            crate::api::remove_one_torrent(&s.state, &c, &sessions, "", true).unwrap();
+            assert!(file.exists(), "a and b still read it ({indexed})");
+            assert!(!spared(&s, &a).is_empty(), "a does not see b ({indexed})");
+            crate::api::remove_one_torrent(&s.state, &a, &sessions, "", true).unwrap();
+            assert!(file.exists(), "b still reads it ({indexed})");
+            crate::api::remove_one_torrent(&s.state, &b, &sessions, "", true).unwrap();
+            assert!(!file.exists(), "nobody reads it any more ({indexed})");
+        }
+    }
+
+    /// The same at the add: another torrent of that name and other bytes gets
+    /// a folder of its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_add_sees_a_torrent_saved_with_a_trailing_separator() {
+        let s = crate::api::testing::state("pathclaim-trailing-add");
+        let tv = s.dir.join("tv");
+        std::fs::create_dir_all(&tv).unwrap();
+        std::fs::write(tv.join("e.mkv"), [5u8; 100]).unwrap();
+        let slashed = PathBuf::from(format!("{}/", tv.to_string_lossy()));
+        add(
+            &s,
+            &single_over("e.mkv", &[5u8; 100], "a"),
+            &slashed,
+            true,
+            true,
+        )
+        .unwrap();
+        let b = add(
+            &s,
+            &single_over("e.mkv", &[6u8; 200], "b"),
+            &slashed,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_ne!(engine_save_path(&s, &b), tv, "not isolated");
+    }
+
+    /// One folder reached by two paths (a link to it): a torrent saved by one
+    /// is seen from the other, by a delete and by an add, whether the paths
+    /// meet at the save path, above it or below it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_reached_by_another_path_is_the_same_folder() {
+        for indexed in [true, false] {
+            let s = crate::api::testing::state(&format!("pathclaim-alias-{indexed}"));
+            let real = s.dir.join("real");
+            let show = real.join("Show");
+            std::fs::create_dir_all(&show).unwrap();
+            std::fs::write(show.join("e.mkv"), [5u8; 100]).unwrap();
+            let link = |to: &Path, name: &str| {
+                let l = s.dir.join(name);
+                std::os::unix::fs::symlink(to, &l).unwrap();
+                l
+            };
+            let same = link(&real, "same");
+            let inner = link(&show, "inner");
+            let above = link(&s.dir, "above");
+            let pack = |salt: &str| salted("Show", &[("e.mkv", &[5u8; 100])], 16384, salt);
+            let a = add(&s, &pack("a"), &real, true, true).unwrap();
+            let others = [
+                add(&s, &pack("b"), &same, true, true).unwrap(),
+                add(
+                    &s,
+                    &single_over("e.mkv", &[5u8; 100], "c"),
+                    &inner,
+                    true,
+                    true,
+                )
+                .unwrap(),
+                add(
+                    &s,
+                    &salted("real", &[("Show/e.mkv", &[5u8; 100])], 16384, "d"),
+                    &above,
+                    true,
+                    true,
+                )
+                .unwrap(),
+            ];
+            if !indexed {
+                unindex(&s);
+            }
+            // Each pair, alone: a third torrent must not answer for it.
+            let file = show.join("e.mkv");
+            let ih = |h: &str| crate::store::hex20(h).unwrap();
+            for (i, o) in others.iter().enumerate() {
+                for (x, y) in [(&a, o), (o, &a)] {
+                    let me = held(&s, x);
+                    let save = me.save_path.read().clone();
+                    let mine: HashSet<PathBuf> = files_of(&me.meta, &save)
+                        .into_iter()
+                        .map(|(p, _, _)| path_key(&p))
+                        .collect();
+                    let want = ih(y);
+                    let skip = move |t: &TorrentState| t.meta.info_hash != want;
+                    let top = me.meta.common_root();
+                    let hits =
+                        crate::jobsrun::scan_claims(&s.state, &save, top.as_deref(), &mine, &skip);
+                    assert_eq!(hits.len(), 1, "pair {i} {x} -> {y} (indexed {indexed})");
+                    let full = crate::jobsrun::scan_claims_full(
+                        &s.state,
+                        &save,
+                        top.as_deref(),
+                        &mine,
+                        &skip,
+                    );
+                    assert_eq!(hits[0].1, full[0].1, "lookup and walk disagree");
+                    assert!(mine.contains(&path_key(&hits[0].1[0].0)), "not my spelling");
+                }
+            }
+            let sessions = ["hoard".to_string()];
+            crate::api::remove_one_torrent(&s.state, &a, &sessions, "", true).unwrap();
+            assert!(file.exists(), "three torrents still read it");
+            for (n, o) in others.iter().enumerate() {
+                assert!(file.exists(), "gone before torrent {n}");
+                crate::api::remove_one_torrent(&s.state, o, &sessions, "", true).unwrap();
+            }
+            assert!(!file.exists(), "nobody reads it any more");
+        }
+    }
+
+    /// The add side of the same: other bytes under a name another torrent
+    /// holds by another path get a folder of their own.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_add_sees_a_torrent_saved_by_another_path_to_the_folder() {
+        let s = crate::api::testing::state("pathclaim-alias-add");
+        let real = s.dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("e.mkv"), [5u8; 100]).unwrap();
+        let alias = s.dir.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        add(
+            &s,
+            &single_over("e.mkv", &[5u8; 100], "a"),
+            &real,
+            true,
+            true,
+        )
+        .unwrap();
+        let b = add(
+            &s,
+            &single_over("e.mkv", &[6u8; 200], "b"),
+            &alias,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_ne!(engine_save_path(&s, &b), alias, "not isolated");
+    }
+
+    /// What is NOT one file: the same names in another real folder, and a hard
+    /// link there. Deleting with files still takes them.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_twin_in_another_folder_or_a_hard_link_is_not_a_claim() {
+        let s = crate::api::testing::state("pathclaim-alias-not");
+        let (one, two) = (s.dir.join("one"), s.dir.join("two"));
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        std::fs::write(one.join("e.mkv"), [5u8; 100]).unwrap();
+        std::fs::hard_link(one.join("e.mkv"), two.join("e.mkv")).unwrap();
+        let a = add(
+            &s,
+            &single_over("e.mkv", &[5u8; 100], "a"),
+            &one,
+            true,
+            true,
+        )
+        .unwrap();
+        add(
+            &s,
+            &single_over("e.mkv", &[5u8; 100], "b"),
+            &two,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(spared(&s, &a).is_empty());
+        crate::api::remove_one_torrent(&s.state, &a, &["hoard".to_string()], "", true).unwrap();
+        assert!(!one.join("e.mkv").exists(), "its own name goes");
+        assert!(two.join("e.mkv").exists(), "the other name stays");
     }
 
     /// A torrent moved to another engine, as a move job does it (the engine,

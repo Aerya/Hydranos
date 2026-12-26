@@ -3,6 +3,7 @@ pub mod merkle;
 pub mod meta;
 pub mod metainfo;
 pub mod piece_picker;
+pub mod proof;
 pub mod rate;
 pub mod ratelimit;
 pub mod statedb;
@@ -171,6 +172,14 @@ struct TrackerHostsCache {
     at: std::time::Instant,
     generation: u64,
     counts: std::collections::HashMap<String, i64>,
+}
+
+/// When a torrent was added and completed in the client it comes from, as Unix
+/// seconds. `None`: now, as for any new torrent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AddDates {
+    pub added: Option<i64>,
+    pub completed: Option<i64>,
 }
 
 // A one-off shape; naming it would add an alias that nothing else uses.
@@ -1026,11 +1035,7 @@ impl TorrentManager {
             };
             // `picker` is None once a torrent seeds, so "no picker" means
             // finished, not "unknown".
-            let finished = t.seed_mode
-                || t.picker
-                    .get()
-                    .is_none_or(|p| p.lock().unwrap().is_complete());
-            if finished {
+            if t.is_whole() {
                 stale.push(ih);
                 continue;
             }
@@ -1382,7 +1387,16 @@ impl TorrentManager {
         seed_mode: bool,
         renames: &std::collections::BTreeMap<usize, String>,
     ) -> Result<(InfoHash, String), String> {
-        self.add_torrent_inner(bytes, save_path, stopped, seed_mode, renames, false, false)
+        self.add_torrent_inner(
+            bytes,
+            save_path,
+            stopped,
+            seed_mode,
+            renames,
+            false,
+            false,
+            AddDates::default(),
+        )
     }
 
     /// `add_torrent_bytes` for a torrent that is BORN seed-only: the flag is
@@ -1409,6 +1423,34 @@ impl TorrentManager {
             &Default::default(),
             held,
             true,
+            AddDates::default(),
+        )
+    }
+
+    /// `add_torrent_bytes` for a torrent that comes from another client with
+    /// the dates it had there. `held` and `seed_only` as in
+    /// `add_torrent_bytes_held` and `add_torrent_bytes_seed_only`.
+    // Every argument is a distinct input of the one add path; a parameter struct would only move the list.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_torrent_bytes_dated(
+        &self,
+        bytes: &[u8],
+        save_path: &str,
+        stopped: bool,
+        seed_mode: bool,
+        held: bool,
+        seed_only: bool,
+        dates: AddDates,
+    ) -> Result<(InfoHash, String), String> {
+        self.add_torrent_inner(
+            bytes,
+            save_path,
+            stopped,
+            seed_mode,
+            &Default::default(),
+            held,
+            seed_only,
+            dates,
         )
     }
 
@@ -1431,6 +1473,7 @@ impl TorrentManager {
             &Default::default(),
             true,
             false,
+            AddDates::default(),
         )
     }
 
@@ -1445,6 +1488,7 @@ impl TorrentManager {
         renames: &std::collections::BTreeMap<usize, String>,
         held: bool,
         seed_only: bool,
+        dates: AddDates,
     ) -> Result<(InfoHash, String), String> {
         // Seed-only never trusts the caller's word for the data: it is checked.
         let seed_mode = seed_mode && !seed_only;
@@ -1459,7 +1503,16 @@ impl TorrentManager {
             return Err("torrent already added".into());
         }
 
-        let state = TorrentState::new(meta, save_path.into(), seed_mode);
+        // A completion date is only true of data trusted complete here: a
+        // torrent that still has to be checked gets its own when it is.
+        let state = TorrentState::new_with_times(
+            meta,
+            save_path.into(),
+            seed_mode,
+            dates.added,
+            dates.completed.filter(|_| seed_mode),
+            !seed_mode,
+        );
         // Before `adopt` and the insert below: from the first moment anything
         // can see this torrent, it is barred from downloading.
         state.seed_only.store(seed_only, Ordering::SeqCst);
@@ -1494,7 +1547,11 @@ impl TorrentManager {
         }
 
         // A torrent added from here on presents its own peer id from its very
-        // first announce, drawn now so its first record carries it.
+        // first announce, drawn now so its first record carries it. One that
+        // was a magnet keeps the id its metadata was looked for under.
+        if let Some(tail) = self.magnet.take_resolved_tail(&ih) {
+            state.restore_own_peer_id(&String::from_utf8_lossy(&tail));
+        }
         state.draw_own_peer_id();
         // Save resume data
         let rd = fastresume::ResumeData {
@@ -1519,6 +1576,7 @@ impl TorrentManager {
             // Set by the recheck the caller queues next, if it does.
             recheck_pending: false,
             peer_id_tail: state.own_peer_id_tail(),
+            proofs: String::new(),
         };
         // The record first, then the torrent: a store that refuses it refuses
         // the add, with nothing inserted and the error going back to the
@@ -1618,6 +1676,9 @@ impl TorrentManager {
         // kept on the old path pins the old inode once the move unlinks it.
         let mut kept: Vec<std::path::PathBuf> = Vec::new();
         let mut unverified: Vec<std::path::PathBuf> = Vec::new();
+        // The files of `to_delete` the .torrent lists with no length.
+        let mut listed_empty: std::collections::HashSet<std::path::PathBuf> =
+            std::collections::HashSet::new();
         let to_delete: Option<(Vec<std::path::PathBuf>, LeftFolders)> = if let Some(t) = entry {
             t.is_removed.store(true, Ordering::Relaxed);
             // Its pieces in flight go now, not when the last session
@@ -1638,8 +1699,11 @@ impl TorrentManager {
                 // not proof that the file was ever written by this torrent.
                 let verified = verified_files(&t);
                 let mut owned = Vec::with_capacity(files.len());
-                for (f, own) in files.into_iter().zip(verified) {
+                for (i, (f, own)) in files.into_iter().zip(verified).enumerate() {
                     if own {
+                        if t.meta.files[i].length == 0 {
+                            listed_empty.insert(f.clone());
+                        }
                         owned.push(f);
                     } else {
                         unverified.push(f);
@@ -1691,6 +1755,17 @@ impl TorrentManager {
                 let before = files.len();
                 files.retain(|f| !spare.contains(f));
                 tm.spared = before - files.len();
+                // Listed as empty, and not empty on the disk: not this
+                // torrent's. Looked at here, not above: the disk is not asked
+                // anything while the map is held.
+                files.retain(|f| {
+                    let foreign = listed_empty.contains(f) && holds_bytes(f);
+                    if foreign {
+                        unverified.push(f.clone());
+                    }
+                    !foreign
+                });
+                tm.unverified = unverified.len();
                 let stage = Instant::now();
                 for f in &files {
                     if let Err(e) = std::fs::remove_file(f) {
@@ -1828,11 +1903,7 @@ impl TorrentManager {
         // queue's index first (a superset, pruned once whole, so a lift that
         // does not happen costs nothing), and the announce goes from there.
         if t.files_absent.load(Ordering::Relaxed) {
-            let unfinished = !t.seed_mode
-                && t.picker
-                    .get()
-                    .is_some_and(|p| !p.lock().unwrap().is_complete());
-            if unfinished {
+            if !t.is_whole() {
                 self.incomplete.insert(*info_hash);
             }
             let hook = self.announce_hook.get().cloned();
@@ -1877,17 +1948,10 @@ impl TorrentManager {
         {
             return Ok(());
         }
-        let target = if t.seed_mode || t.picker.get().is_none() {
+        let target = if t.is_whole() {
             TorrentStatus::Seeding
         } else {
-            // Has a picker = was added without seed_mode = download mode
-            let picker = t.picker.get().unwrap();
-            let p = picker.lock().unwrap();
-            if p.is_complete() {
-                TorrentStatus::Seeding
-            } else {
-                TorrentStatus::Downloading
-            }
+            TorrentStatus::Downloading
         };
         // In one step with the two checks above: a recheck setting Checking
         // between a plain read and a plain write was overwritten, which is
@@ -2661,6 +2725,7 @@ impl TorrentManager {
             // million rows dirtied at once); `peer_id_or` draws it at the
             // torrent's first announce (the restart's `started`) or handshake.
             state.restore_own_peer_id(&rd.peer_id_tail);
+            state.proofs.restore(&state.meta, &rd.proofs);
             // Its own rate caps, if it had any. Nothing is allocated for the
             // (nearly all) torrents that have none.
             state.set_rate_limits(Some(rd.up_limit), Some(rd.down_limit));
@@ -3246,9 +3311,6 @@ impl TorrentManager {
                 let Some(p) = t.picker.get() else {
                     return false;
                 };
-                if t.seed_mode {
-                    return false;
-                }
                 let p = p.lock().unwrap();
                 !p.is_complete()
                     && (t.saved_fingerprint.load(Ordering::Relaxed) == 0
@@ -3388,6 +3450,7 @@ impl TorrentManager {
             data_vol: t.data_vol.load(Ordering::Relaxed),
             recheck_pending: t.recheck_owed.load(Ordering::Relaxed),
             peer_id_tail: t.own_peer_id_tail(),
+            proofs: t.proofs.save(&t.meta),
         }
     }
 
@@ -3503,6 +3566,13 @@ impl TorrentManager {
         self.note_placed(*info_hash);
         t.forget_write_verdicts();
         t.forget_cached_reads();
+        // A descriptor kept under the old name is the renamed file's: the next
+        // torrent of that name would write its pieces into it. One kept under
+        // the new name is whatever was there before this file took it.
+        {
+            let root = t.save_path.read().clone();
+            crate::disk::evict_fds(&[root.join(&before), t.meta.disk_path(&root, index)]);
+        }
         // Pieces that touch the file were counted as held under its old name:
         // a start without a recheck must not serve whatever the new name holds.
         let f = &t.meta.files[index];
@@ -3645,16 +3715,21 @@ impl TorrentManager {
             .collect();
         let mut leaving = Vec::new();
         {
+            use crate::tracker::http::Family;
             let mut book = t.announce_book.lock().unwrap_or_else(|e| e.into_inner());
             for url in before.iter().flatten() {
-                let key = crate::torrent::meta::tracker_key(url);
-                if kept.contains(&key) {
+                if kept.contains(&crate::torrent::meta::tracker_key(url)) {
                     continue;
                 }
-                if let Some(slot) = book.iter_mut().find(|s| s.key == key) {
+                // Each family that heard `started` is a session of its own.
+                for family in [Family::V4, Family::V6] {
+                    let key = crate::torrent::meta::tracker_family_key(url, family);
+                    let Some(slot) = book.iter_mut().find(|s| s.key == key) else {
+                        continue;
+                    };
                     if slot.started && !slot.disabled {
                         let id = slot.tracker_id.as_deref().map(String::from);
-                        leaving.push((url.clone(), id));
+                        leaving.push((url.clone(), family, id));
                     }
                     // The session is no longer ours to keep: a URL put back
                     // later opens a new one.
@@ -3666,8 +3741,8 @@ impl TorrentManager {
             }
         }
         let mut filed = false;
-        for (url, id) in leaving {
-            filed |= t.file_leaving(url, id);
+        for (url, family, id) in leaving {
+            filed |= t.file_leaving(url, family, id);
         }
         if filed {
             self.announce_soon(info_hash);
@@ -3702,6 +3777,7 @@ impl TorrentManager {
         // new one (and a move that is undone is a move too).
         t.forget_write_verdicts();
         t.forget_cached_reads();
+        t.proofs.moved();
         if was != new {
             // Nor does the filesystem they were on: the next good verdict
             // records the new one.
@@ -3869,6 +3945,8 @@ impl TorrentManager {
         // Its peer id travels too: the torrent stays the same peer to its
         // trackers and its swarm after a move.
         state.restore_own_peer_id(&rd.peer_id_tail);
+        // What was checked stays checked: the files move with their dates.
+        state.proofs.restore(&state.meta, &rd.proofs);
         // A cap set on the torrent travels with it, like its tracker edits.
         state.set_rate_limits(Some(rd.up_limit), Some(rd.down_limit));
         // And so does its download order.
@@ -3974,10 +4052,7 @@ impl TorrentManager {
 /// picker holds gaps (a recheck, a piece given back) must come back as the
 /// download it is.
 fn trusted_whole(t: &TorrentState) -> bool {
-    t.seed_mode
-        && t.picker
-            .get()
-            .is_none_or(|p| p.lock().unwrap().is_complete())
+    t.seed_mode && t.is_whole()
 }
 
 fn fingerprint_of(t: &TorrentState) -> statedb::Fingerprint {
@@ -4004,6 +4079,7 @@ fn fingerprint_of(t: &TorrentState) -> statedb::Fingerprint {
         data_lost: t.data_lost.load(Ordering::Relaxed),
         data_vol: t.data_vol.load(Ordering::Relaxed),
         recheck_pending: t.recheck_owed.load(Ordering::Relaxed),
+        proofs: t.proofs.generation(),
         edits: edits_hash(t),
     }
 }
@@ -4176,8 +4252,19 @@ fn data_files(t: &TorrentState) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+/// Whether `f` is there and is anything but an empty file. A file that cannot
+/// be looked at counts as holding something: it is not known to be empty.
+/// A link is judged by what it leads to.
+fn holds_bytes(f: &std::path::Path) -> bool {
+    match std::fs::metadata(f) {
+        Ok(m) => !m.is_file() || m.len() > 0,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// For each file of the torrent, whether it is the torrent's own to delete:
-/// empty, or carrying at least one piece the torrent has verified. A torrent
+/// listed as empty (the removal then checks that it is, `holds_bytes`), or
+/// carrying at least one piece the torrent has verified. A torrent
 /// with no piece map is whole (added with skip_checking, or loaded complete),
 /// so every one of its files counts.
 fn verified_files(t: &TorrentState) -> Vec<bool> {
@@ -5171,6 +5258,16 @@ impl TorrentManager {
             .buffer_unordered(width)
             .filter_map(|r| async move { r })
             .collect::<Vec<u32>>();
+        // The files' dates before the first read: a file changed while it is
+        // read no longer has the one its pieces are proven against.
+        let scan = {
+            let (t, pieces) = (t.clone(), pieces.clone());
+            async move {
+                let stamps =
+                    tokio::task::spawn_blocking(move || proof::stamps_for(&t, pieces)).await;
+                (stamps.unwrap_or_default(), scan.await)
+            }
+        };
         // A stop leaves at once, not when the reads in flight end: those
         // could be stuck on a slow disk, and the check holds that disk's
         // turn until it returns. Reads already handed to the blocking pool
@@ -5200,7 +5297,7 @@ impl TorrentManager {
             }
             false
         };
-        let Some(mut verified) = scanned else {
+        let Some((stamps, mut verified)) = scanned else {
             if !removed() {
                 off(&t);
             }
@@ -5304,10 +5401,18 @@ impl TorrentManager {
                 ));
             }
         }
-        let have = {
+        // `lost`: held before and not any more, for the peers that were offered
+        // them. `found`: a piece they had been told was gone.
+        let (have, lost, found) = {
             let fresh = t.picker.get().is_none();
             let picker = self.picker_for_verdict(&t);
             let mut p = picker.lock().unwrap();
+            // A seed with no piece map was offering every piece.
+            let before = if fresh {
+                vec![true; num_pieces as usize]
+            } else {
+                p.held()
+            };
             match &scope {
                 None => p.reset_have(),
                 Some(s) => {
@@ -5323,11 +5428,25 @@ impl TorrentManager {
                     }
                 }
             }
+            let mut found = false;
             for piece in &verified {
-                p.set_have(*piece);
+                found |= p.set_have(*piece);
             }
-            p.num_have()
+            let lost: Vec<u32> = (0..num_pieces)
+                .filter(|&i| before[i as usize] && !p.has_piece(i))
+                .collect();
+            (p.num_have(), lost, found)
         };
+
+        // Those this check read itself: a piece it was told is good was not
+        // read here, and is checked before it is sent.
+        let read_here: Vec<u32> = verified
+            .iter()
+            .copied()
+            .filter(|p| !known.contains(p))
+            .collect();
+        t.proofs
+            .rechecked(&t.meta, pieces.clone(), &read_here, &stamps);
 
         // Pieces found where they were looked for: the filesystem they are
         // on is the one to tell an unmounted disk by (see `data_vol`).
@@ -5358,6 +5477,16 @@ impl TorrentManager {
             // piece it pulls, so the table stays loaded.
             t.status
                 .store(TorrentStatus::Downloading as u8, Ordering::Relaxed);
+        }
+        // A seed until this verdict was not in the index of what is still to
+        // be fetched. Stopped too: the index is a superset.
+        if !complete {
+            self.incomplete.insert(ih);
+        }
+
+        t.report_lost(&lost);
+        if found {
+            t.wake_sessions();
         }
 
         // Persist the verified bitfield so a restart does not re-check from
@@ -6317,6 +6446,29 @@ mod lifecycle_tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// A full check proves what it read, and that goes with the torrent to
+    /// another engine: nothing is read again before the first piece is sent.
+    /// The pieces a check was told are good were not read by it.
+    #[tokio::test]
+    async fn what_a_check_read_is_proven_and_moves_with_the_torrent() {
+        let (mgr, root, ih, t) = whole_two_piece_torrent("checkproves");
+        mgr.recheck_knowing(&ih, vec![0]).expect("recheck starts");
+        wait_recheck_end(&t).await;
+        assert!(!t.proofs.is_proven(0) && t.proofs.is_proven(1));
+
+        mgr.recheck(&ih).expect("recheck starts");
+        wait_recheck_end(&t).await;
+        assert_eq!(t.proofs.count(), 2);
+
+        let record = mgr.export_state(&ih).expect("exported");
+        let blob = t.metainfo_bytes().expect("in the store");
+        let (dst, dst_root) = manager("checkproves-dst");
+        dst.import_state_bytes(&record, &blob).expect("adopted");
+        assert_eq!(dst.get(&ih).unwrap().proofs.count(), 2);
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&dst_root).ok();
+    }
+
     /// Three files over three 16 KiB pieces, each piece across a boundary:
     /// `a` is 0..20000 (pieces 0, 1), `b` 20000..40000 (pieces 1, 2) and `c`
     /// 40000..49000 (piece 2). On disk and whole, added and checked once.
@@ -6396,6 +6548,114 @@ mod lifecycle_tests {
         f.write_all(&vec![0xEE; len]).unwrap();
     }
 
+    /// A torrent added with skip_checking whose piece 1 is bad on disk, once
+    /// a recheck has said so: pieces 0 and 2 held, piece 1 to fetch.
+    async fn vouched_for_then_found_incomplete(
+        tag: &str,
+    ) -> (
+        Arc<TorrentManager>,
+        std::path::PathBuf,
+        InfoHash,
+        Arc<TorrentState>,
+    ) {
+        let (mgr, root, ih, t) = three_file_torrent_as(tag, true);
+        spoil(&root, "b", 0, 10);
+        mgr.recheck(&ih).expect("recheck starts");
+        wait_recheck_end(&t).await;
+        assert!(t.seed_mode, "how it was added does not change");
+        assert_eq!(held(&t), vec![0, 2]);
+        assert_eq!(
+            t.status.load(Ordering::Relaxed),
+            TorrentStatus::Downloading as u8,
+            "the verdict"
+        );
+        (mgr, root, ih, t)
+    }
+
+    /// ⭐ Added with skip_checking, then found incomplete by a recheck: a stop
+    /// and a start leave it the download the recheck made it, not a seed.
+    #[tokio::test]
+    async fn a_start_keeps_what_a_recheck_found_missing_from_a_skip_checking_torrent() {
+        let (mgr, root, ih, t) = vouched_for_then_found_incomplete("vouchstart").await;
+        mgr.stop_torrent(&ih).unwrap();
+        mgr.start_torrent(&ih).unwrap();
+        assert_eq!(
+            t.status.load(Ordering::Relaxed),
+            TorrentStatus::Downloading as u8
+        );
+        assert_eq!(t.bytes_left(), 16384, "piece 1 is still to fetch");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The same when its disk goes away and comes back.
+    #[tokio::test]
+    async fn a_disk_back_keeps_what_a_recheck_found_missing_from_a_skip_checking_torrent() {
+        let (_mgr, root, _ih, t) = vouched_for_then_found_incomplete("vouchlift").await;
+        t.park_absent("test");
+        assert!(t.lift_absent_park(), "the files are there");
+        assert_eq!(
+            t.status.load(Ordering::Relaxed),
+            TorrentStatus::Downloading as u8
+        );
+        assert_eq!(t.bytes_left(), 16384);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// It is looked for like any download: listed among the incomplete ones
+    /// (web seeds, local discovery), and searched in the DHT.
+    #[tokio::test]
+    async fn a_skip_checking_torrent_found_incomplete_is_listed_as_incomplete() {
+        let (mgr, root, ih, t) = vouched_for_then_found_incomplete("vouchlisted").await;
+        assert_eq!(mgr.collect_incomplete(10, |_| true), vec![ih]);
+        assert!(!crate::dht::is_finished(&t));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// And the pieces it fetches are saved by the quick pass, as any
+    /// download's are.
+    #[tokio::test]
+    async fn the_quick_pass_saves_a_skip_checking_torrent_found_incomplete() {
+        let (mgr, root, ih, t) = three_file_torrent_as("vouchquick", true);
+        spoil(&root, "b", 0, 10);
+        spoil(&root, "c", 8000, 10);
+        mgr.recheck(&ih).expect("recheck starts");
+        wait_recheck_end(&t).await;
+        assert_eq!(held(&t), vec![0]);
+        let data: Vec<u8> = (0..49000u32).map(|i| (i % 251) as u8).collect();
+        let piece = data[16384..32768].to_vec();
+        assert!(mgr.disk.write_piece(&t, 1, piece).await.unwrap());
+        t.picker.get().unwrap().lock().unwrap().set_have(1);
+        assert_eq!(mgr.save_downloading_resume(), 1);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// skip_checking itself is untouched: never checked, or checked and found
+    /// whole, the torrent is a seed again after a stop and after its disk
+    /// comes back, and a torrent never checked gets no piece map.
+    #[tokio::test]
+    async fn a_skip_checking_torrent_nothing_was_found_missing_from_stays_a_seed() {
+        for checked in [false, true] {
+            let (mgr, root, ih, t) = three_file_torrent_as(&format!("vouchok-{checked}"), true);
+            if checked {
+                mgr.recheck(&ih).expect("recheck starts");
+                wait_recheck_end(&t).await;
+            }
+            let seeds = || t.status.load(Ordering::Relaxed) == TorrentStatus::Seeding as u8;
+            assert!(seeds());
+            mgr.stop_torrent(&ih).unwrap();
+            mgr.start_torrent(&ih).unwrap();
+            assert!(seeds(), "after a stop (checked {checked})");
+            t.park_absent("test");
+            assert!(t.lift_absent_park());
+            assert!(seeds(), "after a park (checked {checked})");
+            assert_eq!(t.bytes_left(), 0);
+            assert!(mgr.collect_incomplete(10, |_| true).is_empty());
+            assert!(crate::dht::is_finished(&t));
+            assert_eq!(t.picker.get().is_some(), checked);
+            std::fs::remove_dir_all(&root).ok();
+        }
+    }
+
     /// ⭐ A removal with its data deletes only the files that carry a piece
     /// the torrent verified: the files a torrent merely names, with nothing
     /// verified, stay on the disk.
@@ -6432,6 +6692,102 @@ mod lifecycle_tests {
         for n in ["a", "b", "c"] {
             assert!(!dir.join(n).exists(), "{n} is the seed's own");
         }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A name the .torrent lists with no length is no proof of anything: a
+    /// removal with its data takes such a file only when it is empty, and a
+    /// file with bytes in it -- which this engine never wrote -- stays.
+    #[tokio::test]
+    async fn a_removal_keeps_a_file_with_bytes_the_torrent_lists_as_empty() {
+        for seed_mode in [false, true] {
+            let (mgr, root) = manager(&format!("listed-empty-{seed_mode}"));
+            let dir = root.join("data").join("S");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("a"), [7u8; 100]).unwrap();
+            std::fs::write(dir.join("b"), b"ten bytes!").unwrap();
+            std::fs::write(dir.join("c"), b"").unwrap();
+            let mut bytes = b"d4:infod5:filesl".to_vec();
+            for (name, len) in [("a", 100), ("b", 0), ("c", 0)] {
+                bytes.extend_from_slice(format!("d6:lengthi{len}e4:pathl1:{name}ee").as_bytes());
+            }
+            bytes.extend_from_slice(b"e4:name1:S12:piece lengthi16384e6:pieces20:");
+            bytes.extend_from_slice(&Sha1::digest([7u8; 100]));
+            bytes.extend_from_slice(b"ee");
+            let save = root.join("data").to_string_lossy().into_owned();
+            let ih = mgr
+                .add_torrent_bytes(&bytes, &save, true, seed_mode)
+                .expect("added")
+                .0;
+            if let Some(p) = mgr.get(&ih).unwrap().picker.get() {
+                p.lock().unwrap().set_have(0);
+            }
+            mgr.remove_torrent(&ih, false).expect("removed");
+            assert!(!dir.join("a").exists(), "its own verified file goes");
+            assert_eq!(
+                std::fs::read(dir.join("b")).ok().as_deref(),
+                Some(&b"ten bytes!"[..]),
+                "a file with bytes, listed as empty, was deleted (seed_mode {seed_mode})"
+            );
+            assert!(!dir.join("c").exists(), "an empty file goes");
+            std::fs::remove_dir_all(&root).ok();
+        }
+    }
+
+    /// A file renamed on the disk and then in the torrent leaves nothing
+    /// open under its old name: a later torrent of that name writes a file of
+    /// its own, not into the renamed one.
+    #[tokio::test]
+    async fn a_renamed_file_is_not_written_through_its_old_name() {
+        let (mgr, root) = manager("rename-old-descriptor");
+        let data = root.join("data");
+        let blob = |byte: u8, salt: &str| {
+            let mut b =
+                b"d4:infod6:lengthi16384e4:name7:old.bin12:piece lengthi16384e6:pieces20:".to_vec();
+            b.extend_from_slice(&Sha1::digest([byte; 16384]));
+            b.extend_from_slice(format!("6:x-salt{}:{salt}ee", salt.len()).as_bytes());
+            b
+        };
+        // The engine reads the piece hashes back from here, by info hash.
+        let blobs: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>> =
+            Arc::default();
+        let held = blobs.clone();
+        mgr.set_blob_source(Arc::new(move |h: &str| {
+            held.lock().unwrap().get(h).cloned()
+        }));
+        std::fs::write(data.join("old.bin"), [1u8; 16384]).unwrap();
+        let save = data.to_string_lossy().into_owned();
+        let a = mgr
+            .add_torrent_bytes(&blob(1, "a"), &save, true, true)
+            .expect("a added")
+            .0;
+        blobs.lock().unwrap().insert(hex_encode(&a), blob(1, "a"));
+        let disk = crate::disk::DiskManager::new(16);
+        let ta = mgr.get(&a).unwrap();
+        assert_eq!(
+            disk.read_block(&ta, 0, 0, 16384).await.expect("served")[..],
+            [1u8; 16384][..]
+        );
+        std::fs::rename(data.join("old.bin"), data.join("new.bin")).unwrap();
+        mgr.rename_file(&a, "old.bin", "new.bin").expect("renamed");
+
+        let b = mgr
+            .add_torrent_bytes(&blob(2, "b"), &save, true, false)
+            .expect("b added")
+            .0;
+        blobs.lock().unwrap().insert(hex_encode(&b), blob(2, "b"));
+        let tb = mgr.get(&b).unwrap();
+        disk.write_piece(&tb, 0, vec![2u8; 16384])
+            .await
+            .expect("written");
+        assert!(
+            std::fs::read(data.join("new.bin")).unwrap() == vec![1u8; 16384],
+            "the renamed file was written through its old name"
+        );
+        assert!(
+            std::fs::read(data.join("old.bin")).ok() == Some(vec![2u8; 16384]),
+            "the new torrent's own file was not created"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -9991,7 +10347,7 @@ mod manager_tests {
     /// A started download of the stopped, seed-only kind: what the peer path
     /// and the tracker see of it.
     fn assert_barred_and_honest(mgr: &Arc<TorrentManager>, t: &Arc<TorrentState>) {
-        let dl = crate::peer::download::DownloadState::new(t.clone(), mgr.disk().clone());
+        let mut dl = crate::peer::download::DownloadState::new(t.clone(), mgr.disk().clone());
         assert!(!dl.is_downloading(), "it must not request");
         assert!(!dl.should_be_interested());
         assert_eq!(

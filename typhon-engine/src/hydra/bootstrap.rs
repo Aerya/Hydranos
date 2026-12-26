@@ -60,7 +60,7 @@ const SETUP_CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 /// Draw the setup code and print it, if the instance has no admin account.
 /// Called once at boot, after logging is up.
 pub fn announce_setup_code(config: &crate::config::Config) {
-    if !config.auth.password_hash.is_empty() || config.daemon.enrolled {
+    if !setup_code_due(config) {
         return;
     }
     let code = fresh_setup_code();
@@ -74,6 +74,24 @@ pub fn announce_setup_code(config: &crate::config::Config) {
     if !tracing::enabled!(tracing::Level::WARN) {
         eprintln!("{line}");
     }
+}
+
+/// Called before `announce_setup_code`, which writes the code in the log: a
+/// log left readable by others (an older version made it with the umask's
+/// mode) is brought to 0600 first. Without a code to write, the log keeps the
+/// mode its owner gave it; `private_files` is the option for that.
+pub fn protect_log_for_setup_code(config: &crate::config::Config, log: &std::path::Path) {
+    if !setup_code_due(config) {
+        return;
+    }
+    for p in crate::privfiles::log_files(log) {
+        crate::privfiles::tighten(&p);
+    }
+}
+
+/// Whether this start draws a setup code: no admin account, and not a node.
+fn setup_code_due(config: &crate::config::Config) -> bool {
+    config.auth.password_hash.is_empty() && !config.daemon.enrolled
 }
 
 #[cfg(test)]
@@ -617,6 +635,32 @@ mod tests {
             s.state.cfg().auth.password_hash.is_empty(),
             "no account created"
         );
+    }
+
+    /// The log that is about to receive the setup code is its owner's alone,
+    /// even one an older version left wider. An install that has its account
+    /// draws no code, and its log keeps the mode it was given.
+    #[cfg(unix)]
+    #[test]
+    fn the_log_is_private_before_the_setup_code_is_written_in_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("hydra-setup-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("hydranos.log");
+        let mode = || std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
+        std::fs::write(&log, b"x").unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let done: crate::config::Config =
+            toml::from_str("[daemon]\n[auth]\npassword_hash = \"set\"\n").unwrap();
+        protect_log_for_setup_code(&done, &log);
+        assert_eq!(mode(), 0o644, "no code to write: left alone");
+
+        let fresh: crate::config::Config = toml::from_str("[daemon]\n").unwrap();
+        protect_log_for_setup_code(&fresh, &log);
+        assert_eq!(mode(), 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

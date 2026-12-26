@@ -1007,7 +1007,8 @@ pub fn accepts_inbound(t: &crate::torrent::meta::TorrentState) -> bool {
     !t.is_paused.load(Ordering::Relaxed) && !t.is_removed.load(Ordering::Relaxed)
 }
 
-/// Inbound connections still in their handshake, all listeners together.
+/// Inbound connections still in their handshake, all listeners together, TCP
+/// and uTP each on their own.
 /// A handshake takes a round trip or two; these bound what silent sockets can
 /// hold for the 30 s the handshake is given, before any torrent is named.
 const MAX_HANDSHAKING: usize = 4096;
@@ -1028,6 +1029,9 @@ struct HandshakeBudget {
 }
 
 static HANDSHAKE_BUDGET: HandshakeBudget = HandshakeBudget::new(MAX_HANDSHAKING);
+/// uTP's own: a uTP connection exists from its first datagram, whose source
+/// address proves nothing, so what fills this one leaves TCP its places.
+static UTP_HANDSHAKE_BUDGET: HandshakeBudget = HandshakeBudget::new(MAX_HANDSHAKING);
 
 /// Inbound connections closed unread because too many were already in their
 /// handshake, from that source or overall.
@@ -1233,7 +1237,15 @@ impl HandshakeBudget {
         }
     }
 
+    #[cfg(test)]
     fn take(&'static self, ip: std::net::IpAddr) -> Option<HandshakeSlot> {
+        self.take_as(ip, source_is_shared(ip))
+    }
+
+    /// `shared`: every peer behind a proxy or a container's port mapping comes
+    /// from this one address (`source_is_shared`). It may hold half the budget,
+    /// where a single host has its few places.
+    fn take_as(&'static self, ip: std::net::IpAddr, shared: bool) -> Option<HandshakeSlot> {
         use std::sync::atomic::Ordering;
         let before = self.total.fetch_add(1, Ordering::Relaxed);
         if before >= self.max {
@@ -1242,7 +1254,9 @@ impl HandshakeBudget {
         }
         // More than three quarters of the budget in use: the per-source
         // allowance shrinks.
-        let cap = if (before + 1) * 4 > self.max * 3 {
+        let cap = if shared {
+            (self.max / 2) as u32
+        } else if (before + 1) * 4 > self.max * 3 {
             MAX_HANDSHAKING_PER_SOURCE_BUSY
         } else {
             MAX_HANDSHAKING_PER_SOURCE
@@ -1263,9 +1277,21 @@ impl HandshakeBudget {
     }
 }
 
+/// The budget a connection draws on, by its transport.
+fn handshake_budget(utp: bool) -> &'static HandshakeBudget {
+    if utp {
+        &UTP_HANDSHAKE_BUDGET
+    } else {
+        &HANDSHAKE_BUDGET
+    }
+}
+
 impl HandshakeSlot {
-    fn take(ip: std::net::IpAddr) -> Option<HandshakeSlot> {
-        HANDSHAKE_BUDGET.take(ip)
+    /// `i2p`: the address stands for one destination, never for several peers.
+    fn take(ip: std::net::IpAddr, utp: bool, i2p: bool) -> Option<HandshakeSlot> {
+        // Not the loopback: what connects from there is this host.
+        let shared = source_is_shared(ip) && !handshake_source(ip).is_loopback();
+        handshake_budget(utp).take_as(ip, !i2p && shared)
     }
 }
 
@@ -1281,8 +1307,12 @@ impl Drop for HandshakeSlot {
     }
 }
 
-/// Established inbound sessions per source (see [`handshake_source`]).
-static ESTABLISHED_BY_SOURCE: std::sync::OnceLock<dashmap::DashMap<(bool, std::net::IpAddr), u32>> =
+/// A network inbound sessions are counted by: its prefix length and address,
+/// or an I2P destination (length 0).
+type Network = (u8, std::net::IpAddr);
+
+/// Established inbound sessions per network (see [`networks`]).
+static ESTABLISHED_BY_SOURCE: std::sync::OnceLock<dashmap::DashMap<Network, u32>> =
     std::sync::OnceLock::new();
 
 /// Established inbound sessions one source may hold: an eighth of
@@ -1290,8 +1320,45 @@ static ESTABLISHED_BY_SOURCE: std::sync::OnceLock<dashmap::DashMap<(bool, std::n
 /// (and evict the honest peers for it). Sources on a private or loopback
 /// address are not capped: behind a proxy or a container's port mapping every
 /// remote peer shares one.
-fn established_cap(max_connections: usize) -> u32 {
-    ((max_connections / 8).max(8)) as u32
+///
+/// A host is given a whole IPv6 allocation, 256 /64 or more, so the wider
+/// networks have a cap of their own: a quarter for a /56, half for a /48.
+fn established_cap(max_connections: usize, prefix: u8) -> u32 {
+    let (part, least) = match prefix {
+        48 => (2, 32),
+        56 => (4, 16),
+        _ => (8, 8),
+    };
+    (max_connections / part).max(least) as u32
+}
+
+/// The networks `ip` counts in: its address in IPv4 and I2P, its /64, /56 and
+/// /48 in IPv6.
+fn networks(ip: std::net::IpAddr, i2p: bool) -> impl Iterator<Item = Network> {
+    use std::net::IpAddr;
+    let all = match handshake_source(ip) {
+        _ if i2p => [Some((0, ip)), None, None],
+        IpAddr::V6(v6) => [64u8, 56, 48].map(|len| {
+            let net = v6.to_bits() & (u128::MAX << (128 - len));
+            Some((len, IpAddr::V6(net.into())))
+        }),
+        v4 => [Some((32, v4)), None, None],
+    };
+    all.into_iter().flatten()
+}
+
+/// Whom a peer's share of the download memory is counted against: its IPv4
+/// address, or its IPv6 /56, the usual allocation of one customer. `None` for
+/// an address many peers may share (`source_is_shared`), which has no share.
+pub(crate) fn memory_source(ip: std::net::IpAddr) -> Option<std::net::IpAddr> {
+    use std::net::IpAddr;
+    if source_is_shared(ip) {
+        return None;
+    }
+    Some(match handshake_source(ip) {
+        IpAddr::V6(v6) => IpAddr::V6((v6.to_bits() & (u128::MAX << 72)).into()),
+        v4 => v4,
+    })
 }
 
 fn source_is_shared(ip: std::net::IpAddr) -> bool {
@@ -1311,15 +1378,16 @@ fn source_at_cap(ip: std::net::IpAddr, max_connections: usize, i2p: bool) -> boo
     if max_connections == 0 || (!i2p && source_is_shared(ip)) {
         return false;
     }
-    ESTABLISHED_BY_SOURCE
-        .get_or_init(Default::default)
-        .get(&(i2p, if i2p { ip } else { handshake_source(ip) }))
-        .is_some_and(|n| *n >= established_cap(max_connections))
+    let held = ESTABLISHED_BY_SOURCE.get_or_init(Default::default);
+    networks(ip, i2p).any(|net| {
+        held.get(&net)
+            .is_some_and(|n| *n >= established_cap(max_connections, net.0))
+    })
 }
 
-/// One established inbound session's place in its source's share, given back
+/// One established inbound session's place in its networks' shares, given back
 /// when dropped.
-struct EstablishedSlot((bool, std::net::IpAddr));
+struct EstablishedSlot(std::net::IpAddr, bool);
 
 impl EstablishedSlot {
     #[cfg(test)]
@@ -1327,22 +1395,23 @@ impl EstablishedSlot {
         Self::take_for(ip, false)
     }
     fn take_for(ip: std::net::IpAddr, i2p: bool) -> EstablishedSlot {
-        let key = (i2p, if i2p { ip } else { handshake_source(ip) });
-        *ESTABLISHED_BY_SOURCE
-            .get_or_init(Default::default)
-            .entry(key)
-            .or_insert(0) += 1;
-        EstablishedSlot(key)
+        let held = ESTABLISHED_BY_SOURCE.get_or_init(Default::default);
+        for net in networks(ip, i2p) {
+            *held.entry(net).or_insert(0) += 1;
+        }
+        EstablishedSlot(ip, i2p)
     }
 }
 
 impl Drop for EstablishedSlot {
     fn drop(&mut self) {
         let map = ESTABLISHED_BY_SOURCE.get_or_init(Default::default);
-        if let Some(mut n) = map.get_mut(&self.0) {
-            *n = n.saturating_sub(1);
+        for net in networks(self.0, self.1) {
+            if let Some(mut n) = map.get_mut(&net) {
+                *n = n.saturating_sub(1);
+            }
+            map.remove_if(&net, |_, n| *n == 0);
         }
-        map.remove_if(&self.0, |_, n| *n == 0);
     }
 }
 
@@ -1361,9 +1430,10 @@ pub(crate) async fn handle_incoming(
     use crate::crypto::stream::CryptoStream;
     use crate::wire::codec::BtCodec;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio_util::codec::Framed;
+    use tokio_util::codec::{Framed, FramedParts};
 
     let i2p_transport = matches!(&stream, PeerTransport::I2p(_));
+    let utp_transport = matches!(&stream, PeerTransport::Utp(_));
     // Before anything costs: no handshake, no MSE, no log line per attempt
     // from a range somebody filtered precisely because it knocks a lot.
     if crate::ipfilter::blocked(addr.ip()) {
@@ -1379,7 +1449,7 @@ pub(crate) async fn handle_incoming(
         INBOUND_REFUSED_IGNORED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return;
     }
-    let Some(slot) = HandshakeSlot::take(addr.ip()) else {
+    let Some(slot) = HandshakeSlot::take(addr.ip(), utp_transport, i2p_transport) else {
         INBOUND_REFUSED_BUSY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return;
     };
@@ -1418,7 +1488,7 @@ pub(crate) async fn handle_incoming(
         }
     }
 
-    let (crypto_stream, torrent, fast_ext, lt_ext, remote_peer_id, is_encrypted) = if head
+    let (crypto_stream, early, torrent, fast_ext, lt_ext, remote_peer_id, is_encrypted) = if head
         == PLAIN_HANDSHAKE_HEAD
     {
         // Plaintext BT handshake — 20 bytes read, 48 to go. `rest` is what
@@ -1491,6 +1561,7 @@ pub(crate) async fn handle_incoming(
 
         (
             CryptoStream::plain(stream),
+            Vec::new(),
             torrent,
             fast_ext,
             ext_proto,
@@ -1586,6 +1657,7 @@ pub(crate) async fn handle_incoming(
                 }
                 (
                     CryptoStream::new(stream, Some(enc), Some(dec)),
+                    hs.early,
                     torrent,
                     hs.fast_extension,
                     hs.extended_protocol,
@@ -1625,7 +1697,12 @@ pub(crate) async fn handle_incoming(
 
     drop(slot);
     let _established = EstablishedSlot::take_for(addr.ip(), i2p_transport);
-    let framed = Framed::new(crypto_stream, BtCodec::new());
+    // The messages that came with an encrypted handshake go straight into the
+    // read buffer: decoded before the stream is read, and past its RC4, which
+    // they have already been through.
+    let mut parts = FramedParts::new(crypto_stream, BtCodec::new());
+    parts.read_buf.extend_from_slice(&early);
+    let framed = Framed::from_parts(parts);
     // What the peer is told to call back on (BEP 10 `p`): read now, so it is
     // the public port behind a translating NAT and the new one after a rebind.
     let advertised = torrent_mgr.announced_port(listen_port);
@@ -2039,6 +2116,33 @@ mod n4_handshake_budget_tests {
         for _ in 0..32 {
             again.push(b.take(ip("192.0.2.200")).expect("quiet again"));
         }
+    }
+
+    /// Every remote peer behind a port mapping or a relay comes from its one
+    /// private address: that address may hold more than one host would, but
+    /// never the whole budget.
+    #[test]
+    fn a_shared_address_holds_more_than_one_host_and_less_than_all() {
+        let b = budget(100);
+        let mut held = Vec::new();
+        for i in 0..50 {
+            held.push(
+                b.take(ip("172.17.0.1"))
+                    .unwrap_or_else(|| panic!("refused at {i}")),
+            );
+        }
+        assert!(b.take(ip("172.17.0.1")).is_none(), "half is its share");
+        assert!(b.take(ip("192.0.2.1")).is_some(), "others still get in");
+    }
+
+    /// A uTP connection exists from its first datagram, whose source proves
+    /// nothing: what those fill must not close the door to TCP.
+    #[test]
+    fn utp_and_tcp_handshakes_do_not_share_a_budget() {
+        assert!(!std::ptr::eq(
+            handshake_budget(true),
+            handshake_budget(false)
+        ));
     }
 
     /// The global cap itself is unchanged.
@@ -2471,6 +2575,107 @@ mod paused_inbound_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// An MSE initiator whose initial payload is its BitTorrent handshake, then
+    /// `in_ia`; `after` follows on the encrypted stream. The session must read
+    /// both as one run of bytes that says "interested", and still be in step
+    /// with the cipher for what comes next.
+    async fn interested_across_ia(tag: &str, in_ia: &[u8], after: &[u8]) {
+        use crate::crypto::mse::{compute_secret, keypair_from, make_rc4_keys, sha1_combine};
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mgr, disk, root) = manager(tag);
+        let (ih, _) = mgr
+            .add_torrent_bytes(
+                &torrent_bytes(),
+                root.join("data").to_str().unwrap(),
+                false,
+                false,
+            )
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let server = tokio::spawn({
+            let mgr = mgr.clone();
+            async move {
+                let (s, addr) = listener.accept().await.unwrap();
+                handle_incoming(
+                    super::PeerTransport::Tcp(s),
+                    addr,
+                    mgr,
+                    disk,
+                    [7u8; 20],
+                    None,
+                    at.port(),
+                )
+                .await;
+            }
+        });
+
+        let mut c = tokio::net::TcpStream::connect(at).await.unwrap();
+        let (xa, ya) = keypair_from([5u8; 20]);
+        c.write_all(&ya).await.unwrap();
+        let mut yb = [0u8; 96];
+        c.read_exact(&mut yb).await.unwrap();
+        let s = compute_secret(&yb, &xa);
+        let mut enc = make_rc4_keys(b"keyA", &s, &ih);
+
+        let mut ia = b"\x13BitTorrent protocol\0\0\0\0\0\0\0\x04".to_vec();
+        ia.extend_from_slice(&ih);
+        ia.extend_from_slice(b"-TY0001-initiator000");
+        ia.extend_from_slice(in_ia);
+        // VC, RC4 offered, no PadC, then IA behind its length.
+        let mut sealed = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0];
+        sealed.extend_from_slice(&(ia.len() as u16).to_be_bytes());
+        sealed.extend_from_slice(&ia);
+        sealed.extend_from_slice(after);
+        enc.process(&mut sealed);
+
+        let mut wire = sha1_combine(b"req1", &s).to_vec();
+        let (req2, req3) = (sha1_combine(b"req2", &ih), sha1_combine(b"req3", &s));
+        wire.extend(req2.iter().zip(req3).map(|(a, b)| a ^ b));
+        wire.extend_from_slice(&sealed);
+        c.write_all(&wire).await.unwrap();
+
+        let torrent = mgr.get(&ih).unwrap();
+        let wait_for = |interested: bool, why: &'static str| {
+            let torrent = torrent.clone();
+            async move {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !torrent
+                    .peers
+                    .snapshot()
+                    .iter()
+                    .any(|p| p.interested.load(Ordering::Relaxed) == interested)
+                {
+                    assert!(tokio::time::Instant::now() < deadline, "{why}");
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            }
+        };
+        wait_for(true, "the message begun in the initial payload was lost").await;
+        let mut not_interested = [0, 0, 0, 1, 3];
+        enc.process(&mut not_interested);
+        c.write_all(&not_interested).await.unwrap();
+        wait_for(false, "the stream no longer decrypts after it").await;
+        server.abort();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// ⭐ A peer may put its first messages behind its handshake in the MSE
+    /// initial payload. The session reads them.
+    #[tokio::test]
+    async fn a_message_in_the_mse_initial_payload_reaches_the_session() {
+        interested_across_ia("mse-ia-whole", &[0, 0, 0, 1, 2], &[]).await;
+    }
+
+    /// ⭐ Nothing makes the payload end on a message boundary: one begun there
+    /// and finished on the stream is whole again.
+    #[tokio::test]
+    async fn a_message_split_between_ia_and_the_stream_reaches_the_session() {
+        interested_across_ia("mse-ia-split", &[0, 0, 0], &[1, 2]).await;
+    }
+
     /// A stopped torrent does not answer an encrypted handshake either: the
     /// caller gets what it would for a torrent we do not have.
     #[tokio::test]
@@ -2875,7 +3080,7 @@ mod paused_inbound_tests {
         mgr.limiter().set_max_connections(48);
         let attacker: std::net::IpAddr = "192.0.2.200".parse().unwrap();
         let honest: std::net::IpAddr = "198.51.100.7".parse().unwrap();
-        let cap = super::established_cap(48) as usize;
+        let cap = super::established_cap(48, 32) as usize;
         let held: Vec<_> = (0..cap)
             .map(|_| {
                 assert!(
@@ -4049,6 +4254,35 @@ mod stalled_writer_tests {
 
 #[cfg(test)]
 mod i2p_source_tests {
+    /// A host given a whole IPv6 allocation does not get a share per /64 of it.
+    #[test]
+    fn the_networks_of_one_ipv6_allocation_share_a_cap() {
+        let at = |n: u32| -> std::net::IpAddr {
+            format!("2001:db8:77:{:x}::1", 0x1100 + n).parse().unwrap()
+        };
+        let mut held = Vec::new();
+        for n in 0..8 {
+            for _ in 0..8 {
+                if !super::source_at_cap(at(n), 64, false) {
+                    held.push(super::EstablishedSlot::take(at(n)));
+                }
+            }
+        }
+        assert!(held.len() >= 8, "one /64 still gets its own share");
+        assert!(
+            super::source_at_cap(at(8), 64, false),
+            "a /56 took {} of 64 slots and is still admitted",
+            held.len()
+        );
+        assert!(!super::source_at_cap(
+            "2001:db8:99:1::1".parse().unwrap(),
+            64,
+            false
+        ));
+        drop(held);
+        assert!(!super::source_at_cap(at(8), 64, false), "given back");
+    }
+
     #[test]
     fn i2p_destination_handles_have_a_per_source_cap() {
         let ip = "fd12::1".parse().unwrap();

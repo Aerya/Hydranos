@@ -7,6 +7,7 @@ let masked = false;
 const ctx = { t: x => x, _netRowName: e => e.engine, _netStateWord: x => x,
     NET_STATE_COLOR: {ok: "green", bad:"red", off:"gray"},
     esc: s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])),
+    _ifaceName: n => n,
     incoExitIP: ip => masked ? "hidden" : ip };
 vm.createContext(ctx); vm.runInContext(src.slice(start, end), ctx);
 const engines = [

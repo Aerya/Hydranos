@@ -79,16 +79,19 @@ fn torrent_with_data(name: &str, content: &[u8]) -> Vec<u8> {
 
 /// A torrent WITH its data on disk, in `s`'s race engine.
 fn add_with_data(s: &TestState, name: &str) -> String {
-    let content = content_of(name);
+    add_with_content(s, name, &content_of(name))
+}
+
+fn add_with_content(s: &TestState, name: &str, content: &[u8]) -> String {
     let save = s.dir.join("data");
     std::fs::create_dir_all(&save).unwrap();
-    std::fs::write(save.join(name), &content).unwrap();
+    std::fs::write(save.join(name), content).unwrap();
     let engines = s.engines.engines();
     let engine = engines
         .iter()
         .find(|e| e.id == "race")
         .expect("race engine");
-    let blob = torrent_with_data(name, &content);
+    let blob = torrent_with_data(name, content);
     // The test engines have no store to read piece hashes from.
     let source = blob.clone();
     engine
@@ -731,4 +734,188 @@ async fn a_cleartext_node_is_refused_at_declaration_and_never_settles_a_move() {
     assert_eq!(handoff_watch_once(&s.state).await, 0);
     assert_eq!(s.store.lock().unwrap().job(&id).unwrap().state, "waiting");
     assert!(held_locally(&s, &hash));
+}
+
+/// How the fixture below fails a proof that names a damaged piece.
+#[derive(Clone, Copy)]
+enum Damage {
+    /// The piece's row says so.
+    PerPiece(&'static str),
+    /// The whole request fails.
+    WholeAnswer,
+}
+
+/// A node that reports 100 % with some pieces damaged: the ones the first proof
+/// asked for (the last piece excepted), until `repaired` is set.
+async fn damaged_node(
+    hash: String,
+    content: Vec<u8>,
+    damage: Damage,
+    repaired: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Served {
+    use axum::routing::{get, post};
+    let bad: std::sync::Arc<std::sync::Mutex<Option<Vec<u64>>>> = Default::default();
+    let last = content.chunks(16384).count() as u64 - 1;
+    let app = axum::Router::new()
+        .route(
+            "/api/torrents/:hash/proof",
+            post(move |body: String| {
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let nonce = crate::nodes::unhex(v["nonce"].as_str().unwrap()).unwrap();
+                let asked: Vec<u64> = v["pieces"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| i.as_u64().unwrap())
+                    .collect();
+                let mut bad = bad.lock().unwrap();
+                let bad = bad
+                    .get_or_insert_with(|| asked.iter().copied().filter(|i| *i != last).collect());
+                let fine = repaired.load(std::sync::atomic::Ordering::SeqCst);
+                let is_bad = |i: &u64| !fine && bad.contains(i);
+                let whole = matches!(damage, Damage::WholeAnswer) && asked.iter().any(is_bad);
+                let rows: Vec<serde_json::Value> = asked
+                    .iter()
+                    .map(|i| match damage {
+                        Damage::PerPiece(why) if is_bad(i) => {
+                            serde_json::json!({"index": i, "error": why})
+                        }
+                        _ => {
+                            let piece = content.chunks(16384).nth(*i as usize).unwrap();
+                            serde_json::json!({"index": i, "sha256": crate::nodes::proof_digest(&nonce, piece)})
+                        }
+                    })
+                    .collect();
+                let code = if whole {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                } else {
+                    StatusCode::OK
+                };
+                async move { (code, Json(serde_json::json!({ "pieces": rows }))) }
+            }),
+        )
+        .route(
+            "/api/engines/:id/page",
+            get(move || {
+                let hash = hash.clone();
+                async move {
+                    Json(serde_json::json!({"rows": [{"info_hash": hash, "progress": 1.0}]}))
+                }
+            }),
+        );
+    serve(app).await
+}
+
+/// A piece the node could not prove is asked for again until it proves it: the
+/// local copy is not dropped because a later sample happened to miss it. Once
+/// the node has repaired its copy, the move completes.
+#[tokio::test]
+async fn a_piece_the_node_could_not_prove_is_asked_again_before_the_local_copy_goes() {
+    for (tag, damage) in [
+        ("handoff-mismatch", Damage::PerPiece("mismatch")),
+        ("handoff-gap", Damage::PerPiece("absent")),
+        ("handoff-500", Damage::WholeAnswer),
+    ] {
+        let s = st(tag);
+        let content: Vec<u8> = (0..200 * 16384usize)
+            .map(|i| (i / 16384) as u8 ^ (i % 251) as u8)
+            .collect();
+        let hash = add_with_content(&s, tag, &content);
+        let repaired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let node = damaged_node(hash.clone(), content, damage, repaired.clone()).await;
+        declare(&s, "seedbox", &node.url, NODE_KEY);
+        let id = wait_job(&s, &hash, "seedbox", "vpn1", far_future());
+        for pass in 1..=60 {
+            assert_eq!(
+                handoff_watch_once(&s.state).await,
+                0,
+                "{tag}: local copy dropped at pass {pass}, the node's copy still damaged"
+            );
+        }
+        assert!(held_locally(&s, &hash), "{tag}");
+        assert!(s.dir.join("data").join(tag).exists(), "{tag}: data on disk");
+        assert_eq!(s.store.lock().unwrap().job(&id).unwrap().state, "waiting");
+
+        repaired.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(handoff_watch_once(&s.state).await, 1, "{tag}: repaired");
+        assert_eq!(s.store.lock().unwrap().job(&id).unwrap().state, "done");
+    }
+}
+
+/// A node that is slow to answer holds up its own moves only: a finished move
+/// to another node is settled, and a passed deadline still ends its own.
+#[tokio::test]
+async fn a_slow_node_does_not_hold_up_the_moves_to_the_others() {
+    use axum::routing::get;
+    let s = st("handoff-slow");
+    let engines: Vec<serde_json::Value> = (0..1000)
+        .map(|i| serde_json::json!({ "id": format!("e{i}") }))
+        .collect();
+    let slow = serve(
+        axum::Router::new()
+            .route("/api/engines", get(move || async move { Json(engines) }))
+            .route(
+                "/api/engines/:id/page",
+                get(|| async {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    Json(serde_json::json!({"rows": []}))
+                }),
+            ),
+    )
+    .await;
+    declare(&s, "slow", &slow.url, NODE_KEY);
+    let stuck = add_local(&s, "handoff-slow-alpha");
+    let late = wait_job(&s, &stuck, "slow", "", 1);
+
+    let hash = add_with_data(&s, "handoff-slow-beta");
+    let honest = Prover::Honest(content_of("handoff-slow-beta"));
+    let healthy = node_with_vpn1_proving(hash.clone(), 1.0, honest).await;
+    declare(&s, "healthy", &healthy.url, NODE_KEY);
+    let done = wait_job(&s, &hash, "healthy", "vpn1", far_future());
+
+    let pass = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        handoff_watch_once(&s.state),
+    )
+    .await;
+    let state_of = |id: &str| s.store.lock().unwrap().job(id).unwrap().state;
+    assert_eq!(
+        state_of(&done),
+        "done",
+        "the healthy node's move is settled"
+    );
+    assert_eq!(pass.ok(), Some(1), "the pass itself ends");
+    assert_eq!(state_of(&late), "failed", "its deadline was looked at");
+    assert!(held_locally(&s, &stuck));
+}
+
+/// A torrent whose files are being moved on this node is not dropped, and its
+/// handoff not ended, until that move is over.
+#[tokio::test]
+async fn a_handoff_waits_for_a_local_move_of_the_same_torrent() {
+    for kind in ["graduate", "move_data"] {
+        let s = st(&format!("handoff-local-{kind}"));
+        let name = format!("handoff-local-{kind}-alpha");
+        let hash = add_with_data(&s, &name);
+        let honest = Prover::Honest(content_of(&name));
+        let node = node_with_vpn1_proving(hash.clone(), 1.0, honest).await;
+        declare(&s, "seedbox", &node.url, NODE_KEY);
+        let id = wait_job(&s, &hash, "seedbox", "vpn1", far_future());
+        let local = s
+            .store
+            .lock()
+            .unwrap()
+            .create_job(kind, &hash, "{}", 16384)
+            .unwrap();
+        let state_of = |id: &str| s.store.lock().unwrap().job(id).unwrap().state;
+
+        assert_eq!(handoff_watch_once(&s.state).await, 0, "{kind}");
+        assert_eq!(state_of(&id), "waiting", "{kind}: neither done nor failed");
+        assert!(held_locally(&s, &hash), "{kind}: still here");
+
+        s.store.lock().unwrap().cancel_job(&local);
+        assert_eq!(handoff_watch_once(&s.state).await, 1, "{kind}");
+        assert_eq!(state_of(&id), "done", "{kind}");
+        assert!(!held_locally(&s, &hash), "{kind}: dropped once proven");
+    }
 }

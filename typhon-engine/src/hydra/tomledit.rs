@@ -821,6 +821,20 @@ fn key_end(line: &str) -> Option<usize> {
     None
 }
 
+/// A key a caller sent, as the bare name every check compares: spaces and
+/// quotes removed however many times they were put on, so that no spelling
+/// passes a check by name and is then matched by `set_toml_value`.
+pub(crate) fn bare_key(k: &str) -> String {
+    let mut name = unquote_key(k);
+    loop {
+        let next = unquote_key(&name);
+        if next == name {
+            return name;
+        }
+        name = next;
+    }
+}
+
 /// A key as a name: surrounding quotes removed.
 fn unquote_key(k: &str) -> String {
     let k = k.trim();

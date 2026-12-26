@@ -261,13 +261,9 @@ struct Tracked {
     wake: Arc<Notify>,
 }
 
-/// Whether a torrent has nothing left to download: seed mode, or no picker
-/// (it seeds), or a complete one.
+/// Whether a torrent has nothing left to download.
 pub(crate) fn is_finished(t: &TorrentState) -> bool {
-    t.seed_mode
-        || t.picker
-            .get()
-            .is_none_or(|p| p.lock().unwrap_or_else(|e| e.into_inner()).is_complete())
+    t.is_whole()
 }
 
 /// Whether the DHT should keep searching peers for this torrent: never a
