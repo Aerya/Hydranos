@@ -303,7 +303,11 @@ fn our_ext_handshake(
     if !torrent.meta.allows_peer_discovery() {
         return match listen_port {
             0 => upload_only.then(extension::build_upload_only_handshake),
-            port => Some(extension::build_private_handshake(port, upload_only)),
+            port => Some(extension::build_private_handshake(
+                port,
+                upload_only,
+                torrent.policy(),
+            )),
         };
     }
     if listen_port == 0 {

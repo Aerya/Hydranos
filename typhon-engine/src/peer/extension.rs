@@ -273,7 +273,7 @@ pub fn build_extension_handshake_with(
         );
     }
 
-    handshake_saying(m, listen_port, metadata_size, upload_only)
+    handshake_saying(m, listen_port, metadata_size, upload_only, policy)
 }
 
 /// Our extension handshake on a private torrent: who we are and how many
@@ -282,8 +282,12 @@ pub fn build_extension_handshake_with(
 /// allows neither of (BEP 27). libtorrent and Transmission send theirs there
 /// too, without `ut_pex` or `ut_metadata`; with none, a peer that saw our
 /// extension bit has to guess how much it may ask.
-pub fn build_private_handshake(listen_port: u16, upload_only: bool) -> Vec<u8> {
-    handshake_saying(BTreeMap::new(), listen_port, None, upload_only)
+pub fn build_private_handshake(
+    listen_port: u16,
+    upload_only: bool,
+    policy: &PeerPolicy,
+) -> Vec<u8> {
+    handshake_saying(BTreeMap::new(), listen_port, None, upload_only, policy)
 }
 
 fn handshake_saying(
@@ -291,6 +295,7 @@ fn handshake_saying(
     listen_port: u16,
     metadata_size: Option<usize>,
     upload_only: bool,
+    policy: &PeerPolicy,
 ) -> Vec<u8> {
     let mut root = BTreeMap::new();
     root.insert(b"m".to_vec(), Bencode::Dict(m));
@@ -1173,6 +1178,18 @@ mod protocol_tests {
             parsed.ut_holepunch_id,
         ] {
             assert_ne!(other, Some(OUR_LT_DONTHAVE_ID));
+        }
+    }
+    #[test]
+    fn engine_identity_is_sent_in_public_and_private_handshakes() {
+        let policy = PeerPolicy::default();
+        let name = "test-client/1.0";
+        policy.set_user_agent(name.into());
+        for payload in [
+            build_extension_handshake(16171, None, &policy),
+            build_private_handshake(16171, false, &policy),
+        ] {
+            assert!(payload.windows(name.len()).any(|w| w == name.as_bytes()));
         }
     }
 
