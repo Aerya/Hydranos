@@ -30,6 +30,7 @@ fn graduating() -> Workflow {
         }),
         then: vec![Action::Graduate {
             to: "films".into(),
+            engine: String::new(),
             allow_breaking_hardlinks: false,
         }],
         cap: rules::DEFAULT_CAP,
@@ -46,6 +47,7 @@ fn matches(n: usize) -> Vec<rulesrun::Match> {
             payload: None,
             actions: vec![Action::Graduate {
                 to: "films".into(),
+                engine: String::new(),
                 allow_breaking_hardlinks: false,
             }],
         })
@@ -71,7 +73,7 @@ fn pass(s: &TestState, n: usize, refused: usize) -> (rulesrun::PassReport, Vec<S
         &ms,
         &Default::default(),
         &mut report,
-        &|_engine, hash, _category, _allow| {
+        &|_engine, hash, _category, _to, _allow| {
             if refuse.contains(hash) {
                 Err("moving would break hardlinks (hardlinks)".to_string())
             } else {

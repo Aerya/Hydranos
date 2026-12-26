@@ -26,18 +26,18 @@ const t = (s, vars) => s;
 const esc = (s) => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const load = (body, ret, ctx) => new Function("t", "esc", "_wfChoices", body + "\nreturn " + ret + ";")(t, esc, ctx);
 
-const choices = { categories: ["films", "rapide"] };
+const choices = { categories: ["films", "rapide"], engines: ["race", "hoard", "hoard2"] };
 const lib = load(
-    [actionsList(), fn("_wfCategorySelect"), fn("_wfArgControl"), fn("_wfActionNote"),
+    [actionsList(), fn("_wfCategorySelect"), fn("_wfEngineSelect"), fn("_wfArgControl"), fn("_wfActionNote"),
         fn("_wfActionPayload"), fn("_wfProblemHtml"), fn("_wfTabAction")].join("\n"),
     "{ WF_ACTIONS, _wfArgControl, _wfActionNote, _wfActionPayload, _wfProblemHtml, _wfTabAction }",
     choices,
 );
 
-// It is offered, under a name that says it moves the data to the other engine.
+// It is offered, under a name that says it moves the data to another engine.
 const entry = lib.WF_ACTIONS.find(a => a.type === "graduate");
 assert.ok(entry, "the editor offers graduate");
-assert.ok(/graduate/.test(entry.label) && /other engine/.test(entry.label), entry.label);
+assert.ok(/graduate/.test(entry.label) && /another engine/.test(entry.label), entry.label);
 // And apart from "set category", which only writes the label.
 assert.ok(lib.WF_ACTIONS.some(a => a.type === "set_category"));
 
@@ -55,6 +55,13 @@ assert.deepStrictEqual(
     { type: "graduate", to: "films", allow_breaking_hardlinks: false },
     "no box, no breaking",
 );
+// The engine is sent when one is picked, and only then.
+assert.deepStrictEqual(
+    lib._wfActionPayload("graduate", "films", { allow: false, engine: "hoard2" }),
+    { type: "graduate", to: "films", engine: "hoard2", allow_breaking_hardlinks: false },
+);
+assert.ok(!("engine" in lib._wfActionPayload("graduate", "films", { engine: "" })));
+assert.ok(/engine: r\.querySelector\("\.wf-a-engine"\)/.test(fn("_wfCollect")), "the form reads the engine");
 // The other actions are sent as they always were.
 assert.deepStrictEqual(lib._wfActionPayload("set_category", "rapide", { allow: true }), { type: "set_category", to: "rapide" });
 assert.deepStrictEqual(lib._wfActionPayload("set_location", "/data/x", { allow: true }), { type: "set_location", to: "/data/x", allow_breaking_hardlinks: true });
@@ -75,12 +82,22 @@ assert.ok(!/checked/.test(fresh), "a new row breaks nothing");
 // A saved category that was since deleted is still shown, not silently swapped.
 assert.ok(/<option value="gone" selected>/.test(lib._wfArgControl("graduate", "gone", { to: "gone" })));
 
+// The engines of the node, the category's own by default, the saved one picked;
+// a saved engine that is gone is still shown.
+assert.ok(/<option value="" selected>engine of the category&#39;s mode</.test(fresh), fresh);
+assert.ok(/<option value="hoard2" >/.test(fresh), fresh);
+const picked = lib._wfArgControl("graduate", "films", { to: "films", engine: "hoard2" });
+assert.ok(/<option value="hoard2" selected>/.test(picked) && /<option value="" >/.test(picked), picked);
+assert.ok(/<option value="vpn9" selected>/.test(lib._wfArgControl("graduate", "films", { to: "films", engine: "vpn9" })));
+
 // It explains itself, and says it is not the label.
 const note = lib._wfActionNote("graduate");
 assert.ok(/other mode/.test(note) && /20 graduations are queued/.test(note) && /refused/.test(note) && /takes no place/.test(note), note);
 
 // The tab of a torrent names the target.
 assert.strictEqual(lib._wfTabAction({ type: "graduate", to: "films" }), entry.label + ": films");
+
+assert.strictEqual(lib._wfTabAction({ type: "graduate", to: "films", engine: "hoard2" }), entry.label + ": films (hoard2)");
 
 // A workflow that cannot run says so in the list; a sound one says nothing.
 assert.strictEqual(lib._wfProblemHtml(null), "");

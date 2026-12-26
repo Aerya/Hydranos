@@ -295,6 +295,7 @@ fn a_graduate_action_must_name_its_category() {
         let mut w = workflow(Trigger::Schedule);
         w.then = vec![Action::Graduate {
             to: to.into(),
+            engine: String::new(),
             allow_breaking_hardlinks: false,
         }];
         rules::compile_workflow(&w).err()
@@ -313,6 +314,7 @@ fn a_graduate_action_must_name_its_category() {
 fn a_torrent_already_in_the_target_category_is_graduated_enough() {
     let graduate = |to: &str| Action::Graduate {
         to: to.into(),
+        engine: String::new(),
         allow_breaking_hardlinks: false,
     };
     let f = facts(); // category "films"
@@ -328,6 +330,7 @@ fn a_graduate_action_reads_and_writes_the_documented_json() {
         a,
         Action::Graduate {
             to: "films".into(),
+            engine: String::new(),
             allow_breaking_hardlinks: false
         }
     );

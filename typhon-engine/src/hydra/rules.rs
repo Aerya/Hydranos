@@ -201,12 +201,17 @@ pub enum Action {
         #[serde(default)]
         allow_breaking_hardlinks: bool,
     },
-    /// Move the torrent's data to the other engine, into the category `to`
-    /// (which is of the other mode: race to hoard, or back), and file it
-    /// there: the job the "graduate" route queues, with the same checks.
-    /// Queued, never inline. Not a `SetCategory`, which only relabels.
+    /// Move the torrent's data to another engine, into the category `to`, and
+    /// file it there: the job the "graduate" route queues, with the same
+    /// checks. Queued, never inline. Not a `SetCategory`, which only relabels.
+    ///
+    /// `engine` names the engine, which must be of the category's mode; it may
+    /// be of the mode the torrent is already in (hoard to a second hoard).
+    /// Empty, the category names it: the engine of the other mode.
     Graduate {
         to: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        engine: String,
         #[serde(default)]
         allow_breaking_hardlinks: bool,
     },
@@ -1502,7 +1507,12 @@ pub fn already_satisfied(action: &Action, f: &Facts) -> bool {
         // Done once the torrent wears the target category: the job files it
         // there when its data has arrived. While the job runs the label is
         // still the old one, and the hook treats a job already queued as done.
-        Action::Graduate { to, .. } => f.category.eq_ignore_ascii_case(to.trim()),
+        // With an engine named, the category alone says nothing: a torrent may
+        // wear it in the engine it is to leave.
+        Action::Graduate { to, engine, .. } => {
+            let engine = engine.trim();
+            f.category.eq_ignore_ascii_case(to.trim()) && (engine.is_empty() || f.engine == engine)
+        }
         // A private torrent counts as done: it is never touched, and skipping
         // it here keeps it out of the pass instead of failing every time.
         // A list not fetched yet is not done; the action fetches it.
