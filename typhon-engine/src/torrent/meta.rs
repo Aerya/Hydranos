@@ -1141,18 +1141,7 @@ pub fn tracker_error_class(
     let recent = now - added_time < REGISTRATION_WINDOW_MAX_SECS;
     let mut worst = 0u8;
     for url in listed {
-        let key = tracker_key(url);
-        let code = match book.iter().find(|s| s.key == key) {
-            Some(s) => {
-                let registering = !s.started && s.refusals > 0 && recent;
-                if s.disabled || registering {
-                    0
-                } else {
-                    s.last_class
-                }
-            }
-            None => 0,
-        };
+        let code = tracker_code(url, book, recent);
         if code == 0 {
             return "";
         }
@@ -1164,6 +1153,42 @@ pub fn tracker_error_class(
         .and_then(|i| ERROR_CLASSES.get(i))
         .copied()
         .unwrap_or("")
+}
+
+/// The code of one tracker, from what it said over each address family; 0 when
+/// it is not in error, or not known to be.
+///
+/// One family without error is enough for 0. Otherwise the LEAST actionable of
+/// the two, as between trackers: `dead` over IPv6 while IPv4 cannot be reached
+/// is a doubt, not a verdict. One case is no doubt: an IPv6 half that could not
+/// connect and has never answered is a tracker with no AAAA record or a host
+/// with no IPv6 route. It says nothing of the torrent, and counting it would
+/// leave no torrent of an IPv4-only tracker ever reading `dead`.
+fn tracker_code(url: &str, book: &[TrackerSlot], recent: bool) -> u8 {
+    use crate::tracker::http::Family;
+    let slot = |family| {
+        let key = tracker_family_key(url, family);
+        book.iter().find(|s| s.key == key)
+    };
+    let code = |s: &TrackerSlot| {
+        let registering = !s.started && s.refusals > 0 && recent;
+        if s.disabled || registering {
+            0
+        } else {
+            s.last_class
+        }
+    };
+    let never_reached =
+        |s: &TrackerSlot| s.last_ok == 0 && s.last_class == class_code("unreachable");
+    match (slot(Family::V4), slot(Family::V6)) {
+        (Some(v4), Some(v6)) if never_reached(v6) => code(v4),
+        (Some(v4), Some(v6)) => match (code(v4), code(v6)) {
+            (0, _) | (_, 0) => 0,
+            (v4, v6) => v4.max(v6),
+        },
+        (Some(only), None) | (None, Some(only)) => code(only),
+        (None, None) => 0,
+    }
 }
 
 /// One shared copy of `host`. The pool only grows, by one entry per distinct
@@ -1210,6 +1235,23 @@ struct WriteState {
     free: Option<Arc<parking_lot::Mutex<FreeLinks>>>,
 }
 
+/// The key one family of a dual-stack announce to `url` is filed under. The
+/// v4 slot keeps the URL's own key, so a single-family book is unchanged; the
+/// v6 slot is the same key with a fixed tag, a family of its own: the tracker
+/// paces, registers and throttles the two families as two peers.
+pub fn tracker_family_key(url: &str, family: crate::tracker::http::Family) -> u64 {
+    match family {
+        crate::tracker::http::Family::V4 => tracker_key(url),
+        crate::tracker::http::Family::V6 => other_family_key(tracker_key(url)),
+    }
+}
+
+/// The key of the same tracker's other family (`tracker_family_key`).
+pub fn other_family_key(key: u64) -> u64 {
+    const V6_SLOT_TAG: u64 = 0x5f36_5f36_5f36_5f36;
+    key ^ V6_SLOT_TAG
+}
+
 /// The key a tracker URL is filed under in the announce book.
 pub fn tracker_key(url: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1247,7 +1289,7 @@ struct CheckSeen {
 
 /// A tracker an edit dropped while it held our session: its URL and the
 /// `trackerid` it gave.
-pub type LeavingTracker = (String, Option<String>);
+pub type LeavingTracker = (String, crate::tracker::http::Family, Option<String>);
 
 /// What a torrent can tell the manager that holds it, without holding the
 /// manager: one `Arc` per engine, handed to each torrent when it is inserted.
@@ -1818,7 +1860,12 @@ impl TorrentState {
     /// A tracker an edit of the tier list dropped held our session: it is
     /// owed `stopped`, which the list the announcer walks no longer reaches.
     /// False for a torrent no manager holds.
-    pub fn file_leaving(&self, url: String, tracker_id: Option<String>) -> bool {
+    pub fn file_leaving(
+        &self,
+        url: String,
+        family: crate::tracker::http::Family,
+        tracker_id: Option<String>,
+    ) -> bool {
         let Some(link) = self.live_trackers.link() else {
             return false;
         };
@@ -1826,7 +1873,7 @@ impl TorrentState {
             .lock()
             .entry(self.info_hash)
             .or_default()
-            .push((url, tracker_id));
+            .push((url, family, tracker_id));
         link.leaving_n.fetch_add(1, Ordering::Release);
         true
     }
@@ -4660,6 +4707,56 @@ mod announce_session_tests {
     /// The class of a torrent added 30 days ago, long past any registration.
     fn class_of(listed: &[&str], book: &[TrackerSlot]) -> &'static str {
         class_aged(listed, book, 30 * 86400)
+    }
+
+    #[test]
+    fn a_tracker_one_family_answers_is_not_in_error() {
+        use crate::tracker::http::Family;
+        let v6_unreachable = TrackerSlot {
+            key: tracker_family_key(A, Family::V6),
+            last_class: class_code("unreachable"),
+            ..Default::default()
+        };
+        assert_eq!(class_of(&[A], &[said(A, ""), v6_unreachable.clone()]), "");
+        let v4_unreachable = TrackerSlot {
+            key: tracker_family_key(A, Family::V4),
+            last_class: class_code("unreachable"),
+            ..Default::default()
+        };
+        assert_eq!(
+            class_of(&[A], &[v4_unreachable, v6_unreachable]),
+            "unreachable",
+            "both families in error is an error"
+        );
+        assert_eq!(tracker_family_key(A, Family::V4), tracker_key(A));
+        assert_ne!(tracker_family_key(A, Family::V6), tracker_key(A));
+    }
+
+    /// A rule can delete files on `dead`: one family saying it is not enough
+    /// while the other is in another error. Only an IPv6 half that never
+    /// connected is left out, as on any IPv4-only tracker.
+    #[test]
+    fn one_family_saying_dead_is_not_enough() {
+        use crate::tracker::http::Family;
+        let over = |family, class: &str, last_ok: i64| TrackerSlot {
+            key: tracker_family_key(A, family),
+            last_class: class_code(class),
+            last_ok,
+            ..Default::default()
+        };
+        for (v4, v6, v6_last_ok, expected) in [
+            ("unreachable", "dead", 0, "unreachable"),
+            ("throttled", "dead", 0, "throttled"),
+            ("dead", "throttled", 0, "throttled"),
+            ("dead", "dead", 0, "dead"),
+            ("dead", "unreachable", 0, "dead"),
+            ("dead", "unreachable", 1, "unreachable"),
+            ("", "dead", 0, ""),
+            ("dead", "", 1, ""),
+        ] {
+            let book = [over(Family::V4, v4, 0), over(Family::V6, v6, v6_last_ok)];
+            assert_eq!(class_of(&[A], &book), expected, "v4 {v4:?}, v6 {v6:?}");
+        }
     }
 
     /// The slot is one per tracker per torrent, a node holds a million
