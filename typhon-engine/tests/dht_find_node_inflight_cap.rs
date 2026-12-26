@@ -97,6 +97,10 @@ impl tracing::Subscriber for FindNodeSpans {
 /// A scripted DHT node on loopback.
 struct Fake {
     addr: SocketAddr,
+    /// The id it answers under.
+    id: [u8; 20],
+    /// An honest node, listed first in every find_node reply.
+    neighbour: Option<([u8; 20], SocketAddr)>,
     nodes_per_reply: usize,
     answering: AtomicBool,
     stop: AtomicBool,
@@ -113,12 +117,19 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 impl Fake {
-    fn start(nodes_per_reply: usize) -> Arc<Fake> {
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    fn start(
+        ip: &str,
+        id: [u8; 20],
+        nodes_per_reply: usize,
+        neighbour: Option<([u8; 20], SocketAddr)>,
+    ) -> Arc<Fake> {
+        let sock = UdpSocket::bind((ip, 0)).unwrap();
         sock.set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
         let me = Arc::new(Fake {
             addr: sock.local_addr().unwrap(),
+            id,
+            neighbour,
             nodes_per_reply,
             answering: AtomicBool::new(true),
             stop: AtomicBool::new(false),
@@ -163,6 +174,11 @@ impl Fake {
                     continue;
                 };
                 let target = &q[p + 11..p + 31];
+                if let Some((id, SocketAddr::V4(at))) = self.neighbour {
+                    nodes.extend_from_slice(&id);
+                    nodes.extend_from_slice(&at.ip().octets());
+                    nodes.extend_from_slice(&at.port().to_be_bytes());
+                }
                 for _ in 0..self.nodes_per_reply {
                     let mut id = [0u8; 20];
                     id.copy_from_slice(target);
@@ -182,7 +198,7 @@ impl Fake {
                     .fetch_add(self.nodes_per_reply as u64, Ordering::Relaxed);
             }
             let mut r = b"d1:rd2:id20:".to_vec();
-            r.extend_from_slice(&[0xEE; 20]);
+            r.extend_from_slice(&self.id);
             r.extend_from_slice(format!("5:nodes{}:", nodes.len()).as_bytes());
             r.extend_from_slice(&nodes);
             r.extend_from_slice(b"e1:t2:");
@@ -213,6 +229,7 @@ const INFLIGHT_BOUND: i64 = 512;
 /// (an unattacked node does it in milliseconds).
 const LOOKUP_BOUND: Duration = Duration::from_secs(2);
 
+/// Until `fake` receives the first query of a lookup made now.
 async fn get_peers_latency(dht: &Arc<DhtState>, fake: &Fake, cap: Duration) -> Option<Duration> {
     let before = fake.get_peers.load(Ordering::Relaxed);
     let t0 = Instant::now();
@@ -231,11 +248,31 @@ async fn find_node_recursion_keeps_inflight_requests_bounded() {
     tracing::subscriber::set_global_default(FindNodeSpans)
         .expect("run this test alone: it needs the global tracing subscriber");
 
-    // One node answers every find_node with 620 ever-closer nodes.
-    let evil = Fake::start(620);
+    // One node answers every find_node with 620 ever-closer nodes, all of them
+    // itself. The other one is honest, and is who a lookup can ask: the table
+    // keeps one node per address, and drops one that answers as somebody else.
+    let honest = Fake::start("127.0.0.2", [0x43; 20], 0, None);
+    let evil = Fake::start("127.0.0.1", [0xEE; 20], 620, Some((honest.id, honest.addr)));
     let dht = victim(evil.addr).await;
     let mut peak = 0i64;
-    for _ in 0..200 {
+    // One search sends 1000 requests at most, 250 a second: the lookup that
+    // must not starve is made while they are still going out, as soon as the
+    // honest node has answered one and is in the table to stay.
+    let flooding = Instant::now();
+    while (TOTAL.load(Ordering::Relaxed) <= 256 || honest.replies.load(Ordering::Relaxed) == 0)
+        && flooding.elapsed() < Duration::from_secs(20)
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        peak = peak.max(LIVE.load(Ordering::Relaxed));
+    }
+    let latency = get_peers_latency(&dht, &honest, Duration::from_secs(20)).await;
+    let sent = evil.find_node.load(Ordering::Relaxed);
+    println!("get_peers during the flood: first query on the wire after {latency:?}, {sent} find_node sent");
+    assert!(
+        sent < 1000,
+        "the flood was over before the lookup was answered ({sent} sent)"
+    );
+    for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         peak = peak.max(LIVE.load(Ordering::Relaxed));
         if peak > 5_000 {
@@ -260,13 +297,11 @@ async fn find_node_recursion_keeps_inflight_requests_bounded() {
         peak <= INFLIGHT_BOUND,
         "find_node recursion held {peak} futures in flight (bound {INFLIGHT_BOUND})"
     );
-    // A legitimate lookup while the flood is still going on.
-    let latency = get_peers_latency(&dht, &evil, Duration::from_secs(20)).await;
-    println!("get_peers during the flood: first query on the wire after {latency:?}");
     assert!(
         latency.is_some_and(|l| l <= LOOKUP_BOUND),
         "legitimate lookup starved under the find_node flood: {latency:?} (bound {LOOKUP_BOUND:?})"
     );
     dht.cancellation_token().cancel();
     evil.stop.store(true, Ordering::Relaxed);
+    honest.stop.store(true, Ordering::Relaxed);
 }
