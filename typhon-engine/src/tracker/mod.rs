@@ -338,7 +338,8 @@ pub static MSE_SESSIONS_DROPPED: AtomicU64 = AtomicU64::new(0);
 // reaches a dial worker would otherwise leave no trace at all.
 pub static DIAL_ENQUEUED: AtomicU64 = AtomicU64::new(0);
 pub static DIAL_ENQUEUE_DROPPED: AtomicU64 = AtomicU64::new(0);
-/// Dials dropped because their engine's queue was full (`DIAL_QUEUE_CAP`).
+/// Dials dropped because their engine's queue was full (`DIAL_QUEUE_CAP`), or
+/// so nearly that the room left is kept for other torrents.
 /// Also counted in `DIAL_ENQUEUE_DROPPED`.
 pub static DIAL_QUEUE_FULL: AtomicU64 = AtomicU64::new(0);
 
@@ -541,9 +542,31 @@ fn dial_tx_for(torrent: &TorrentState) -> Option<DialTx> {
     DIAL_TX.get().cloned()
 }
 
-/// Queue a dial to a peer found by a tracker, DHT, LSD or PEX.
+/// Queue a dial to a peer found by a tracker, or named by a peer (BEP 55).
+///
+/// While the engine's queue has half its room left, all of them. Past that,
+/// `BUSY_DIAL_QUOTA` a minute per torrent: the peers of one torrent do not take
+/// the room of the others'. A dropped peer is handed back by the next announce.
 pub fn enqueue_dial(addr: std::net::SocketAddr, torrent: Arc<TorrentState>) {
+    if queue_room_under(&torrent, 2)
+        && !quota_take(&torrent, DialQuota::Busy, std::time::Instant::now())
+    {
+        drop_for_room();
+        return;
+    }
     enqueue(addr, torrent, DialAsk::Discovered);
+}
+
+/// Whether the queue of this torrent's engine has at most one `part`th of its
+/// room left.
+fn queue_room_under(torrent: &TorrentState, part: usize) -> bool {
+    dial_tx_for(torrent).is_some_and(|tx| tx.capacity() <= tx.max_capacity() / part)
+}
+
+/// Count a dial dropped to keep room in its engine's queue.
+fn drop_for_room() {
+    DIAL_QUEUE_FULL.fetch_add(1, AtomicOrdering::Relaxed);
+    DIAL_ENQUEUE_DROPPED.fetch_add(1, AtomicOrdering::Relaxed);
 }
 
 /// Whether an address that a tracker, the DHT or a magnet link named is worth
@@ -578,15 +601,33 @@ pub fn enqueue_explicit_dial(addr: std::net::SocketAddr, torrent: Arc<TorrentSta
 /// peers are dropped at enqueue.
 pub const SWARM_DIAL_QUOTA: u32 = 400;
 const SWARM_DIAL_WINDOW: Duration = Duration::from_secs(60);
+/// Peers one torrent may push per window from its trackers once the engine's
+/// queue is half full: what we ask a tracker for (`numwant`).
+pub const BUSY_DIAL_QUOTA: u32 = 200;
 
-/// Per (engine, torrent) swarm-dial window: when it opened and how many dials
-/// it has let through.
-type SwarmDialUsed =
-    std::sync::Mutex<std::collections::HashMap<(usize, [u8; 20]), (std::time::Instant, u32)>>;
-static SWARM_DIAL_USED: std::sync::OnceLock<SwarmDialUsed> = std::sync::OnceLock::new();
+/// Which of a torrent's quotas a dial counts against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DialQuota {
+    Swarm,
+    Busy,
+}
 
-fn swarm_quota_take(torrent: &TorrentState, now: std::time::Instant) -> bool {
+/// Per (engine, torrent) and quota, the current window: when it opened and how
+/// many dials it has let through.
+#[derive(Default)]
+struct DialsUsed {
+    windows: std::collections::HashMap<(DialQuota, usize, [u8; 20]), (std::time::Instant, u32)>,
+    pruned: Option<std::time::Instant>,
+}
+static DIALS_USED: std::sync::OnceLock<std::sync::Mutex<DialsUsed>> = std::sync::OnceLock::new();
+
+fn quota_take(torrent: &TorrentState, quota: DialQuota, now: std::time::Instant) -> bool {
+    let limit = match quota {
+        DialQuota::Swarm => SWARM_DIAL_QUOTA,
+        DialQuota::Busy => BUSY_DIAL_QUOTA,
+    };
     let key = (
+        quota,
         torrent
             .limiter
             .get()
@@ -594,18 +635,27 @@ fn swarm_quota_take(torrent: &TorrentState, now: std::time::Instant) -> bool {
             .unwrap_or(0),
         torrent.info_hash,
     );
-    let mut map = SWARM_DIAL_USED
+    let mut used = DIALS_USED
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    if map.len() > 4096 {
+    let DialsUsed {
+        windows: map,
+        pruned,
+    } = &mut *used;
+    // Once a second at most: a hoard announces thousands of torrents a minute,
+    // and none of their windows may be over yet.
+    if map.len() > 4096
+        && pruned.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1))
+    {
         map.retain(|_, (t, _)| now.saturating_duration_since(*t) < SWARM_DIAL_WINDOW);
+        *pruned = Some(now);
     }
     let e = map.entry(key).or_insert((now, 0));
     if now.saturating_duration_since(e.0) >= SWARM_DIAL_WINDOW {
         *e = (now, 0);
     }
-    if e.1 >= SWARM_DIAL_QUOTA {
+    if e.1 >= limit {
         return false;
     }
     e.1 += 1;
@@ -614,9 +664,14 @@ fn swarm_quota_take(torrent: &TorrentState, now: std::time::Instant) -> bool {
 
 /// Queue a dial to a peer a DHT node or a LAN neighbour named. Bounded per
 /// torrent (`SWARM_DIAL_QUOTA` per minute) so one source cannot fill the
-/// engine-wide queue; the surplus is dropped and counted.
+/// engine-wide queue; the surplus is dropped and counted. The last quarter of
+/// the queue is kept for the peers trackers return.
 pub fn enqueue_swarm_dial(addr: std::net::SocketAddr, torrent: Arc<TorrentState>) {
-    if !swarm_quota_take(&torrent, std::time::Instant::now()) {
+    if queue_room_under(&torrent, 4) {
+        drop_for_room();
+        return;
+    }
+    if !quota_take(&torrent, DialQuota::Swarm, std::time::Instant::now()) {
         DIAL_ENQUEUE_DROPPED.fetch_add(1, AtomicOrdering::Relaxed);
         return;
     }
@@ -2440,6 +2495,108 @@ mod audit_d98 {
             queued, SWARM_DIAL_QUOTA as usize,
             "1000 PEX dials from 20 sessions were not held to the torrent's quota"
         );
+    }
+}
+
+#[cfg(test)]
+mod dial_queue_share_tests {
+    use super::*;
+
+    type Queued = tokio::sync::mpsc::Receiver<(std::net::SocketAddr, Arc<TorrentState>, DialAsk)>;
+
+    /// An engine whose queue, of the real size, nobody drains.
+    fn stalled_engine() -> (Arc<dial_limiter::DialLimiter>, Queued, DialKeyGuard) {
+        let limiter = Arc::new(dial_limiter::DialLimiter::default());
+        let (tx, rx) = tokio::sync::mpsc::channel(DIAL_QUEUE_CAP);
+        let key = Arc::as_ptr(&limiter) as usize;
+        ENGINE_DIAL_TX
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key, tx);
+        (limiter, rx, dial_keys_guard(&[key]))
+    }
+
+    fn torrent(
+        limiter: &Arc<dial_limiter::DialLimiter>,
+        n: u8,
+        private: bool,
+    ) -> Arc<TorrentState> {
+        let t = Arc::new(TorrentState::new(
+            crate::torrent::meta::TorrentMeta {
+                info_hash: [n; 20],
+                name: "t".into(),
+                num_pieces: 1,
+                piece_length: 16384,
+                total_size: 16384,
+                files: Vec::new(),
+                trackers: Vec::new(),
+                url_list: Vec::new(),
+                private,
+                multi_file: false,
+                info_dict_len: 0,
+                v2: false,
+                renames: Default::default(),
+            },
+            std::path::PathBuf::from("/tmp"),
+            false,
+        ));
+        let _ = t.limiter.set(limiter.clone());
+        t
+    }
+
+    /// The IPv4 documentation ranges are refused before the queue
+    /// (`may_dial_discovered`), the IPv6 one is not.
+    fn addr(n: u32) -> std::net::SocketAddr {
+        let ip = [0x2001, 0xdb8, 0, 0, 0, 0, (n >> 16) as u16, n as u16];
+        (ip, 6881).into()
+    }
+
+    fn queued_of(rx: &mut Queued, n: u8) -> usize {
+        let mut found = 0;
+        while let Ok((_, t, _)) = rx.try_recv() {
+            found += (t.info_hash == [n; 20]) as usize;
+        }
+        found
+    }
+
+    /// The peers trackers return for one torrent leave room in the engine's
+    /// queue for the peers of the others. A long answer meeting a queue with
+    /// room is taken whole.
+    #[test]
+    fn tracker_peers_of_one_torrent_leave_room_for_the_others() {
+        let (limiter, mut rx, _key) = stalled_engine();
+        let a = torrent(&limiter, 0xA7, false);
+        for n in 0..1000 {
+            enqueue_tracker_dial(addr(n), a.clone());
+        }
+        assert_eq!(queued_of(&mut rx, 0xA7), 1000, "one answer, room for it");
+        for n in 0..20_000 {
+            enqueue_tracker_dial(addr(n), a.clone());
+        }
+        let b = torrent(&limiter, 0xB7, true);
+        for n in 0..50 {
+            enqueue_tracker_dial(addr(n), b.clone());
+        }
+        assert_eq!(queued_of(&mut rx, 0xB7), 50, "the other torrent's peers");
+    }
+
+    /// Torrents each inside their DHT/PEX quota do not fill the queue together:
+    /// a tracker's peers still enter.
+    #[test]
+    fn swarm_peers_of_many_torrents_leave_room_for_a_trackers() {
+        let (limiter, mut rx, _key) = stalled_engine();
+        for t in 0..11 {
+            let t = torrent(&limiter, 0x10 + t, false);
+            for n in 0..SWARM_DIAL_QUOTA {
+                enqueue_swarm_dial(addr(n), t.clone());
+            }
+        }
+        let b = torrent(&limiter, 0xB8, true);
+        for n in 0..50 {
+            enqueue_tracker_dial(addr(n), b.clone());
+        }
+        assert_eq!(queued_of(&mut rx, 0xB8), 50, "the private torrent's peers");
     }
 }
 

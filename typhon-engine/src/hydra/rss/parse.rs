@@ -83,6 +83,55 @@ fn local_name(name: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name)
 }
 
+/// What one article keeps of what the feed wrote, in bytes. A feed is capped
+/// as a whole, not its fields, and every article it ever gave is stored and
+/// listed: without these a few of them weigh megabytes each.
+const MAX_LINE: usize = 4 * 1024;
+const MAX_DESCRIPTION: usize = 16 * 1024;
+const MAX_LINK: usize = 8 * 1024;
+/// A magnet with every tracker it can name fits many times over.
+const MAX_TORRENT_URL: usize = 64 * 1024;
+const MAX_GUID: usize = 2 * 1024;
+/// Articles taken from one reading, the first of the feed.
+const MAX_ARTICLES: usize = 10_000;
+
+/// Cut to at most `max` bytes, between two characters.
+fn cut(s: &mut String, max: usize) {
+    if s.len() <= max {
+        return;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s.shrink_to_fit();
+}
+
+/// The article within bounds, or None when its torrent link is out of all
+/// proportion: cut, a link names something else.
+fn bounded(mut a: Article) -> Option<Article> {
+    if a.guid.is_empty() || a.torrent_url.len() > MAX_TORRENT_URL {
+        return None;
+    }
+    if a.guid.len() > MAX_GUID {
+        // Not cut: two identities that differ at the end must stay two.
+        use sha1::{Digest, Sha1};
+        a.guid = format!(
+            "sha1:{}",
+            typhon_engine::torrent::hex_encode_bytes(&Sha1::digest(a.guid.as_bytes()))
+        );
+    }
+    if a.link.len() > MAX_LINK {
+        a.link = String::new();
+    }
+    cut(&mut a.title, MAX_LINE);
+    cut(&mut a.author, MAX_LINE);
+    cut(&mut a.category, MAX_LINE);
+    cut(&mut a.description, MAX_DESCRIPTION);
+    Some(a)
+}
+
 /// Read a feed. An error only when there is no feed at all in the bytes: a
 /// feed with zero items is a feed.
 pub fn parse(bytes: &[u8]) -> Result<Parsed, String> {
@@ -109,12 +158,17 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, String> {
 /// RSS 2.0, and RSS 1.0 (RDF), whose items sit beside the channel.
 fn rss(top: &Node) -> Parsed {
     let channel = top.child("channel");
-    let title = channel.map(|c| c.text_of("title")).unwrap_or_default();
+    let mut title = channel.map(|c| c.text_of("title")).unwrap_or_default();
+    cut(&mut title, MAX_LINE);
     let items = channel
         .into_iter()
         .flat_map(|c| c.children("item"))
         .chain(top.children("item"));
-    let articles = items.map(rss_item).filter(|a| !a.guid.is_empty()).collect();
+    let articles = items
+        .map(rss_item)
+        .filter_map(bounded)
+        .take(MAX_ARTICLES)
+        .collect();
     Parsed { title, articles }
 }
 
@@ -225,11 +279,13 @@ fn size_of(item: &Node) -> i64 {
 }
 
 fn atom(top: &Node) -> Parsed {
-    let title = top.text_of("title");
+    let mut title = top.text_of("title");
+    cut(&mut title, MAX_LINE);
     let articles = top
         .children("entry")
         .map(atom_entry)
-        .filter(|a| !a.guid.is_empty())
+        .filter_map(bounded)
+        .take(MAX_ARTICLES)
         .collect();
     Parsed { title, articles }
 }
@@ -665,6 +721,78 @@ pub fn rfc2822(ts: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a feed writes in one article is kept within bounds, and two
+    /// articles whose long identities differ only at the end stay two.
+    #[test]
+    fn the_fields_of_an_article_are_bounded() {
+        let same = "g".repeat(100_000);
+        let item = |last: &str| {
+            format!(
+                "<item><title>{}</title><description>{}</description><author>{}</author>\
+                 <category>{}</category><link>https://feed.example/{}</link>\
+                 <guid>{same}{last}</guid>\
+                 <enclosure url=\"https://feed.example/{last}.torrent\" \
+                 type=\"application/x-bittorrent\"/></item>",
+                "t".repeat(100_000),
+                "\u{e9}".repeat(100_000),
+                "a".repeat(100_000),
+                "c".repeat(100_000),
+                "l".repeat(100_000),
+            )
+        };
+        let xml = format!(
+            "<rss><channel><title>{}</title>{}{}</channel></rss>",
+            "f".repeat(100_000),
+            item("1"),
+            item("2")
+        );
+        let p = parse(xml.as_bytes()).unwrap();
+        assert!(p.title.len() <= 4096, "feed title: {}", p.title.len());
+        assert_eq!(p.articles.len(), 2);
+        for a in &p.articles {
+            assert!(a.title.len() <= 4096, "title: {}", a.title.len());
+            assert!(
+                a.description.len() <= 16 * 1024,
+                "description: {}",
+                a.description.len()
+            );
+            assert!(a.author.len() <= 4096, "author: {}", a.author.len());
+            assert!(a.category.len() <= 4096, "category: {}", a.category.len());
+            assert!(a.link.len() <= 8 * 1024, "link: {}", a.link.len());
+            assert!(a.guid.len() <= 2048, "guid: {}", a.guid.len());
+        }
+        assert_ne!(p.articles[0].guid, p.articles[1].guid);
+        assert_eq!(p.articles[0].torrent_url, "https://feed.example/1.torrent");
+    }
+
+    /// An article whose torrent link is out of all proportion is left out (cut,
+    /// the link would name something else), and the others are read.
+    #[test]
+    fn an_article_with_an_outsized_torrent_link_is_left_out() {
+        let xml = format!(
+            "<rss><channel><item><guid>big</guid><link>https://feed.example/{}</link></item>\
+             <item><guid>ok</guid><link>https://feed.example/ok.torrent</link></item>\
+             </channel></rss>",
+            "l".repeat(100_000)
+        );
+        let p = parse(xml.as_bytes()).unwrap();
+        let guids: Vec<&str> = p.articles.iter().map(|a| a.guid.as_str()).collect();
+        assert_eq!(guids, ["ok"]);
+    }
+
+    /// The articles taken from one reading are counted.
+    #[test]
+    fn one_reading_gives_a_bounded_number_of_articles() {
+        let mut xml = String::from("<rss><channel>");
+        for i in 0..10_050 {
+            xml.push_str(&format!("<item><guid>{i}</guid></item>"));
+        }
+        xml.push_str("</channel></rss>");
+        let p = parse(xml.as_bytes()).unwrap();
+        assert_eq!(p.articles.len(), 10_000);
+        assert_eq!(p.articles[0].guid, "0", "the first of the feed are kept");
+    }
 
     /// A stray `&` followed by ten ASCII bytes and a multi-byte character used
     /// to cut the 12-byte look-ahead inside the character and panic, which

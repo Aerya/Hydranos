@@ -283,6 +283,8 @@ thread_local! {
     pub static TAG_SINCE_BULK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The most hashes any one call asked for.
     pub static TAG_SINCE_BULK_MAX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Rows of the magnets table read on this thread.
+    pub static MAGNET_ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The frozen schema, as the production database has it.
@@ -330,6 +332,11 @@ CREATE TABLE IF NOT EXISTS jobs (
     error TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL DEFAULT 0);
 ";
+
+/// A page of rows and their tags, in the order of the index that covers it: in
+/// the order of the table, every page of the .torrent files is read as well.
+const WEARING_PAGE: &str = "SELECT rowid, tags, session, info_hash FROM torrents
+     WHERE (session, info_hash) > (?1, ?2) ORDER BY session, info_hash LIMIT ?3";
 
 // How many metainfo blobs were read: what a test holds the claim probe to.
 #[cfg(test)]
@@ -1268,7 +1275,8 @@ impl StoreLock {
     /// Everything the store knows about one session's torrents, for a pass,
     /// keyed by info hash so the caller can join it to the engine's own view
     /// without a second query per torrent. Read page by page; the map is built
-    /// with the connection let go.
+    /// with the connection let go. A torrent whose row could not be read is
+    /// not in it: nothing is known of it.
     pub fn workflow_facts(
         &self,
         session: &str,
@@ -1282,7 +1290,15 @@ impl StoreLock {
                 .workflow_facts_page(session, &after, PAGE)?;
             let full = page.len() as i64 >= PAGE;
             let last = page.last().map(|(h, _)| h.clone());
-            out.extend(page);
+            for (hash, facts) in page {
+                match facts {
+                    Some(f) => {
+                        out.insert(hash, f);
+                    }
+                    None => tracing::warn!(session, info_hash = %hash,
+                        "a torrent's row cannot be read: no workflow acts on it"),
+                }
+            }
             match last {
                 Some(k) if full => after = k,
                 _ => return Ok(out),
@@ -1292,12 +1308,67 @@ impl StoreLock {
     }
 
     /// The read-only connection when there is one, the shared one otherwise.
+    ///
+    /// Always `Ok`, as `lock`: a request that panics while it reads must not
+    /// make every later reader panic.
     #[track_caller]
     pub fn read(&self) -> std::sync::LockResult<StoreGuard<'_>> {
         let at = std::panic::Location::caller();
-        match &self.reader {
+        let taken = match &self.reader {
             Some(reader) => Self::take(reader, &self.reader_hold, at),
             None => Self::take(&self.inner, &self.inner_hold, at),
+        };
+        match taken {
+            Err(poisoned) => Ok(poisoned.into_inner()),
+            ok => ok,
+        }
+    }
+
+    /// Take these tags off every torrent wearing them, and their dates with
+    /// them. The catalogue is walked once, whatever the number of tags, on the
+    /// read connection and a page at a time; each page's changes are one
+    /// commit, and nothing is held between two. Returns how many rows changed.
+    pub fn strip_tags(&self, tags: &[String]) -> anyhow::Result<usize> {
+        let gone: std::collections::HashSet<&str> = tags.iter().map(String::as_str).collect();
+        if gone.is_empty() {
+            return Ok(0);
+        }
+        let mut changed = 0;
+        let mut after = (String::new(), String::new());
+        loop {
+            let (last, wearing) = self
+                .read()
+                .map_err(|_| anyhow::anyhow!("store lock"))?
+                .wearing_page(&gone, &after, PAGE)?;
+            if !wearing.is_empty() {
+                changed += self
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("store lock"))?
+                    .strip_tags_of(&gone, &wearing)?;
+            }
+            match last {
+                Some(row) => after = row,
+                None => break,
+            }
+            std::thread::sleep(PAGE_PAUSE);
+        }
+        // Dates left by a torrent that no longer wears the tag, or is gone.
+        let mut after = (String::new(), String::new());
+        loop {
+            let (last, dated) = self
+                .read()
+                .map_err(|_| anyhow::anyhow!("store lock"))?
+                .tag_dates_page(&gone, &after, PAGE)?;
+            if !dated.is_empty() {
+                self.lock()
+                    .map_err(|_| anyhow::anyhow!("store lock"))?
+                    .drop_unworn_dates(&dated)?;
+            }
+            match last {
+                Some(key) => after = key,
+                None => return Ok(changed),
+            }
+            std::thread::sleep(PAGE_PAUSE);
         }
     }
 
@@ -1551,6 +1622,14 @@ fn checkpoint(conn: &Connection) -> rusqlite::Result<()> {
 /// read whole again rather than row by row.
 const SLIM_REREAD_MAX: usize = 100_000;
 
+type InTransit = std::collections::HashMap<
+    String,
+    (
+        String,
+        std::sync::Arc<typhon_engine::torrent::meta::TorrentState>,
+    ),
+>;
+
 pub struct Store {
     conn: Connection,
     /// Where this connection was opened, to open it again. `None` in memory.
@@ -1573,6 +1652,12 @@ pub struct Store {
     /// before calling it one. In memory on purpose: `added_time` is no witness,
     /// an import carries the date of the client it comes from.
     fresh: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    /// Torrents a move or a graduation has taken out of their engine, for as
+    /// long as their files take to travel: by hash, the engine each row still
+    /// names and where its files are. In no engine, they would otherwise be
+    /// invisible to whoever asks which torrents name a file
+    /// (`jobsrun::scan_claims`).
+    in_transit: std::sync::Mutex<InTransit>,
     /// `claim_top` is known to hold a row for every torrent this process may
     /// ask about: see `claim_index_ready`.
     claim_ready: std::sync::atomic::AtomicBool,
@@ -1759,6 +1844,7 @@ impl Store {
             #[cfg(test)]
             ping_stall_ms: Default::default(),
             fresh: Default::default(),
+            in_transit: Default::default(),
             claim_ready: Default::default(),
             claim_cursor: Default::default(),
         }
@@ -1880,6 +1966,22 @@ impl Store {
         Ok(())
     }
 
+    /// The spellings one folder has in `save_path`: with no separator at the
+    /// end, and with one. A row keeps the path as it was typed (a category
+    /// folder set to `/x/tv/`), and the lookups compare text: asked under both,
+    /// it is found whichever way it was stored, with nothing to migrate.
+    fn folder_spellings(path: &str, sep: char) -> [String; 3] {
+        let ends = |c: char| c == sep || c == '/';
+        let bare = match path.trim_end_matches(ends) {
+            "" => path,
+            b => b,
+        };
+        if bare.ends_with(ends) {
+            return [bare.to_string(), bare.to_string(), bare.to_string()];
+        }
+        [bare.to_string(), format!("{bare}{sep}"), format!("{bare}/")]
+    }
+
     /// (info_hash, session) of every row whose `save_path` is one of
     /// `exact`, or lies under `root` (a path starting with `root` and the
     /// separator). Compared without case, through `idx_torrents_save_path`.
@@ -1894,10 +1996,11 @@ impl Store {
         let mut out: Vec<(String, String)> = Vec::new();
         {
             let mut q = self.conn.prepare_cached(
-                "SELECT info_hash, session FROM torrents WHERE save_path = ?1 COLLATE NOCASE",
+                "SELECT info_hash, session FROM torrents
+                 WHERE save_path COLLATE NOCASE IN (?1, ?2, ?3)",
             )?;
             for p in exact {
-                let rows = q.query_map([p], |r| {
+                let rows = q.query_map(Self::folder_spellings(p, sep), |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })?;
                 for r in rows {
@@ -1907,6 +2010,7 @@ impl Store {
         }
         // Everything under `root`: from `root/` up to, not including, the
         // character after the separator.
+        let [root, ..] = Self::folder_spellings(root, sep);
         let lo = format!("{root}{sep}");
         let hi = format!("{root}{}", char::from_u32(sep as u32 + 1).unwrap_or(sep));
         let mut q = self.conn.prepare_cached(
@@ -2070,7 +2174,8 @@ impl Store {
         ROWS_BY_SAVE_PATH_CALLS.with(|c| c.set(c.get() + 1));
         let mut out: Vec<(String, String)> = Vec::new();
         let mut all = self.conn.prepare_cached(
-            "SELECT info_hash, session FROM torrents WHERE save_path = ?1 COLLATE NOCASE",
+            "SELECT info_hash, session FROM torrents
+             WHERE save_path COLLATE NOCASE IN (?1, ?2, ?3)",
         )?;
         // CROSS JOIN pins the order: the entry first (few rows), then the
         // torrent by its key. Left to itself the planner may start from the
@@ -2079,12 +2184,13 @@ impl Store {
             "SELECT t.info_hash, t.session
                FROM claim_top c CROSS JOIN torrents t
                  ON t.info_hash = c.info_hash AND t.session = c.session
-              WHERE c.top = ?1 AND t.save_path = ?2 COLLATE NOCASE",
+              WHERE c.top = ?1 AND t.save_path COLLATE NOCASE IN (?2, ?3, ?4)",
         )?;
         for (path, tops) in exact {
+            let [bare, ended, slashed] = Self::folder_spellings(path, sep);
             match tops {
                 None => {
-                    for r in all.query_map([path], |r| {
+                    for r in all.query_map([&bare, &ended, &slashed], |r| {
                         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                     })? {
                         out.push(r?);
@@ -2098,7 +2204,7 @@ impl Store {
                         .map(|t| Self::claim_key(t))
                         .chain(std::iter::once(String::new()));
                     for top in keys {
-                        for r in narrow.query_map([top.as_str(), path.as_str()], |r| {
+                        for r in narrow.query_map([&top, &bare, &ended, &slashed], |r| {
                             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                         })? {
                             out.push(r?);
@@ -2107,6 +2213,7 @@ impl Store {
                 }
             }
         }
+        let [root, ..] = Self::folder_spellings(root, sep);
         let lo = format!("{root}{sep}");
         let hi = format!("{root}{}", char::from_u32(sep as u32 + 1).unwrap_or(sep));
         let mut q = self.conn.prepare_cached(
@@ -2123,6 +2230,21 @@ impl Store {
         #[cfg(test)]
         ROWS_BY_SAVE_PATH_ROWS.with(|c| c.set(c.get() + out.len()));
         Ok(out)
+    }
+
+    /// (info_hash, session) of every torrent copy whose top-level entry is
+    /// `top`, wherever it is saved: what finds a torrent that reaches our
+    /// files by another path to their folder, which no comparison of paths can.
+    /// One seek in `idx_claim_top_top`; a copy the store no longer holds may be
+    /// listed, the caller asks the engines.
+    pub fn rows_by_top(&self, top: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let mut q = self
+            .conn
+            .prepare_cached("SELECT info_hash, session FROM claim_top WHERE top = ?1")?;
+        let rows = q.query_map([Self::claim_key(top)], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     #[cfg(test)]
@@ -2250,6 +2372,8 @@ impl Store {
                 "ALTER TABLE magnets ADD COLUMN options TEXT NOT NULL DEFAULT '';",
             )?;
         }
+        self.conn
+            .execute_batch("CREATE INDEX IF NOT EXISTS magnets_state ON magnets (state);")?;
         Ok(())
     }
 
@@ -2258,7 +2382,8 @@ impl Store {
     /// (`before_pct` is occupancy), `deleted_bytes` the declared sizes of the
     /// torrents it deleted. Without them a pass that deleted 229 torrents while
     /// downloads wrote reads as "0 B freed, 19% full", a drain that ran for no
-    /// reason.
+    /// reason. `unfinished` is the downloads that held the volume over its low
+    /// watermark, apart from `stuck`.
     ///
     /// Additive: a rollback opens the same database and never reads them, and
     /// the rows written before show 0.
@@ -2266,6 +2391,7 @@ impl Store {
         for (column, ddl) in [
             ("alloc_pct", "REAL NOT NULL DEFAULT 0"),
             ("deleted_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("unfinished", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             let has = self
                 .conn
@@ -2300,8 +2426,11 @@ impl Store {
         Ok(())
     }
 
-    /// Every torrent's own share limits, by hash. A store without the table
-    /// (a read-only bench copy) answers an error the callers read as "none".
+    /// Every torrent's own share limits, by hash. An error when the table
+    /// could not be read to its end: part of it is not the table, and a caller
+    /// that acts on it would treat an exempted torrent as one that follows its
+    /// engine. A row whose values cannot be read exempts its own torrent, so
+    /// that one bad row does not switch off every other torrent's limits.
     pub fn share_limits_all(
         &self,
     ) -> anyhow::Result<std::collections::HashMap<String, crate::sharelimits::TorrentShareLimits>>
@@ -2310,16 +2439,23 @@ impl Store {
             "SELECT info_hash, ratio, seeding_minutes, inactive_minutes FROM share_limits",
         )?;
         let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                crate::sharelimits::TorrentShareLimits {
+            let limits = || -> rusqlite::Result<_> {
+                Ok(crate::sharelimits::TorrentShareLimits {
                     ratio: r.get(1)?,
                     seeding_minutes: r.get(2)?,
                     inactive_minutes: r.get(3)?,
-                },
+                })
+            };
+            Ok((
+                r.get::<_, String>(0)?,
+                limits().unwrap_or(crate::sharelimits::TorrentShareLimits {
+                    ratio: -1.0,
+                    seeding_minutes: -1,
+                    inactive_minutes: -1,
+                }),
             ))
         })?;
-        Ok(rows.filter_map(Result::ok).collect())
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// One torrent's own share limits; all -2 when it has none.
@@ -2457,12 +2593,28 @@ impl Store {
     }
 
     pub fn magnets(&self) -> anyhow::Result<Vec<MagnetRow>> {
-        let mut stmt = self.conn.prepare(
+        self.magnets_where("1", [])
+    }
+
+    /// The requests still being resolved: what the magnet worker drives every
+    /// two seconds, without reading the ones given up, which stay listed.
+    pub fn magnets_resolving(&self) -> anyhow::Result<Vec<MagnetRow>> {
+        self.magnets_where("state = 'resolving'", [])
+    }
+
+    fn magnets_where(
+        &self,
+        clause: &str,
+        params: impl rusqlite::Params,
+    ) -> anyhow::Result<Vec<MagnetRow>> {
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT info_hash, uri, name, engine, category, save_path, tags, paused,
                     added_at, attempts, next_try, state, error, seed_mode, options
-             FROM magnets ORDER BY added_at",
-        )?;
-        let rows = stmt.query_map([], |r| {
+             FROM magnets WHERE {clause} ORDER BY added_at"
+        ))?;
+        let rows = stmt.query_map(params, |r| {
+            #[cfg(test)]
+            MAGNET_ROWS_READ.with(|c| c.set(c.get() + 1));
             Ok(MagnetRow {
                 info_hash: r.get(0)?,
                 uri: r.get(1)?,
@@ -2486,9 +2638,9 @@ impl Store {
 
     pub fn magnet(&self, info_hash: &str) -> anyhow::Result<Option<MagnetRow>> {
         Ok(self
-            .magnets()?
+            .magnets_where("info_hash = ?1", [info_hash])?
             .into_iter()
-            .find(|m| m.info_hash == info_hash))
+            .next())
     }
 
     pub fn delete_magnet(&self, info_hash: &str) -> anyhow::Result<bool> {
@@ -2579,12 +2731,16 @@ impl Store {
     /// index-only scan and never opens the 4.7 GB table -- the same reason the
     /// listing is half a second instead of twenty-one. See
     /// `StoreLock::workflow_facts`, which walks the pages.
+    ///
+    /// `None` for a row whose values could not be read: it still counts in the
+    /// page, whose size says whether there is another. A read that fails is
+    /// an error, never a shorter page.
     fn workflow_facts_page(
         &self,
         session: &str,
         after: &str,
         limit: i64,
-    ) -> anyhow::Result<Vec<(String, WorkflowFacts)>> {
+    ) -> anyhow::Result<Vec<(String, Option<WorkflowFacts>)>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT info_hash, category, save_path, added_time, completed_time,
                     seeding_time, tags, paused
@@ -2592,9 +2748,8 @@ impl Store {
              ORDER BY info_hash LIMIT ?3",
         )?;
         let rows = stmt.query_map(rusqlite::params![session, after, limit], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                WorkflowFacts {
+            let facts = || -> rusqlite::Result<WorkflowFacts> {
+                Ok(WorkflowFacts {
                     category: r.get(1)?,
                     save_path: r.get(2)?,
                     added_time: r.get(3)?,
@@ -2602,10 +2757,11 @@ impl Store {
                     seeding_time: r.get(5)?,
                     tags: split_tags(&r.get::<_, String>(6)?),
                     paused: r.get::<_, i64>(7)? != 0,
-                },
-            ))
+                })
+            };
+            Ok((r.get::<_, String>(0)?, facts().ok()))
         })?;
-        Ok(rows.filter_map(Result::ok).collect())
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn workflows(&self) -> anyhow::Result<Vec<StoredWorkflow>> {
@@ -3237,9 +3393,16 @@ impl Store {
         })?;
         let list: Vec<Node> = rows.filter_map(|r| r.ok()).collect();
         // Every call to a node starts from a read of this table: the pins the
-        // calls check are the ones stored here, as of this read.
-        for n in &list {
-            crate::nodes::set_pin(&n.url, &n.fingerprint);
+        // calls check are the ones stored here, as of this read. A pin belongs
+        // to an address: when two nodes share one, the node declared first
+        // says which certificate answers there, whatever a later one claims.
+        let mut by_age: Vec<&Node> = list.iter().collect();
+        by_age.sort_by_key(|n| n.added_at);
+        let mut seen = std::collections::HashSet::new();
+        for n in by_age {
+            if seen.insert(crate::nodes::origin_of(&n.url)) {
+                crate::nodes::set_pin(&n.url, &n.fingerprint);
+            }
         }
         Ok(list)
     }
@@ -3272,7 +3435,8 @@ impl Store {
                 n.fingerprint
             ],
         )?;
-        crate::nodes::set_pin(&n.url, &n.fingerprint);
+        // Sets the pins from the table, this node's included.
+        self.nodes()?;
         Ok(())
     }
 
@@ -3289,6 +3453,8 @@ impl Store {
         let n = self
             .conn
             .execute("DELETE FROM nodes WHERE name = ?1", [name])?;
+        // Another node may share the address: its pin is set again.
+        self.nodes()?;
         Ok(n > 0)
     }
 
@@ -3524,13 +3690,16 @@ impl Store {
 
     /// Take the oldest queued job of any kind and mark it running.
     ///
-    /// One statement, so two runners cannot claim the same row.
+    /// One statement, so two runners cannot claim the same row. A row put back
+    /// in the queue while it was being cancelled (`requeue_running_jobs`) comes
+    /// out `cancelling`: its runner is told to stop at its first check.
     pub fn claim_next_job(&self) -> Option<Job> {
         let now = now_secs();
         let id: String = self
             .conn
             .query_row(
-                "UPDATE jobs SET state = 'running', updated_at = ?1
+                "UPDATE jobs SET state = CASE WHEN error = 'cancelled' THEN 'cancelling' ELSE 'running' END,
+                                 updated_at = ?1
                  WHERE id = (SELECT id FROM jobs WHERE state = 'queued'
                              ORDER BY created_at LIMIT 1)
                  RETURNING id",
@@ -3589,7 +3758,8 @@ impl Store {
     /// marked `cancelling` and its runner stops at its next check. Returns the
     /// state it was found in (`None` when there is no such job).
     pub fn cancel_job(&self, id: &str) -> Option<String> {
-        let before = self.job(id)?.state;
+        let job = self.job(id)?;
+        let before = job.state;
         let now = now_secs();
         match before.as_str() {
             // A waiting job has no runner to tell: the watcher that polls it
@@ -3600,6 +3770,11 @@ impl Store {
                     "UPDATE jobs SET state = 'cancelled', error = 'cancelled', updated_at = ?2 WHERE id = ?1 AND state IN ('queued', 'waiting')",
                     rusqlite::params![id, now],
                 );
+                // An interrupted move that no run will take up again no longer
+                // keeps its torrent from being removed.
+                if matches!(job.kind.as_str(), "graduate" | "move_data") {
+                    self.leave_transit(&job.info_hash);
+                }
             }
             "running" => {
                 let _ = self.conn.execute(
@@ -3698,14 +3873,16 @@ impl Store {
     /// A job left "running" belongs to a process that no longer exists, so it
     /// will never finish and never fail: it would sit in the tab forever. A
     /// half-copied file is not a state to trust, so a file's copy is re-done
-    /// -- `copy_then_delete` only unlinks the source once the copy is
-    /// complete, so the source is still there. A graduation or move that had
+    /// -- a source only goes once every copy is complete, so it is still
+    /// there. A graduation or move that had
     /// already taken its torrent out of the engine finishes from the record
     /// it carries.
     pub fn requeue_running_jobs(&self) -> usize {
         self.conn
             .execute(
-                "UPDATE jobs SET state = 'queued', progress_bytes = 0, updated_at = ?1
+                // A cancellation asked for is kept in `error`, for the claim.
+                "UPDATE jobs SET error = CASE WHEN state = 'cancelling' THEN 'cancelled' ELSE error END,
+                                 state = 'queued', progress_bytes = 0, updated_at = ?1
                  WHERE state IN ('running', 'cancelling')",
                 rusqlite::params![now_secs()],
             )
@@ -3753,13 +3930,14 @@ impl Store {
         deleted: i64,
         graduated: i64,
         stuck: i64,
+        unfinished: i64,
         freed: i64,
         alloc_pct: f64,
         deleted_bytes: i64,
     ) -> anyhow::Result<()> {
         self.conn.execute(
-            "INSERT INTO drain_history (at, volume, before_pct, after_pct, deleted, graduated, stuck, freed, alloc_pct, deleted_bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO drain_history (at, volume, before_pct, after_pct, deleted, graduated, stuck, freed, alloc_pct, deleted_bytes, unfinished)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             rusqlite::params![
                 at,
                 volume,
@@ -3770,7 +3948,8 @@ impl Store {
                 stuck,
                 freed,
                 alloc_pct,
-                deleted_bytes
+                deleted_bytes,
+                unfinished
             ],
         )?;
         Ok(())
@@ -3788,7 +3967,7 @@ impl Store {
     pub fn drain_history(&self, limit: i64) -> anyhow::Result<Vec<serde_json::Value>> {
         let mut stmt = self.conn.prepare(
             "SELECT at, volume, before_pct, after_pct, deleted, graduated, stuck, freed,
-                    alloc_pct, deleted_bytes
+                    alloc_pct, deleted_bytes, unfinished
              FROM drain_history ORDER BY at DESC LIMIT ?1",
         )?;
         let rows = stmt
@@ -3808,6 +3987,7 @@ impl Store {
                     "graduated": graduated,
                     "removed_count": deleted + graduated,
                     "stuck": row.get::<_, i64>(6)?,
+                    "unfinished": row.get::<_, i64>(10)?,
                     "freed": row.get::<_, i64>(7)?,
                     // What fired the pass (`before_pct` is occupancy), and the
                     // declared size of what it deleted: `freed` is the disk
@@ -3847,6 +4027,21 @@ impl Store {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The torrents whose graduation failed at `since` or later.
+    pub fn graduations_failed_since(
+        &self,
+        since: i64,
+    ) -> anyhow::Result<std::collections::HashSet<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT info_hash FROM jobs
+             WHERE type = 'graduate' AND state = 'failed' AND updated_at >= ?1",
+        )?;
+        let rows = stmt
+            .query_map([since], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
         Ok(rows)
     }
 
@@ -4417,41 +4612,170 @@ impl Store {
         Ok(())
     }
 
-    /// Take these tags off every torrent wearing them. Returns how many rows
-    /// changed.
-    pub fn strip_tags(&self, tags: &[String]) -> anyhow::Result<usize> {
-        let mut changed = 0usize;
+    /// The next `limit` rows after `after`: the last one seen (`None` past the
+    /// end) and those that wear one of these tags.
+    #[allow(clippy::type_complexity)]
+    fn wearing_page(
+        &self,
+        gone: &std::collections::HashSet<&str>,
+        after: &(String, String),
+        limit: i64,
+    ) -> anyhow::Result<(Option<(String, String)>, Vec<i64>)> {
+        let mut stmt = self.conn.prepare_cached(WEARING_PAGE)?;
+        let mut rows = stmt.query(rusqlite::params![after.0, after.1, limit])?;
+        let (mut last, mut wearing) = (None, Vec::new());
+        while let Some(r) = rows.next()? {
+            let rowid: i64 = r.get(0)?;
+            last = Some((r.get(2)?, r.get(3)?));
+            // Tags that cannot be read name none: one such row must not keep
+            // the tag on every other.
+            let Ok(raw) = r.get::<_, String>(1) else {
+                continue;
+            };
+            if !raw.is_empty() && split_tags(&raw).iter().any(|t| gone.contains(t.as_str())) {
+                wearing.push(rowid);
+            }
+        }
+        Ok((last, wearing))
+    }
+
+    /// Take these tags off these rows, read again here (they may have changed
+    /// since they were listed), in one commit.
+    fn strip_tags_of(
+        &self,
+        gone: &std::collections::HashSet<&str>,
+        rowids: &[i64],
+    ) -> anyhow::Result<usize> {
         let tx = self.conn.unchecked_transaction()?;
+        let mut changed = 0usize;
         {
             let mut find =
-                tx.prepare("SELECT rowid, tags FROM torrents WHERE tags LIKE '%' || ?1 || '%'")?;
-            let mut put = tx.prepare("UPDATE torrents SET tags = ?2 WHERE rowid = ?1")?;
-            for tag in tags {
-                let rows: Vec<(i64, String)> = find
-                    .query_map([tag], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .filter_map(Result::ok)
-                    .collect();
-                for (rowid, raw) in rows {
-                    let current = split_tags(&raw);
-                    if !current.iter().any(|t| t == tag) {
-                        continue;
-                    }
-                    let kept: Vec<String> = current.into_iter().filter(|t| t != tag).collect();
-                    put.execute(rusqlite::params![rowid, kept.join(",")])?;
-                    changed += 1;
+                tx.prepare_cached("SELECT info_hash, tags FROM torrents WHERE rowid = ?1")?;
+            let mut put = tx.prepare_cached("UPDATE torrents SET tags = ?2 WHERE rowid = ?1")?;
+            let mut undate =
+                tx.prepare_cached("DELETE FROM tag_since WHERE info_hash = ?1 AND tag = ?2")?;
+            for rowid in rowids {
+                let row: Option<(String, String)> = find
+                    .query_map([rowid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .next()
+                    .transpose()?;
+                let Some((info_hash, raw)) = row else {
+                    continue;
+                };
+                let (off, kept): (Vec<String>, Vec<String>) = split_tags(&raw)
+                    .into_iter()
+                    .partition(|t| gone.contains(t.as_str()));
+                if off.is_empty() {
+                    continue;
                 }
-                // Every date of the tag, whoever wore it.
-                tx.execute("DELETE FROM tag_since WHERE tag = ?1", [tag])?;
+                put.execute(rusqlite::params![rowid, kept.join(",")])?;
+                for tag in &off {
+                    undate.execute(rusqlite::params![info_hash, tag])?;
+                }
+                changed += 1;
             }
         }
         tx.commit()?;
         Ok(changed)
     }
 
+    /// The next `limit` tag dates after `after`: the last one seen (`None`
+    /// past the end) and those of these tags.
+    #[allow(clippy::type_complexity)]
+    fn tag_dates_page(
+        &self,
+        gone: &std::collections::HashSet<&str>,
+        after: &(String, String),
+        limit: i64,
+    ) -> anyhow::Result<(Option<(String, String)>, Vec<(String, String)>)> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT info_hash, tag FROM tag_since WHERE (info_hash, tag) > (?1, ?2)
+             ORDER BY info_hash, tag LIMIT ?3",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![after.0, after.1, limit])?;
+        let (mut last, mut dated) = (None, Vec::new());
+        while let Some(r) = rows.next()? {
+            let key: (String, String) = (r.get(0)?, r.get(1)?);
+            if gone.contains(key.1.as_str()) {
+                dated.push(key.clone());
+            }
+            last = Some(key);
+        }
+        Ok((last, dated))
+    }
+
+    /// Forget these (info hash, tag) dates, except those of a tag some copy of
+    /// the torrent wears: it was put back since.
+    fn drop_unworn_dates(&self, dated: &[(String, String)]) -> anyhow::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut copies = tx.prepare_cached("SELECT tags FROM torrents WHERE info_hash = ?1")?;
+            let mut undate =
+                tx.prepare_cached("DELETE FROM tag_since WHERE info_hash = ?1 AND tag = ?2")?;
+            for (info_hash, tag) in dated {
+                let mut worn = false;
+                for raw in copies.query_map([info_hash], |r| r.get::<_, String>(0))? {
+                    // Unreadable: it may wear it, the date stays.
+                    worn |= raw.map_or(true, |raw| split_tags(&raw).contains(tag));
+                }
+                if !worn {
+                    undate.execute(rusqlite::params![info_hash, tag])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn unregister_tags(&self, tags: &[String]) -> anyhow::Result<()> {
         for tag in tags {
             self.conn
                 .execute("DELETE FROM tag_registry WHERE name = ?1", [tag])?;
+        }
+        Ok(())
+    }
+
+    /// Edit the tags of every copy of a torrent, each from what IT wears. A tag
+    /// can be on one copy only (the list sets it on the row that was clicked):
+    /// writing one copy's list over the others took it off. The dates are per
+    /// torrent: a tag is new when no copy wore it, and gone when none does.
+    pub fn edit_tags_each(
+        &self,
+        info_hash: &str,
+        edit: impl Fn(&mut Vec<String>),
+    ) -> anyhow::Result<()> {
+        // Its own transaction, unless the caller holds one (`in_one_commit`).
+        let own = match self.conn.is_autocommit() {
+            true => Some(self.conn.unchecked_transaction()?),
+            false => None,
+        };
+        let copies: Vec<(String, String)> = {
+            let mut st = self
+                .conn
+                .prepare_cached("SELECT session, tags FROM torrents WHERE info_hash = ?1")?;
+            let rows = st.query_map([info_hash], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        for (session, raw) in &copies {
+            let mut list = split_tags(raw);
+            before.extend(list.iter().cloned());
+            edit(&mut list);
+            let joined = list.join(",");
+            if joined != *raw {
+                self.conn
+                    .prepare_cached(
+                        "UPDATE torrents SET tags = ?3 WHERE info_hash = ?1 AND session = ?2",
+                    )?
+                    .execute(rusqlite::params![info_hash, session, joined])?;
+            }
+            after.extend(list);
+        }
+        if !copies.is_empty() {
+            retag_since(&self.conn, info_hash, &before, &after, &[], now_secs())?;
+        }
+        if let Some(own) = own {
+            own.commit()?;
         }
         Ok(())
     }
@@ -4463,6 +4787,9 @@ impl Store {
     /// comma split returned that whole string as ONE tag, and every add or
     /// remove wrote it back -- the workflow tagging noHL on 01/10/2026 turned
     /// 479 cross-seeds into a tag named `["cross-seed"]`.
+    ///
+    /// Of ONE of its copies: an edit goes through `edit_tags_each`.
+    #[cfg(test)]
     pub fn tags_of(&self, info_hash: &str) -> Vec<String> {
         let raw: String = self
             .conn
@@ -4678,11 +5005,34 @@ impl Store {
     /// Read by the download slot manager on every pass. The intent lives here
     /// and nowhere else, so a scheduler that does not ask cannot tell "the
     /// human stopped this" from "I parked this myself" -- and will happily
-    /// restart the first, which is the bug this exists to prevent.
+    /// restart the first, which is the bug this exists to prevent. The whole
+    /// list or an error, for the same reason.
     pub fn paused_hashes(&self, session: &str) -> anyhow::Result<Vec<String>> {
         let mut stmt = self.conn.prepare(PAUSED_HASHES_SQL)?;
         let rows = stmt.query_map(rusqlite::params![session], |r| r.get::<_, String>(0))?;
-        Ok(rows.filter_map(Result::ok).collect())
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The same list for the start of the program, which has no later pass to
+    /// leave the decision to: every pause that can be read, and what kept the
+    /// others from being read.
+    pub fn paused_hashes_readable(&self, session: &str) -> (Vec<String>, Option<anyhow::Error>) {
+        let mut paused = Vec::new();
+        let mut unread = None;
+        let mut read = || -> anyhow::Result<()> {
+            let mut stmt = self.conn.prepare(PAUSED_HASHES_SQL)?;
+            for row in stmt.query_map(rusqlite::params![session], |r| r.get::<_, String>(0))? {
+                match row {
+                    Ok(hash) => paused.push(hash),
+                    Err(e) => unread = Some(e.into()),
+                }
+            }
+            Ok(())
+        };
+        if let Err(e) = read() {
+            unread = Some(e);
+        }
+        (paused, unread)
     }
 
     /// Whether any torrent is stored, in any session. `Ok(false)` only when
@@ -4737,8 +5087,33 @@ impl Store {
             .unwrap_or(false)
     }
 
+    /// Refuse to drop the row of a torrent in transit, or of its copy in
+    /// `session`: no engine holds it, so nothing would be removed but the only
+    /// metainfo it can arrive with, and it would seed on without a row.
+    fn not_in_transit(&self, info_hash: &str, session: Option<&str>) -> anyhow::Result<()> {
+        let left = {
+            let g = self.in_transit.lock().unwrap_or_else(|e| e.into_inner());
+            g.get(info_hash).map(|(left, _)| left.clone())
+        };
+        let Some(left) = left.filter(|l| session.is_none_or(|s| s == l)) else {
+            return Ok(());
+        };
+        let listed: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM torrents WHERE info_hash = ?1 AND session = ?2)",
+            rusqlite::params![info_hash, left],
+            |r| r.get(0),
+        )?;
+        if listed {
+            anyhow::bail!(
+                "its files are being moved; remove it once the move has ended, or cancel the move first"
+            );
+        }
+        Ok(())
+    }
+
     /// Remove a torrent row. Returns whether it was there.
     pub fn delete_torrent(&self, info_hash: &str) -> anyhow::Result<bool> {
+        self.not_in_transit(info_hash, None)?;
         let n = self
             .conn
             .execute("DELETE FROM torrents WHERE info_hash = ?1", [info_hash])?;
@@ -4957,6 +5332,30 @@ impl Store {
         self.delete_copy(info_hash, session)
     }
 
+    /// `t`, out of the engine `session`, is on its way to another folder.
+    pub fn enter_transit(
+        &self,
+        info_hash: &str,
+        session: &str,
+        t: std::sync::Arc<typhon_engine::torrent::meta::TorrentState>,
+    ) {
+        let mut g = self.in_transit.lock().unwrap_or_else(|e| e.into_inner());
+        g.insert(info_hash.to_string(), (session.to_string(), t));
+    }
+
+    /// It arrived, or went back.
+    pub fn leave_transit(&self, info_hash: &str) {
+        let mut g = self.in_transit.lock().unwrap_or_else(|e| e.into_inner());
+        g.remove(info_hash);
+    }
+
+    pub fn torrents_in_transit(
+        &self,
+    ) -> Vec<std::sync::Arc<typhon_engine::torrent::meta::TorrentState>> {
+        let g = self.in_transit.lock().unwrap_or_else(|e| e.into_inner());
+        g.values().map(|(_, t)| t.clone()).collect()
+    }
+
     /// Any job still queued or running for this torrent.
     fn job_in_flight_for(&self, info_hash: &str) -> bool {
         self.conn
@@ -5006,6 +5405,7 @@ impl Store {
 
     /// Drop ONE copy, leaving the others.
     pub fn delete_copy(&self, info_hash: &str, session: &str) -> anyhow::Result<bool> {
+        self.not_in_transit(info_hash, Some(session))?;
         let n = self.conn.execute(
             "DELETE FROM torrents WHERE info_hash = ?1 AND session = ?2",
             rusqlite::params![info_hash, session],
@@ -5039,10 +5439,10 @@ impl Store {
         rows.filter_map(|r| r.ok()).collect()
     }
 
-    /// Where this torrent's data now lives.
-    ///
-    /// A graduation moves the payload; without this the row keeps pointing at
-    /// the directory the bytes left, and the next restart looks for them there.
+    /// Every copy's path at once. For tests, whose torrents have one copy: a
+    /// move takes one copy's files and writes one copy's row
+    /// (`set_save_path_in`).
+    #[cfg(test)]
     pub fn set_save_path(&self, info_hash: &str, save_path: &str) -> anyhow::Result<()> {
         self.conn.execute(
             "UPDATE torrents SET save_path = ?2 WHERE info_hash = ?1",
@@ -5051,7 +5451,13 @@ impl Store {
         Ok(())
     }
 
-    /// Update the path of one copy during rollback without relabelling others.
+    /// Where one copy's data now lives.
+    ///
+    /// A move takes the payload with it; without this the row keeps pointing at
+    /// the directory the bytes left, and the next restart looks for them there.
+    /// The same torrent in another engine reads files of its own: its row
+    /// keeps its path, which is how a removal or a move finds who else reads a
+    /// file (`rows_by_claim`).
     pub fn set_save_path_in(
         &self,
         info_hash: &str,
@@ -6370,6 +6776,21 @@ mod tests {
         drop(g);
         assert!(matches!(lock.probe(), Probe::Error(_)));
     }
+
+    /// The same of a thread that panics while it reads: the next reader is
+    /// answered, not made to panic in turn.
+    #[test]
+    fn a_panic_while_reading_does_not_shut_the_readers_out() {
+        let lock = std::sync::Arc::new(StoreLock::new(Store::open_in_memory().unwrap()));
+        let l = lock.clone();
+        let died = std::thread::spawn(move || {
+            let _g = l.read().unwrap();
+            panic!("a request died reading the store");
+        })
+        .join();
+        assert!(died.is_err());
+        assert!(lock.read().is_ok(), "read refuses everyone after a panic");
+    }
     use super::*;
 
     /// The write mark is what the facts cache trusts to know it is stale.
@@ -6553,6 +6974,36 @@ mod tests {
         store.set_paused(&b, "hoard", true).unwrap();
         store.set_paused(&a, "hoard", false).unwrap();
         assert_eq!(store.paused_hashes("hoard").unwrap(), vec![b]);
+    }
+
+    /// ⭐ One row that cannot be read does not undo the other pauses at the
+    /// start of the program, and it is reported.
+    #[test]
+    fn one_unreadable_row_does_not_lose_the_other_pauses_at_startup() {
+        let store = fresh();
+        let hashes = ["a", "b", "c"].map(|h| h.repeat(40));
+        for h in &hashes {
+            store
+                .insert_torrent(h, "hoard", b"x", "", "", 0.0, true, "")
+                .unwrap();
+        }
+        let (all, unread) = store.paused_hashes_readable("hoard");
+        assert_eq!(all.len(), 3);
+        assert!(unread.is_none());
+
+        store
+            .conn
+            .execute(
+                "UPDATE torrents SET info_hash = x'ff00' WHERE info_hash = ?1",
+                [&hashes[1]],
+            )
+            .unwrap();
+        let (mut paused, unread) = store.paused_hashes_readable("hoard");
+        paused.sort();
+        assert_eq!(paused, vec![hashes[0].clone(), hashes[2].clone()]);
+        assert!(unread.is_some(), "the unread row is reported");
+        // The passes that can wait still get the whole list or nothing.
+        assert!(store.paused_hashes("hoard").is_err());
     }
 
     /// Plan and work of a statement over a populated store: the plan lines and
@@ -7594,6 +8045,30 @@ mod jobs_nodes_drain_tests {
         );
     }
 
+    /// A cancellation asked for before a restart still holds after it: the job
+    /// is taken up again to settle, already told to stop.
+    #[test]
+    fn a_cancelled_job_stays_cancelled_across_a_restart() {
+        let s = store();
+        let id = s.create_job("graduate", H, "{}", 10).unwrap();
+        s.claim_next_job().expect("running");
+        assert_eq!(s.cancel_job(&id).as_deref(), Some("running"));
+
+        assert_eq!(s.requeue_running_jobs(), 1);
+        let again = s.claim_next_job().expect("taken up again");
+        assert_eq!(again.id, id);
+        assert!(s.job_cancelling(&id), "the cancellation was forgotten");
+        s.job_finish(&id, "cancelled; rolled back").unwrap();
+        assert_eq!(s.job(&id).unwrap().state, "cancelled");
+
+        // One that nobody cancelled runs as before.
+        let other = s.create_job("graduate", H2, "{}", 10).unwrap();
+        s.claim_next_job().expect("running");
+        s.requeue_running_jobs();
+        s.claim_next_job().expect("again");
+        assert_eq!(s.job(&other).unwrap().state, "running");
+    }
+
     #[test]
     fn requeueing_with_nothing_running_changes_nothing() {
         let s = store();
@@ -7788,9 +8263,9 @@ mod jobs_nodes_drain_tests {
     #[test]
     fn a_drain_pass_is_recorded_and_comes_back_newest_first() {
         let s = store();
-        s.record_drain(100, "/mnt/race", 95.0, 80.0, 3, 1, 0, 1 << 30, 0.0, 0)
+        s.record_drain(100, "/mnt/race", 95.0, 80.0, 3, 1, 0, 0, 1 << 30, 0.0, 0)
             .unwrap();
-        s.record_drain(200, "/mnt/race", 92.0, 79.0, 2, 0, 1, 1 << 29, 0.0, 0)
+        s.record_drain(200, "/mnt/race", 92.0, 79.0, 2, 0, 1, 0, 1 << 29, 0.0, 0)
             .unwrap();
         let hist = s.drain_history(10).unwrap();
         assert_eq!(hist.len(), 2);
@@ -7805,7 +8280,7 @@ mod jobs_nodes_drain_tests {
     #[test]
     fn a_drain_pass_counts_graduations_as_removals_too() {
         let s = store();
-        s.record_drain(100, "/mnt/race", 95.0, 80.0, 3, 2, 1, 1 << 30, 0.0, 0)
+        s.record_drain(100, "/mnt/race", 95.0, 80.0, 3, 2, 1, 0, 1 << 30, 0.0, 0)
             .unwrap();
         let hist = s.drain_history(1).unwrap();
         assert_eq!(hist[0]["deleted"].as_i64(), Some(3));
@@ -7823,30 +8298,33 @@ mod jobs_nodes_drain_tests {
     #[test]
     fn an_older_drain_history_gains_its_trigger_columns() {
         let s = store();
-        s.record_drain(100, "/mnt/race", 95.0, 80.0, 3, 1, 0, 1 << 30, 0.0, 0)
+        s.record_drain(100, "/mnt/race", 95.0, 80.0, 3, 1, 0, 0, 1 << 30, 0.0, 0)
             .unwrap();
         s.conn
             .execute_batch(
                 "ALTER TABLE drain_history DROP COLUMN alloc_pct;
-                 ALTER TABLE drain_history DROP COLUMN deleted_bytes;",
+                 ALTER TABLE drain_history DROP COLUMN deleted_bytes;
+                 ALTER TABLE drain_history DROP COLUMN unfinished;",
             )
             .unwrap();
         s.ensure_drain_history_columns().unwrap();
         s.ensure_drain_history_columns().unwrap();
-        s.record_drain(200, "/mnt/race", 10.0, 9.0, 1, 0, 0, 0, 95.5, 4096)
+        s.record_drain(200, "/mnt/race", 10.0, 9.0, 1, 0, 0, 7, 0, 95.5, 4096)
             .unwrap();
         let hist = s.drain_history(10).unwrap();
         assert_eq!(hist[0]["alloc_pct"].as_f64(), Some(95.5));
         assert_eq!(hist[0]["deleted_bytes"].as_i64(), Some(4096));
         assert_eq!(hist[1]["alloc_pct"].as_f64(), Some(0.0), "an old row");
         assert_eq!(hist[1]["deleted_bytes"].as_i64(), Some(0));
+        assert_eq!(hist[0]["unfinished"].as_i64(), Some(7));
+        assert_eq!(hist[1]["unfinished"].as_i64(), Some(0));
     }
 
     #[test]
     fn the_drain_history_is_bounded_by_its_limit() {
         let s = store();
         for at in 0..5 {
-            s.record_drain(at, "/mnt/race", 90.0, 80.0, 1, 0, 0, 1, 0.0, 0)
+            s.record_drain(at, "/mnt/race", 90.0, 80.0, 1, 0, 0, 0, 1, 0.0, 0)
                 .unwrap();
         }
         assert_eq!(s.drain_history(2).unwrap().len(), 2);
@@ -8856,9 +9334,51 @@ mod tag_since_tests {
         add(&s, 2, "hoard", "");
         s.set_tags(&hash(1), &tags(&["a", "b"])).unwrap();
         s.set_tags(&hash(2), &tags(&["a"])).unwrap();
-        s.strip_tags(&tags(&["a"])).unwrap();
+        let s = StoreLock::new(s);
+        assert_eq!(s.strip_tags(&tags(&["a"])).unwrap(), 2);
+        let s = s.lock().unwrap();
         assert_eq!(s.tag_since_rows(&hash(1)).len(), 1);
         assert!(s.tag_since_rows(&hash(2)).is_empty());
+    }
+
+    /// A row whose tags cannot be read is passed over, and the tag still goes
+    /// from the others.
+    #[test]
+    fn deleting_a_tag_passes_over_a_row_that_cannot_be_read() {
+        let s = Store::open_in_memory().unwrap();
+        add(&s, 1, "hoard", "");
+        add(&s, 2, "hoard", "");
+        s.set_tags(&hash(1), &tags(&["a"])).unwrap();
+        s.set_tags(&hash(2), &tags(&["a", "b"])).unwrap();
+        s.conn
+            .execute(
+                "UPDATE torrents SET tags = CAST(x'ff' AS TEXT) WHERE info_hash = ?1",
+                [hash(1)],
+            )
+            .unwrap();
+        let s = StoreLock::new(s);
+        assert_eq!(s.strip_tags(&tags(&["a"])).unwrap(), 1);
+        assert_eq!(s.lock().unwrap().tags_of(&hash(2)), tags(&["b"]));
+    }
+
+    /// ⭐ Looking for the wearers of a tag never opens the table: that reads
+    /// every .torrent of the catalogue.
+    #[test]
+    fn a_tag_is_looked_for_in_the_index_alone() {
+        let s = Store::open_in_memory().unwrap();
+        s.ensure_cover_index().unwrap();
+        let plan: Vec<String> = s
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {WEARING_PAGE}"))
+            .unwrap()
+            .query_map(rusqlite::params!["", "", 10], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.len() == 1 && plan[0].contains("SEARCH") && plan[0].contains("COVERING INDEX"),
+            "{plan:?}"
+        );
     }
 
     #[test]

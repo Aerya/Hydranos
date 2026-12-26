@@ -25,6 +25,20 @@ pub const OUR_UT_PEX_ID: u8 = 1;
 /// Our advertised extended message id for ut_metadata (BEP 9).
 pub const OUR_UT_METADATA_ID: u8 = 2;
 
+/// Our advertised extended message id for lt_donthave (BEP 54). 3 is
+/// `ut_holepunch` (`holepunch::OUR_UT_HOLEPUNCH_ID`).
+pub const OUR_LT_DONTHAVE_ID: u8 = 4;
+
+/// BEP 54: the payload is the piece index, big-endian, and nothing else.
+pub fn build_dont_have(piece: u32) -> Vec<u8> {
+    piece.to_be_bytes().to_vec()
+}
+
+/// The piece a peer's `lt_donthave` names, or `None` for a payload that is not one.
+pub fn parse_dont_have(payload: &[u8]) -> Option<u32> {
+    payload.try_into().ok().map(u32::from_be_bytes)
+}
+
 /// BEP 9 splits the info dict into fixed 16 KiB blocks; only the last is short.
 pub const METADATA_BLOCK: usize = 16384;
 
@@ -46,6 +60,8 @@ pub struct PeerExt {
     pub ut_metadata_id: Option<u8>,
     /// ... and for ut_holepunch (BEP 55), if they carry that.
     pub ut_holepunch_id: Option<u8>,
+    /// ... and for lt_donthave (BEP 54).
+    pub lt_donthave_id: Option<u8>,
     /// Info dict size they advertised, if any.
     pub metadata_size: Option<usize>,
     /// Last time we sent a PEX message to this peer.
@@ -60,6 +76,7 @@ impl PeerExt {
             ut_pex_id: None,
             ut_metadata_id: None,
             ut_holepunch_id: None,
+            lt_donthave_id: None,
             metadata_size: None,
             last_pex_sent: None,
             sent_peers: HashSet::new(),
@@ -201,6 +218,12 @@ pub(crate) fn queue_pex_dials(
     }
 }
 
+/// How many block requests of one peer we hold (BEP 10 `reqq`). A peer keeps to
+/// it, so it bounds what one connection can carry: at 250, a peer 50 ms away
+/// got 65 MB/s from us and 349 with 2000, which is what qBittorrent and
+/// Transmission say too. A session refuses past this same number.
+pub const REQUESTS_TAKEN: u32 = 2000;
+
 /// Build the BEP 10 extension handshake payload (without the leading extended_id=0 byte).
 /// Caller prepends 0x00 (extended_id 0 = extension handshake) before sending.
 /// `metadata_size` is the size of our info dict when we hold it (so peers know
@@ -234,6 +257,12 @@ pub fn build_extension_handshake_with(
         b"ut_metadata".to_vec(),
         Bencode::Int(OUR_UT_METADATA_ID as i64),
     );
+    // BEP 54. Says something about our own pieces, not about other peers, so
+    // it does not follow the PEX switch.
+    m.insert(
+        b"lt_donthave".to_vec(),
+        Bencode::Int(OUR_LT_DONTHAVE_ID as i64),
+    );
     // BEP 55. Advertised on the same condition as PEX: both are ways of
     // learning about peers outside the tracker, and a private torrent uses
     // neither.
@@ -244,6 +273,30 @@ pub fn build_extension_handshake_with(
         );
     }
 
+    handshake_saying(m, listen_port, metadata_size, upload_only, policy)
+}
+
+/// Our extension handshake on a private torrent: who we are and how many
+/// requests we take, and no extension at all. Every one of ours finds peers
+/// outside the tracker or hands out the torrent, which a private torrent
+/// allows neither of (BEP 27). libtorrent and Transmission send theirs there
+/// too, without `ut_pex` or `ut_metadata`; with none, a peer that saw our
+/// extension bit has to guess how much it may ask.
+pub fn build_private_handshake(
+    listen_port: u16,
+    upload_only: bool,
+    policy: &PeerPolicy,
+) -> Vec<u8> {
+    handshake_saying(BTreeMap::new(), listen_port, None, upload_only, policy)
+}
+
+fn handshake_saying(
+    m: BTreeMap<Vec<u8>, Bencode>,
+    listen_port: u16,
+    metadata_size: Option<usize>,
+    upload_only: bool,
+    policy: &PeerPolicy,
+) -> Vec<u8> {
     let mut root = BTreeMap::new();
     root.insert(b"m".to_vec(), Bencode::Dict(m));
     if let Some(size) = metadata_size {
@@ -257,11 +310,22 @@ pub fn build_extension_handshake_with(
         b"v".to_vec(),
         Bencode::Bytes(policy.user_agent().into_bytes()),
     );
-    root.insert(b"reqq".to_vec(), Bencode::Int(250));
+    root.insert(b"reqq".to_vec(), Bencode::Int(REQUESTS_TAKEN as i64));
     if upload_only {
         root.insert(b"upload_only".to_vec(), Bencode::Int(1));
     }
 
+    Bencode::Dict(root).to_vec()
+}
+
+/// The handshake of a private torrent that is a partial seed on an engine with
+/// no listen port: BEP 21's `upload_only: 1` and nothing else. `m` is there
+/// because BEP 10 readers expect it (ours drops a handshake without one), and it
+/// is empty: no PEX, no metadata, no hole punch is offered.
+pub fn build_upload_only_handshake() -> Vec<u8> {
+    let mut root = BTreeMap::new();
+    root.insert(b"m".to_vec(), Bencode::Dict(BTreeMap::new()));
+    root.insert(b"upload_only".to_vec(), Bencode::Int(1));
     Bencode::Dict(root).to_vec()
 }
 
@@ -277,6 +341,8 @@ pub struct ExtHandshake {
     /// Their id for `ut_holepunch` (BEP 55). An extended message must be sent
     /// with the id the RECEIVER advertised, never with ours.
     pub ut_holepunch_id: Option<u8>,
+    /// Their id for `lt_donthave` (BEP 54).
+    pub lt_donthave_id: Option<u8>,
     /// Total size of their info dict, from the top-level `metadata_size` key.
     pub metadata_size: Option<usize>,
     /// The port they listen on (BEP 10 `p`). For a peer that dialled us, the
@@ -285,6 +351,8 @@ pub struct ExtHandshake {
     /// BEP 21: the peer is a partial seed that will not download the rest.
     /// Only a non-zero integer counts; anything else is "no".
     pub upload_only: bool,
+    /// How many requests they keep waiting (`reqq`); more are dropped.
+    pub reqq: Option<u32>,
 }
 
 /// Parse a peer's extension handshake. Absent or zero ids mean "not offered":
@@ -317,6 +385,7 @@ pub fn parse_extension_handshake_full(payload: &[u8], policy: &PeerPolicy) -> Op
         } else {
             None
         },
+        lt_donthave_id: id_of(b"lt_donthave"),
         metadata_size,
         listen_port: bv
             .dict_get(b"p")
@@ -327,6 +396,11 @@ pub fn parse_extension_handshake_full(payload: &[u8], policy: &PeerPolicy) -> Op
             .dict_get(b"upload_only")
             .and_then(|v| v.as_int())
             .is_some_and(|n| n != 0),
+        reqq: bv
+            .dict_get(b"reqq")
+            .and_then(|v| v.as_int())
+            .filter(|n| *n > 0)
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
     })
 }
 
@@ -1079,6 +1153,46 @@ mod protocol_tests {
         );
     }
 
+    /// BEP 54: four bytes, big-endian, and a payload of any other length names
+    /// no piece.
+    #[test]
+    fn bep54_a_dont_have_is_the_piece_index_big_endian() {
+        assert_eq!(build_dont_have(0x0102_0304), [1, 2, 3, 4]);
+        assert_eq!(parse_dont_have(&[0, 0, 1, 0]), Some(256));
+        assert_eq!(parse_dont_have(&[0, 0, 1]), None);
+        assert_eq!(parse_dont_have(&[0, 0, 1, 0, 0]), None);
+    }
+
+    /// BEP 54 is offered whatever the PEX switch says, and its id is no other
+    /// extension's.
+    #[test]
+    fn bep54_the_handshake_offers_lt_donthave() {
+        let on = PeerPolicy::default();
+        let parsed =
+            parse_extension_handshake_full(&build_extension_handshake(6881, None, &on), &on)
+                .unwrap();
+        assert_eq!(parsed.lt_donthave_id, Some(OUR_LT_DONTHAVE_ID));
+        for other in [
+            parsed.ut_pex_id,
+            parsed.ut_metadata_id,
+            parsed.ut_holepunch_id,
+        ] {
+            assert_ne!(other, Some(OUR_LT_DONTHAVE_ID));
+        }
+    }
+    #[test]
+    fn engine_identity_is_sent_in_public_and_private_handshakes() {
+        let policy = PeerPolicy::default();
+        let name = "test-client/1.0";
+        policy.set_user_agent(name.into());
+        for payload in [
+            build_extension_handshake(16171, None, &policy),
+            build_private_handshake(16171, false, &policy),
+        ] {
+            assert!(payload.windows(name.len()).any(|w| w == name.as_bytes()));
+        }
+    }
+
     /// BEP 21: a partial seed says so with `upload_only: 1`, and a peer that
     /// says so is read as upload-only. The key is absent otherwise, so ordinary
     /// handshakes are byte-for-byte what they were.
@@ -1098,6 +1212,21 @@ mod protocol_tests {
                 .unwrap()
                 .upload_only
         );
+    }
+
+    /// The bare handshake a private partial seed sends is read back as
+    /// upload-only and offers no extension.
+    #[test]
+    fn bep21_the_bare_handshake_offers_no_extension() {
+        let on = PeerPolicy::default();
+        let parsed = parse_extension_handshake_full(&build_upload_only_handshake(), &on)
+            .expect("our own handshake parses");
+        assert!(parsed.upload_only);
+        assert_eq!(parsed.ut_pex_id, None);
+        assert_eq!(parsed.ut_metadata_id, None);
+        assert_eq!(parsed.ut_holepunch_id, None);
+        assert_eq!(parsed.listen_port, None);
+        assert_eq!(parsed.metadata_size, None);
     }
 
     /// BEP 21 is read leniently: zero, a non-integer, or a missing key all mean
@@ -1137,6 +1266,24 @@ mod protocol_tests {
                 .metadata_size,
             None
         );
+    }
+
+    /// How many requests a peer keeps, as it says it: a figure that means
+    /// nothing is no figure.
+    #[test]
+    fn bep10_reqq_is_read_when_it_makes_sense() {
+        let on = PeerPolicy::default();
+        let read = |reqq: &str| {
+            let hs = format!("d1:mde4:reqq{reqq}e");
+            parse_extension_handshake_full(hs.as_bytes(), &on)
+                .unwrap()
+                .reqq
+        };
+        assert_eq!(read("i250e"), Some(250));
+        assert_eq!(read("i0e"), None);
+        assert_eq!(read("i-5e"), None);
+        assert_eq!(read("3:250"), None);
+        assert_eq!(read("i9223372036854775807e"), Some(u32::MAX));
     }
 
     /// BEP 10: an id of zero means the peer is withdrawing an extension it

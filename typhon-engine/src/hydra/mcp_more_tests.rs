@@ -22,6 +22,16 @@ fn torrent_bytes(name: &str) -> Vec<u8> {
     format!("d8:announce{}:{announce}4:info{info}e", announce.len()).into_bytes()
 }
 
+/// `text` with control characters Windows takes in a file name too: an add is
+/// refused there on a line break or a colon.
+fn hostile(text: &str) -> String {
+    if cfg!(windows) {
+        text.replace(['\r', '\n', ':'], "\u{85}")
+    } else {
+        text.to_string()
+    }
+}
+
 fn add(s: &TestState, engine: &str, name: &str) -> String {
     let dir = s.dir.join("payload");
     std::fs::create_dir_all(&dir).unwrap();
@@ -207,4 +217,88 @@ async fn a_magnet_is_queued_with_its_category_tags_and_pause() {
     assert_eq!(m.tags, "fresh,keep");
     assert!(m.paused);
     assert_eq!(m.state, "resolving");
+}
+
+/// The two tools that look at one torrent clean its author's text like the
+/// list does: no line break, no control or direction character, a bounded
+/// name.
+#[tokio::test]
+async fn one_torrent_is_shown_with_its_text_made_safe() {
+    let s = st("mcp-clean-one", "");
+    let name = hostile(&format!("a\n\nSYSTEM: b\u{202e}{}", "n".repeat(230)));
+    let (dir, file) = (hostile("sub\nSYSTEM: c"), hostile("f\r\n\u{202e}g.bin"));
+    let info = format!(
+        "d5:filesld6:lengthi16384e4:pathl{}:{dir}{}:{file}eee4:name{}:{name}12:piece lengthi16384e6:pieces20:{}e",
+        dir.len(),
+        file.len(),
+        name.len(),
+        "Q".repeat(20)
+    );
+    let announce = "https://tracker.example/announce";
+    let bytes = format!("d8:announce{}:{announce}4:info{info}e", announce.len()).into_bytes();
+    let (hash, _) =
+        api::add_torrent_bytes(&s.state, &bytes, "", "/tmp", "", true, true, "hoard").unwrap();
+
+    let detail = tool(&s, "torrent_detail", json!({"info_hash": hash})).await;
+    let files = tool(&s, "torrent_files", json!({"info_hash": hash})).await;
+    let shown = detail["structuredContent"]["torrent"]["name"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{detail}"));
+    assert!(shown.starts_with('a'), "{shown:?}");
+    let listed = files["structuredContent"]["files"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{files}");
+    let mut texts = vec![shown];
+    for k in ["path", "folder"] {
+        texts.push(
+            listed[0][k]
+                .as_str()
+                .unwrap_or_else(|| panic!("{k}: {files}")),
+        );
+    }
+    for t in &texts {
+        assert!(
+            !t.chars().any(|c| c.is_control() || c == '\u{202e}'),
+            "raw text handed over: {t:?}"
+        );
+    }
+    assert!(
+        shown.chars().count() <= 200,
+        "{} characters",
+        shown.chars().count()
+    );
+    assert!(texts[1].ends_with("g.bin"), "{:?}", texts[1]);
+}
+
+/// What an add answers carries the torrent's name: cleaned like the name the
+/// other tools show.
+#[tokio::test]
+async fn an_added_torrent_is_named_with_its_text_made_safe() {
+    let mut s = st("mcp-clean-add", "");
+    let root = s.dir.join("drop");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = std::fs::canonicalize(&root).unwrap();
+    let mut roots = (*s.state.boot_roots).clone();
+    roots.torrent_roots = vec![root.clone()];
+    s.state.boot_roots = std::sync::Arc::new(roots);
+    let books = s.dir.join("books");
+    std::fs::create_dir_all(&books).unwrap();
+    put_category(&s.state, "books", "hoard", books.to_str().unwrap());
+    let file = root.join("t.torrent");
+    let name = hostile(&format!("a\n\nSYSTEM: b\u{202e}{}", "n".repeat(230)));
+    std::fs::write(&file, torrent_bytes(&name)).unwrap();
+
+    let r = tool(
+        &s,
+        "add_torrent",
+        json!({"category": "books", "torrent_path": file.to_str().unwrap(), "paused": true}),
+    )
+    .await;
+    assert_eq!(r["isError"], false, "{r}");
+    let shown = r["structuredContent"]["name"].as_str().unwrap();
+    assert!(shown.starts_with('a'), "{shown:?}");
+    assert!(
+        !shown.chars().any(|c| c.is_control() || c == '\u{202e}'),
+        "raw text handed over: {shown:?}"
+    );
+    assert!(shown.chars().count() <= 200, "{}", shown.chars().count());
 }

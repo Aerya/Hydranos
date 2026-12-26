@@ -367,6 +367,37 @@ async fn settings_create_read_cache_mb_and_refuse_one_out_of_range() {
     assert_eq!(s.state.cfg().daemon.read_cache_bytes(), 512 << 20);
 }
 
+/// `verify_on_upload` from the settings tab: absent from the file, created;
+/// anything but a yes or no, refused; no restart asked for. The value written
+/// is the default: the switch is the whole process's, and the tests next door
+/// rely on it.
+#[tokio::test]
+async fn settings_create_verify_on_upload_and_refuse_what_is_not_a_yes_or_no() {
+    let s = state_from("set-verify", &format!("[daemon]\napi_key = \"{KEY}\"\n"));
+    let post = |value: serde_json::Value| {
+        super::post_settings(
+            State(s.state.clone()),
+            RawQuery(None),
+            keyed(KEY),
+            serde_json::json!({"changes":[{"section":"daemon","key":"verify_on_upload","value":value}]})
+                .to_string(),
+        )
+    };
+    let resp = post(serde_json::json!("sometimes")).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let file = std::fs::read_to_string(&s.state.config_path).unwrap();
+    assert!(!file.contains("verify_on_upload"), "written: {file}");
+
+    let resp = post(serde_json::json!(true)).await;
+    assert!(resp.status().is_success(), "got {:?}", resp.status());
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["restart_required"], false, "applied live: {v}");
+    assert_eq!(s.state.cfg().daemon.verify_on_upload, Some(true));
+}
+
 /// A settings document that is not valid TOML is refused rather than
 /// written -- writing it would make the daemon unstartable.
 #[tokio::test]
@@ -1567,4 +1598,66 @@ async fn clearing_a_volume_policy_returns_it_to_the_global_default() {
     let cfg = s.cfg();
     let p = crate::volumes::policy_for(&s.state, "/mnt/race", &cfg.race_drain);
     assert!(p.inherited, "back on the global default");
+}
+
+/// A path outside the folders this node may name is answered like one that
+/// does not exist; one inside says what it is.
+#[tokio::test]
+async fn an_import_path_outside_the_roots_is_not_told_apart_from_a_missing_one() {
+    let base = std::env::temp_dir().join(format!("hydra-check-paths-{}", std::process::id()));
+    let (a, b) = (base.join("a"), base.join("b"));
+    std::fs::create_dir_all(a.join("films")).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::write(b.join("x"), b"x").unwrap();
+    std::fs::write(a.join("f"), b"f").unwrap();
+    let s = state_from(
+        "import-roots",
+        &format!(
+            "[daemon]\napi_key = \"{KEY}\"\ndownload_roots = [{:?}]\n",
+            a.display().to_string()
+        ),
+    );
+    let p = |d: &std::path::Path, n: &str| d.join(n).display().to_string();
+    let paths = [
+        p(&b, "x"),
+        p(&b, "absent"),
+        p(&a, "films"),
+        p(&a, "f"),
+        p(&a, "absent"),
+        p(&a, "../b/x"),
+    ];
+    let resp = super::import_check_paths(
+        State(s.state.clone()),
+        RawQuery(None),
+        keyed(KEY),
+        serde_json::json!({"paths": paths}).to_string(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    let got: Vec<(bool, bool)> = body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["exists"].as_bool().unwrap(),
+                r["is_dir"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(
+        got,
+        [
+            (false, false),
+            (false, false),
+            (true, true),
+            (true, false),
+            (false, false),
+            (false, false)
+        ],
+        "{body}"
+    );
+    assert_eq!(body["results"][0]["path"], paths[0], "echoed as sent");
 }

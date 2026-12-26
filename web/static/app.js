@@ -1328,6 +1328,8 @@ function _activateTabNow(name) {
     const tab = document.querySelector(`.tab[data-tab="${name}"]`);
     const content = document.getElementById("tab-" + name);
     if (!tab || !content) return;
+    // It hangs off <body>, not off the tab, so hiding the tab does not hide it.
+    _closeFsDropdown();
     document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
     document.querySelectorAll(".tab-content").forEach(c => c.classList.remove("active"));
     tab.classList.add("active");
@@ -1678,10 +1680,10 @@ function _renderStatus(data) {
                     const ipColor = isLeak ? "#f85149" : "";
                     const barColor = isLeak ? "#f85149" : "";
                     return `<div class="tunnel-row">` +
-                        `<span class="tunnel-iface"${isLeak ? ' style="color:#f85149"' : ''}>${t.iface}</span>` +
-                        `<span class="tunnel-ip"${ipColor ? ` style="color:${ipColor}"` : ''}>${incoIP(t.ip)}</span>` +
-                        `<div class="tunnel-bar-wrap"><div class="tunnel-bar" style="width:${t.tx_pct}%${barColor ? ';background:'+barColor : ''}"></div></div>` +
-                        `<span class="tunnel-pct"${isLeak ? ' style="color:#f85149"' : ''}>${t.tx_pct}%</span>` +
+                        `<span class="tunnel-iface"${isLeak ? ' style="color:#f85149"' : ''}>${esc(t.iface)}</span>` +
+                        `<span class="tunnel-ip"${ipColor ? ` style="color:${ipColor}"` : ''}>${esc(incoIP(t.ip))}</span>` +
+                        `<div class="tunnel-bar-wrap"><div class="tunnel-bar" style="width:${Number(t.tx_pct) || 0}%${barColor ? ';background:'+barColor : ''}"></div></div>` +
+                        `<span class="tunnel-pct"${isLeak ? ' style="color:#f85149"' : ''}>${esc(t.tx_pct)}%</span>` +
                         `</div>`;
                 });
                 el.innerHTML = rows.join("");
@@ -2187,7 +2189,8 @@ function _wfTabAction(a) {
     let s = t(known ? known.label : type);
     // Never the URL of a webhook: it often carries a secret.
     if (a.type === "set_location" && a.to) s += `: ${a.to}`;
-    else if ((a.type === "set_category" || a.type === "graduate") && a.to) s += `: ${a.to}`;
+    else if (a.type === "graduate" && a.to) s += `: ${a.to}` + (a.engine ? ` (${a.engine})` : "");
+    else if (a.type === "set_category" && a.to) s += `: ${a.to}`;
     else if ((a.type === "add_tags" || a.type === "remove_tags") && a.tags) s += `: ${a.tags.join(", ")}`;
     return s;
 }
@@ -2731,11 +2734,11 @@ function renderTimelinePeers(snapshot, t0) {
                 ? '<span style="color:#3fb950">100%</span>'
                 : `${(p.progress * 100).toFixed(0)}%`;
             return `<tr>
-                <td class="mono" style="font-size:10px">${incoIP(p.ip)}</td>
+                <td class="mono" style="font-size:10px">${esc(incoIP(p.ip))}</td>
                 <td style="font-size:10px">${esc(p.client || "?")}</td>
                 <td>${formatBytes(p.dl_speed || 0)}/s</td>
                 <td>${prog}</td>
-                <td style="color:#3fb950;font-size:10px">${p.flags || ""}</td>
+                <td style="color:#3fb950;font-size:10px">${esc(p.flags || "")}</td>
             </tr>`;
         }).join("");
     } catch(_) {
@@ -2768,7 +2771,7 @@ function renderTimelineEvents(events, t0) {
         return `<div class="tl-ev-row${isHl ? " hl" : ""}">
             <span class="tl-ev-t">${tPlus}</span>
             <span style="min-width:14px;text-align:center;font-size:10px">${icon}</span>
-            <span class="tl-ev-txt"><strong>${ev.event.replace(/_/g," ")}</strong> <span class="d">${detail}</span></span>
+            <span class="tl-ev-txt"><strong>${esc(ev.event.replace(/_/g," "))}</strong> <span class="d">${esc(detail)}</span></span>
         </div>`;
     }).join("");
 }
@@ -3163,7 +3166,7 @@ async function saveTrackerEditor() {
     out.textContent = t("Saving...");
     try {
         const q = _trkEditAgent && _trkEditAgent !== "local" ? `?agent=${encodeURIComponent(_trkEditAgent)}` : "";
-        const res = await api(`/api/torrents/${_trkEditHash}/trackers${q}`, {
+        const res = await api(`/api/torrents/${encodeURIComponent(_trkEditHash)}/trackers${q}`, {
             method: "POST",
             body: JSON.stringify({ op: "set", tiers }),
         });
@@ -3303,8 +3306,10 @@ async function _showTagPicker(ev) {
     const hoardOnly = [..._selected.entries()].filter(([, v]) => _selMode(v) === "hoard");
     const n = _selAll ? _selCount() : hoardOnly.length;
     if (n === 0) return;
+    const seq = _selSeq;
     let known = [];
     try { known = await api("/api/tags"); } catch (e) { known = []; }
+    if (seq !== _selSeq) return;
     // The ticks show the first row's tags; over a filter there is no first row.
     const firstRow = _selAll ? null : _hoardAllTorrents.find(t => t.info_hash === _selHash(hoardOnly[0][1]));
     const cur = new Set((firstRow && firstRow.tags) || []);
@@ -3548,6 +3553,7 @@ async function fetchHoardPage(force) {
     // A Ctrl+A means the filter it was typed on. Once the filter changes, it
     // would silently mean a different set: drop it instead.
     if (_selAll && _selAll.filter !== _hoardFilterQuery()) {
+        _selSeq++;
         _selAll = null;
         _updateRowHighlights();
     }
@@ -4162,10 +4168,15 @@ const _selected = new Map();
 // selection is rows picked by hand, which live in `_selected`.
 let _selAll = null;   // { filter, view, count, exclude: Map<selKey, item> }
 
+// Moves with every change of the selection, and when a menu shows its count: a
+// Ctrl+A whose answer comes after that is dropped, the later gesture wins.
+let _selSeq = 0;
+
 function _selCount() {
     return _selAll ? Math.max(0, _selAll.count - _selAll.exclude.size) : _selected.size;
 }
 function _clearSelection() {
+    _selSeq++;
     _selAll = null;
     _selected.clear();
 }
@@ -4174,10 +4185,11 @@ function _isKeySelected(key, row) {
     return _selected.has(key);
 }
 // What every selection action sends: the rows, or the filter and its exceptions
-// with the count the operator saw (the daemon refuses a filter that grew).
+// with the count the operator saw (the daemon refuses a filter that grew). That
+// is the count without the exceptions, which the daemon leaves out of its own.
 function _selectionPayload() {
     if (_selAll) {
-        return { filter: _selAll.filter, view: _selAll.view, exclude: [..._selAll.exclude.values()], expect: _selAll.count };
+        return { filter: _selAll.filter, view: _selAll.view, exclude: [..._selAll.exclude.values()], expect: _selCount() };
     }
     return { items: [..._selected.values()].map(v => ({ hash: _selHash(v), agent: _selAgent(v), mode: _selMode(v) || "" })) };
 }
@@ -4270,7 +4282,7 @@ async function updateNodes() {
                      <td><strong>${esc(e.id)}</strong></td>
                      <td>${esc(e.role)}</td>
                      <td>${e.network === "i2p" ? "-" : (e.listen_port || "-")}</td>
-                     <td>${esc(e.network === "i2p" ? "I2P SAM · " + e.i2p_sam : (e.bind_interface || "any"))}</td>
+                     <td>${esc(e.network === "i2p" ? "I2P SAM · " + e.i2p_sam : (_ifaceName(e.bind_interface) || "any"))}</td>
                      <td>${e.network === "i2p" ? "-" : (e.enable_ipv6 ? "yes" : "no")}</td>
                      <td>${e.listening
                         ? `<span class="sev sev-green"></span><span class="sev-label">listening</span>`
@@ -4330,6 +4342,14 @@ async function showEngineForm() {
         i.placeholder = t("Linux only");
         i.title = _bindIfaceWhy();
     }
+}
+
+// What the daemon answers as the interface of an engine whose way out cannot be
+// read in the config file (NO_WAY_OUT, config.rs). Sent back as is, it leaves
+// the file alone; shown, it is said in words.
+const _NO_WAY_OUT = "unreadable/key";
+function _ifaceName(name) {
+    return name === _NO_WAY_OUT ? t("Unreadable in the config file: off the network") : name;
 }
 
 // Whether `bind_interface` can be applied on this host (`/api/network/mode`).
@@ -4625,6 +4645,10 @@ async function _pinSelected(on) {
 // Start `action` on the selection (or on `selection` when given) and wait for
 // it. Returns the finished job, or null if it never started. The progress
 // panel below follows it on the way.
+//
+// An action that asks something first takes `_selectionPayload()` BEFORE it
+// asks and hands it over here: the selection can change under an open dialog,
+// and the answer was about the one it named.
 async function _runSelection(action, params, label, selection) {
     const body = { selection: selection || _selectionPayload(), params: params || {} };
     for (;;) {
@@ -4646,8 +4670,13 @@ async function _runSelection(action, params, label, selection) {
             const ok = await hydraConfirm(t("The filter now matches {n} torrents, not {m}. Apply to all {n}?",
                 { n: fmtInt(j.count), m: fmtInt(j.expected) }));
             if (!ok) return null;
-            body.selection.expect = j.count;
-            if (_selAll && !selection) _selAll.count = j.count;
+            const sel = body.selection;
+            sel.expect = j.count;
+            // The filter's own count holds the rows taken out as well.
+            if (_selAll && _selAll.filter === sel.filter && _selAll.view === sel.view) {
+                _selAll.count = j.count + (sel.exclude || []).length;
+                _syncSelectAllButtons();
+            }
             continue;
         }
         if (!r.ok || !j || !j.job) {
@@ -5059,16 +5088,20 @@ async function _selectAllFiltered() {
     // Only the COUNT comes back: the daemon resolves the filter itself when an
     // action runs, with the function that answers this very page.
     const filter = _hoardFilterQuery();
+    const seq = ++_selSeq;
     let count = null;
     try {
         const d = await api("/api/hoard/page?" + (filter ? filter + "&" : "") + "limit=1");
         if (d && typeof d.filtered === "number") count = d.filtered;
     } catch (e) { count = null; }
+    if (seq !== _selSeq) return;
     if (count === null) {
         hydraNotify(t("Could not count the torrents this filter matches."));
         return;
     }
     if (!count || filter !== _hoardFilterQuery()) return;
+    // An open menu says how many it acts on, and that was the selection before.
+    _hideCtxMenu();
     _clearSelection();
     _selAll = { filter: filter, view: "hoard", count: count, exclude: new Map() };
     _anchorHash = null;
@@ -5119,6 +5152,7 @@ function _selectAllRace() {
     const torrents = _raceTorrents || [];
     const matched = query ? torrents.filter(t => _searchMatches(t, query)) : torrents;
     if (!matched.length) return;
+    _hideCtxMenu();
     _clearSelection();
     for (const t of matched) {
         const agent = t.agent || "local";
@@ -5195,6 +5229,7 @@ function handleRowClick(e, hash, mode) {
         return;
     }
     if (e.ctrlKey || e.metaKey) {
+        _selSeq++;
         if (_selAll) {
             // Over a Ctrl+A, a Ctrl+click takes a row out, or puts it back.
             if (_selAll.exclude.has(key)) _selAll.exclude.delete(key);
@@ -5236,6 +5271,7 @@ function _updateRowHighlights() {
 
 function _showCtxMenu(x, y) {
     const menu = document.getElementById("ctx-menu");
+    _selSeq++;
     const count = _selCount();
     // Over a filter, the rows are not in the page: offer every action and let
     // the daemon skip what does not apply to a given torrent.
@@ -5776,8 +5812,8 @@ async function _showCategoryPicker(ev, move) {
 // would break hardlinks. Resolves to the first job with the second run's
 // outcomes merged into its counts (still carrying the progress panel to note
 // on), or null when the selection could not start.
-async function _runMoveSelection(action, params, label) {
-    const j = await _runSelection(action, params, label);
+async function _runMoveSelection(action, params, label, selection) {
+    const j = await _runSelection(action, params, label, selection);
     if (!j) return null;
     const tally = Object.assign({}, j.tally || {});
     let failed = j.failed || 0;
@@ -5859,6 +5895,7 @@ async function _setLocationSelected() {
     _hideCtxMenu();
     const count = _selCount();
     if (count === 0) return;
+    const selection = _selectionPayload();
     // One torrent: start from where it is now, the usual edit being a folder
     // next to it. Several: they need not share a folder, so nothing to offer.
     let current = "";
@@ -5877,7 +5914,7 @@ async function _setLocationSelected() {
     if (location === null) return;
     const target = location.trim();
     if (!target || target === current.replace(/\/+$/, "")) return;
-    const j = await _runMoveSelection("location", { location: target, allow_breaking_hardlinks: false }, label);
+    const j = await _runMoveSelection("location", { location: target, allow_breaking_hardlinks: false }, label, selection);
     if (!j) return;
     const moving = (j.tally && j.tally.moving) || 0;
     if (moving > 0) {
@@ -6010,6 +6047,7 @@ async function _limitRateSelected() {
     _hideCtxMenu();
     const count = _selCount();
     if (count === 0) return;
+    const selection = _selectionPayload();
     // One torrent: start from its current caps. Several: they need not share
     // one, so the fields start empty, which leaves each torrent's as it is.
     let up = "", down = "";
@@ -6032,7 +6070,7 @@ async function _limitRateSelected() {
     if (v.up !== "" && Number.isFinite(Number(v.up))) params.up_kib = num(v.up);
     if (v.down !== "" && Number.isFinite(Number(v.down))) params.down_kib = num(v.down);
     if (!("up_kib" in params) && !("down_kib" in params)) return;
-    const j = await _runSelection("limits", params, label);
+    const j = await _runSelection("limits", params, label, selection);
     if (j) _bulkNote(j, "");
 }
 
@@ -6060,6 +6098,7 @@ async function _shareLimitsSelected() {
     _hideCtxMenu();
     const count = _selCount();
     if (count === 0) return;
+    const selection = _selectionPayload();
     let cur = { ratio_limit: "", seeding_time_limit: "", inactive_seeding_time_limit: "" };
     if (!_selAll && count === 1) {
         const h = _selHash([..._selected.values()][0]);
@@ -6106,7 +6145,7 @@ async function _shareLimitsSelected() {
     read(s, "seeding_time_limit", true);
     read(i, "inactive_seeding_time_limit", true);
     if (Object.keys(params).length === 0) return;
-    const j = await _runSelection("share_limits", params, label);
+    const j = await _runSelection("share_limits", params, label, selection);
     if (j) _bulkNote(j, "");
 }
 
@@ -6273,6 +6312,9 @@ async function _pauseSelected(paused) {
     _hideCtxMenu();
     const action = paused ? "stop" : "start";
     const n = _selCount();
+    const selection = _selectionPayload();
+    const explicit = !_selAll;
+    const hoard = [..._selected.values()].filter(v => _selMode(v) === "hoard").map(v => _selHash(v));
 
     // Confirm anything big enough to be hard to undo.
     if (n > BULK_CONFIRM_THRESHOLD) {
@@ -6280,9 +6322,7 @@ async function _pauseSelected(paused) {
             ? t("Stop {n} torrents?", { n: fmtInt(n) })
             : t("Start {n} torrents?", { n: fmtInt(n) }))) return;
     }
-    const explicit = !_selAll;
-    const hoard = [..._selected.values()].filter(v => _selMode(v) === "hoard").map(v => _selHash(v));
-    const j = await _runSelection(action, {}, paused ? t("Stop") : t("Start"));
+    const j = await _runSelection(action, {}, paused ? t("Stop") : t("Start"), selection);
     if (!j) return;
     // Rows repaint from what the daemon confirmed: a clean run marks the rows
     // in hand, anything else refetches rather than claim a state it may not have.
@@ -6311,6 +6351,7 @@ async function _recheckSelected() {
 async function _exportSelected(format) {
     _hideCtxMenu();
     if (!_selCount()) return;
+    const selection = _selectionPayload();
     let strip = false;
     if (format === "zip") {
         const choice = await hydraDialog(
@@ -6339,7 +6380,7 @@ async function _exportSelected(format) {
         form.appendChild(i);
     };
     field("format", format);
-    field("selection", JSON.stringify(_selectionPayload()));
+    field("selection", JSON.stringify(selection));
     if (strip) field("strip_trackers", "1");
     document.body.appendChild(form);
     form.submit();
@@ -6388,14 +6429,16 @@ function _exportLoaded(frame) {
 async function _removeSelected(deleteFiles) {
     _hideCtxMenu();
     const n = _selCount();
-    if (n > BULK_CONFIRM_THRESHOLD) {
+    const selection = _selectionPayload();
+    const hashes = new Set([..._selected.values()].map(v => _selHash(v)));
+    // Deleted files do not come back: that is asked from the first torrent on.
+    if (deleteFiles || n > BULK_CONFIRM_THRESHOLD) {
         if (!await hydraConfirm(deleteFiles
-            ? t("Remove {n} torrents and delete their files?", { n: fmtInt(n) })
+            ? tp(n, "Remove {n} torrent and delete its files?", "Remove {n} torrents and delete their files?", { n: fmtInt(n) })
             : t("Remove {n} torrents?", { n: fmtInt(n) }), undefined, t("Remove"), true)) return;
     }
-    const hashes = new Set([..._selected.values()].map(v => _selHash(v)));
     const j = await _runSelection("remove", { delete_files: !!deleteFiles },
-        deleteFiles ? t("Remove + delete files") : t("Remove torrent"));
+        deleteFiles ? t("Remove + delete files") : t("Remove torrent"), selection);
     _clearSelection();
     _updateRowHighlights();
     if (!j) return;
@@ -7350,8 +7393,7 @@ function _catModeChanged() {
 
 function hideCategoryForm() {
     document.getElementById("category-form").style.display = "none";
-    const dd = document.getElementById("fs-dropdown");
-    if (dd) dd.style.display = "none";
+    _closeFsDropdown();
     _fsBrowsedPath = null;
     _editingCategory = null;
     _editingCategoryStored = null;
@@ -7430,9 +7472,13 @@ function _renderFsDropdown(browsedPath, dirs, fragment) {
 }
 
 let _fsBlurTimer = null;
+// Bumped by every open and close: a folder listing that arrives after either
+// is out of date, and drawing it would reopen a dropdown nothing closes again.
+let _fsStamp = 0;
 
 async function _openFsDropdown() {
     if (!_fsActiveInput) return;
+    const stamp = ++_fsStamp;
     const val = _fsActiveInput.value.trim();
     const { parent, fragment } = _parseFsPath(val || "/");
     const dropdown = document.getElementById("fs-dropdown");
@@ -7447,13 +7493,17 @@ async function _openFsDropdown() {
     dropdown.style.display = "block";
     try {
         const data = await api(`/api/fs/browse?path=${encodeURIComponent(parent)}`);
+        if (stamp !== _fsStamp) return;
         _renderFsDropdown(data.path, data.dirs, fragment);
     } catch (e) {
-        dropdown.innerHTML = `<div class="fs-dir-item fs-empty" style="color:var(--accent-red)">Error: ${e.message}</div>`;
+        if (stamp !== _fsStamp) return;
+        dropdown.innerHTML = `<div class="fs-dir-item fs-empty" style="color:var(--accent-red)">Error: ${esc(e.message)}</div>`;
     }
 }
 
 function _closeFsDropdown() {
+    clearTimeout(_fsBlurTimer);
+    _fsStamp++;
     const dd = document.getElementById("fs-dropdown");
     if (dd) dd.style.display = "none";
     _fsActiveInput = null;
@@ -7461,6 +7511,7 @@ function _closeFsDropdown() {
 
 function _attachFsDropdown(inputEl) {
     inputEl.addEventListener("focus", () => {
+        clearTimeout(_fsBlurTimer);
         _fsActiveInput = inputEl;
         _fsBrowsedPath = null;
         _openFsDropdown();
@@ -7813,9 +7864,11 @@ function _renderAnnounceFigures(history) {
     // printing zeros that read as "all is well".
     if (!last || !(last.hoard_announce_concurrency > 0)) {
         for (const id of ["bm-ann-rate", "bm-ann-late", "bm-ann-conc", "bm-ann-429"]) set(id, "--", "");
-        for (const id of ["bm-ann-rate-sub", "bm-ann-late-sub", "bm-ann-conc-sub", "bm-ann-429-sub"]) set(id, t("not measured yet"));
+        for (const id of ["bm-ann-rate-sub", "bm-ann-late-sub", "bm-ann-conc-sub", "bm-ann-429-sub"]) set(id, "");
+        set("bm-ann-note", t("not measured yet"));   // one note for the whole line
         return;
     }
+    set("bm-ann-note", "");
     // The last minute, not five: right after a restart the need starts again
     // from zero while five minutes of history still hold the old rate, and the
     // card read "419/s of 8/s needed" in green.
@@ -8082,21 +8135,25 @@ document.querySelectorAll(".bm-range-btn").forEach(btn => {
 // Colours for engines beyond race (orange) and hoard (green).
 const _EXTRA_ENGINE_COLORS = ["#58a6ff", "#bc8cff", "#f778ba", "#39c5cf", "#d29922"];
 
-// Upload, download and peers for each engine beyond race and hoard, from
-// /api/benchmark/current's `engines`. The fixed cards above name race and
-// hoard; 4.3 showed nothing at all for an `[[engine]]` block.
+// A table row per engine: race and hoard are fixed rows, the others are drawn
+// here. An engine that COUNTS zero torrents is dimmed; idle is not empty.
+function _engineIsEmpty(e) { return typeof e.torrents === "number" && e.torrents === 0; }
+function _extraEngineRowsHtml(extra) {
+    return extra.map(e => `<tr class="${_engineIsEmpty(e) ? "bm-empty" : ""}" data-engine="${esc(e.id)}">` +
+        `<td class="bm-eng-name">${esc(e.id)}</td><td class="num">${formatSpeed(e.upload_rate || 0)}</td>` +
+        `<td class="num">${formatSpeed(e.download_rate || 0)}</td><td class="num">${fmtInt(e.peers || 0)}</td>` +
+        `<td class="num">${typeof e.torrents === "number" ? fmtInt(e.torrents) : "--"}</td></tr>`).join("");
+}
 function _renderExtraBenchCards(engines) {
     const box = document.getElementById("bm-extra-engines");
     if (!box) return;
-    const extra = engines.filter(e => e.id !== "race" && e.id !== "hoard");
-    box.style.display = extra.length ? "" : "none";
-    const card = (label, value) =>
-        `<div class="bm-metric-card"><span class="bm-metric-label">${esc(label)}</span><span class="bm-metric-value">${value}</span></div>`;
-    box.innerHTML = extra.map(e =>
-        card(t("Upload {id}", { id: e.id }), formatSpeed(e.upload_rate || 0)) +
-        card(t("Download {id}", { id: e.id }), formatSpeed(e.download_rate || 0)) +
-        card(t("Peers {id}", { id: e.id }), fmtInt(e.peers || 0))
-    ).join("");
+    box.innerHTML = _extraEngineRowsHtml(engines.filter(e => e.id !== "race" && e.id !== "hoard"));
+    for (const e of engines) {
+        if (e.id !== "race" && e.id !== "hoard") continue;
+        const tr = document.getElementById("bm-row-" + e.id), n = document.getElementById("bm-" + e.id + "-torrents");
+        if (tr) tr.classList.toggle("bm-empty", _engineIsEmpty(e));
+        if (n && typeof e.torrents === "number") n.textContent = fmtInt(e.torrents);
+    }
 }
 
 // The live cards of the Performance tab, from the status frame the header
@@ -8109,7 +8166,11 @@ function _renderBenchmarkLive(data) {
         set("bm-race-download", formatSpeed(data.race.total_download_rate ?? 0));
         set("bm-race-peers", fmtInt(data.race.total_peers ?? 0));
     }
-    if (data.hoard) set("bm-hoard-upload", formatSpeed(data.hoard.active_upload_rate ?? 0));
+    if (data.hoard) {
+        set("bm-hoard-upload", formatSpeed(data.hoard.active_upload_rate ?? 0));
+        set("bm-hoard-download", formatSpeed(data.hoard.active_download_rate ?? 0));
+        set("bm-hoard-peers", fmtInt(data.hoard.active_peers ?? 0));
+    }
     if (Array.isArray(data.engines)) _renderExtraBenchCards(data.engines.map(e => ({ ...e.stats, id: e.id })));
     const p = data.performance;
     if (p) {
@@ -8118,7 +8179,7 @@ function _renderBenchmarkLive(data) {
         // is read as before: shown once the sampler has measured.
         const io = p.has_iowait ?? p.measured;
         set("bm-iowait", io ? (p.iowait_pct ?? 0).toFixed(1) + "%" : "-");
-        set("bm-arc-hit", p.measured ? (p.arc_hit_rate_pct ?? 0).toFixed(3) + "%" : "-");
+        set("bm-arc-hit", p.measured ? (p.arc_hit_rate_pct ?? 0).toFixed(1) + "%" : "-");
         set("bm-arc-miss", p.measured ? (p.arc_miss_per_sec ?? 0).toFixed(1) + "/s" : "-");
         set("bm-arc-size", p.measured ? formatBytes(p.arc_size_bytes ?? 0) : "-");
         _renderReadCache(p.read_cache);
@@ -8142,7 +8203,8 @@ let _rcPrev = null;
 function _renderReadCache(rc, now = Date.now()) {
     if (!rc) return;
     const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
-    set("bm-rc-size", formatBytes(rc.bytes ?? 0) + " / " + formatBytes(rc.budget_bytes ?? 0));
+    set("bm-rc-size", formatBytes(rc.bytes ?? 0));
+    set("bm-rc-size-sub", "/ " + formatBytes(rc.budget_bytes ?? 0));
     const prev = _rcPrev;
     _rcPrev = { t: now, hits: rc.hits ?? 0, reads: rc.reads ?? 0,
                 issued: rc.prefetch_issued ?? 0, wasted: rc.prefetch_wasted ?? 0 };
@@ -8155,7 +8217,7 @@ function _renderReadCache(rc, now = Date.now()) {
     // No request in the interval: say nothing new rather than 0 % or 100 %.
     if (dh + dr > 0) set("bm-rc-hit", (dh / (dh + dr) * 100).toFixed(1) + "%");
     set("bm-rc-reads", (dr / dt).toFixed(1) + "/s");
-    if (di > 0) set("bm-rc-waste", Math.min(100, dw / di * 100).toFixed(0) + "%");
+    if (di > 0) set("bm-rc-waste", Math.min(100, dw / di * 100).toFixed(1) + "%");
 }
 
 // One point per pixel the graphs are wide: more could not be told apart, fewer
@@ -8192,9 +8254,12 @@ function _renderBenchmarkCards(cur) {
     document.getElementById("bm-race-upload").textContent   = formatSpeed(cur.race_upload_rate ?? 0);
     document.getElementById("bm-race-download").textContent = formatSpeed(cur.race_download_rate ?? 0);
     document.getElementById("bm-hoard-upload").textContent  = formatSpeed(cur.hoard_upload_rate ?? 0);
+    const hoard = (cur.engines || []).find(e => e.id === "hoard");
+    document.getElementById("bm-hoard-download").textContent = formatSpeed(hoard?.download_rate ?? 0);
+    document.getElementById("bm-hoard-peers").textContent    = fmtInt(cur.hoard_peers ?? hoard?.peers ?? 0);
     document.getElementById("bm-race-peers").textContent    = (cur.race_peers ?? 0).toFixed(0);
     document.getElementById("bm-iowait").textContent        = (cur.iowait_pct ?? 0).toFixed(1) + "%";
-    document.getElementById("bm-arc-hit").textContent       = (cur.arc_hit_rate_pct ?? 0).toFixed(3) + "%";
+    document.getElementById("bm-arc-hit").textContent       = (cur.arc_hit_rate_pct ?? 0).toFixed(1) + "%";
     document.getElementById("bm-arc-miss").textContent      = (cur.arc_miss_per_sec ?? 0).toFixed(1) + "/s";
     document.getElementById("bm-arc-size").textContent      = formatBytes(cur.arc_size_bytes ?? 0);
 }
@@ -8567,11 +8632,11 @@ function _rpHistHtml(rows) {
     if (!rows.length) return '<div class="rp2-disk" style="padding:8px 0">' + t("No drain on this volume yet.") + "</div>";
     return "<table><thead><tr><th>" + t("When") + "</th><th>" + t("Before") + "</th><th>"
         + t("After") + "</th><th>" + t("Freed") + "</th><th>" + t("Deleted") + "</th><th>"
-        + t("Graduated") + "</th><th>" + t("Stuck") + "</th></tr></thead><tbody>"
+        + t("Graduated") + "</th><th>" + t("Stuck") + "</th><th>" + t("Unfinished") + "</th></tr></thead><tbody>"
         + rows.map(d => "<tr><td>" + new Date((d.timestamp || 0) * 1000).toLocaleString() + "</td><td>"
             + (d.before_pct ?? 0) + "%</td><td>" + (d.after_pct ?? 0) + "%</td><td>"
             + formatBytes(d.freed || 0) + "</td><td>" + (d.deleted || 0) + "</td><td>"
-            + (d.graduated || 0) + "</td><td>" + (d.stuck || 0) + "</td></tr>").join("")
+            + (d.graduated || 0) + "</td><td>" + (d.stuck || 0) + "</td><td>" + (d.unfinished || 0) + "</td></tr>").join("")
         + "</tbody></table>";
 }
 // A graduation copies for minutes. Showing it only in the log means the panel
@@ -8717,13 +8782,16 @@ async function _rpVolDrain(btn, i) {
 function _rpDrainMsg(r) {
     if (!r || typeof r !== "object") return t("Nothing to do.");
     if (r.status === "no_volume") return t("That volume is gone.");
-    if (r.status === "no_drain_needed") return t("Nothing to do: below the start mark, or nothing that may leave.");
+    // Kept, and why: only sent when the volume is still over its low mark.
+    const kept = r.unfinished ? " " + t("({n} unfinished download(s) kept: the drain never removes them)", { n: r.unfinished }) : "";
+    const stuck = r.stuck ? " " + t("({n} stuck: still owes seeding time and has nowhere to go)", { n: r.stuck }) : "";
+    if (r.status === "no_drain_needed") return t("Nothing to do: below the start mark, or nothing that may leave.") + kept;
     const parts = [];
     if (r.deleted) parts.push(t("{n} deleted", { n: r.deleted }));
     if (r.graduated) parts.push(t("{n} graduated", { n: r.graduated }));
     if (!parts.length) return t("Nothing to do.");
     let s = parts.join(", ") + " &middot; " + formatBytes(r.freed_bytes || 0);
-    if (r.stuck) s += " " + t("({n} stuck: still owes seeding time and has nowhere to go)", { n: r.stuck });
+    s += stuck + kept;
     return s.replace("&middot;", "·");
 }
 function _rpToggleHist(i) {
@@ -9710,9 +9778,26 @@ function incoAnnounce(u) {
              : "http://" + incoTracker(String(u)) + "/announce";
 }
 function incoMsg(m) {
-    // Tracker errors quote the URL they failed on, passkey included.
+    // Tracker errors quote the URL they failed on, passkey included, and a DNS
+    // error names the tracker with no URL around it: any host name is masked,
+    // to the name its row shows.
     if (!_incognito || !m) return m;
-    return String(m).replace(/\b[a-z]+:\/\/\S+/gi, x => incoAnnounce(x));
+    // A tracker writes that text and nothing bounds it: whole words are taken,
+    // then looked at, so the time it takes follows the length.
+    return String(m).replace(/\b[a-z]+:\/\/\S+|[\p{L}\p{N}_.-]+/giu,
+        x => x.includes("://") ? incoAnnounce(x) : incoHostIn(x));
+}
+// The host name a word holds, up to the last label that can end one ("1.5s"
+// and "192.0.2.7" hold none), masked; what is around it stays.
+function incoHostIn(word) {
+    const labels = word.split(".");
+    let first = 0;
+    while (first < labels.length && !labels[first]) first++;
+    let last = labels.length - 1;
+    while (last > first && !/^\p{L}[\p{L}\p{N}-]/u.test(labels[last])) last--;
+    if (last <= first) return word;
+    return ".".repeat(first) + incoTracker(labels.slice(first, last + 1).join("."))
+        + labels.slice(last + 1).map(l => "." + l).join("");
 }
 function toggleIncognito() {
     _incognito = !_incognito;
@@ -9796,6 +9881,7 @@ const _SETTINGS_DESC = {
     recheck_per_disk: "Rechecks reading ONE disk at once. 0 = by the kind of disk: 1 on a hard drive (two make it seek between them for every read: measured 64 MiB/s with one, 32.7 with four), 4 on an SSD (measured on NVMe: 4 checks of 8 pieces read the most). Only Linux tells them apart: on Windows and macOS every disk counts as a hard drive, so set it by hand for an SSD there. A USB adapter can also report an SSD as a hard drive. The log says once per disk what it was taken for. 0 to 64, default 0. Applied live.",
     read_cache_mb: "Memory for the data read to serve peers, in MiB, one budget for every engine. A peer asks for 16 KiB at a time: the 128 KiB around it is read once and kept a minute for the next requests. 0 = no cache, every request read from disk. 0 to 65536, default 256. Applied live: a smaller value frees memory at once.",
     recheck_pieces: "Pieces one recheck reads at once. 0 = by the kind of disk: 4 on a hard drive, 8 on an SSD (Linux only, as above). 0 to 64, default 0. Applied live, from the next check on.",
+    verify_on_upload: "Check a piece against its hash before sending it, when it was not checked since the torrent was added or its file changed since. Each piece is read whole once. One that does not match is not sent, and the torrent goes in error until a recheck. Default on. Applied live.",
     create_torrent_folder: "Create a per-torrent subfolder for single-file torrents (like qBittorrent's subfolder option). Off = single files saved directly in the category folder; multi-file torrents always keep their own folder. Applies to newly added torrents only.",
     // session (race/hoard)
     listen_port: "TCP/UDP port this session listens on for incoming peers.",
@@ -9855,7 +9941,7 @@ const _SETTINGS_DESC = {
 const _SETTINGS_COMMON = new Set([
     // WebUI / general (mirrors qBittorrent's everyday Options)
     "daemon::api_host", "daemon::api_port", "daemon::api_key", "daemon::create_torrent_folder",
-    "daemon::recheck_torrents", "daemon::recheck_per_disk", "daemon::recheck_pieces",
+    "daemon::recheck_torrents", "daemon::recheck_per_disk", "daemon::recheck_pieces", "daemon::verify_on_upload",
     "auth::username", "auth::password_hash",
     // Connection + Speed + Queueing, per engine (race & hoard)
     "race::listen_port", "race::bind_interface", "race::enable_ipv6", "race::max_connections", "race::max_uploads_per_torrent", "race::max_uploads",
@@ -9898,7 +9984,7 @@ const _SETTINGS_DEFAULT = {
     "daemon::data_dir": "/config",
     "daemon::create_torrent_folder": false,
     "daemon::recheck_torrents": 0, "daemon::recheck_per_disk": 0, "daemon::recheck_pieces": 0,
-    "daemon::read_cache_mb": 256,
+    "daemon::read_cache_mb": 256, "daemon::verify_on_upload": true,
     "race::enable_dht": true, "race::enable_pex": true,
     "hoard::enable_dht": true, "hoard::enable_pex": true,
     "race::enable_lsd": true, "hoard::enable_lsd": false,
@@ -9947,7 +10033,7 @@ const _LIVE_ENGINE_KEY_DEFAULTS = {
 };
 // [daemon] keys applied live and created when absent (LIVE_DAEMON_KEYS in
 // api.rs): commented out in the template, so shown at their default.
-const _LIVE_DAEMON_KEY_DEFAULTS = { recheck_torrents: 0, recheck_per_disk: 0, recheck_pieces: 0, read_cache_mb: 256 };
+const _LIVE_DAEMON_KEY_DEFAULTS = { recheck_torrents: 0, recheck_per_disk: 0, recheck_pieces: 0, read_cache_mb: 256, verify_on_upload: true };
 function _withLiveEngineKeys(cfg) {
     if (_isObj(cfg.daemon)) {
         for (const [k, d] of Object.entries(_LIVE_DAEMON_KEY_DEFAULTS)) {
@@ -10049,6 +10135,7 @@ document.addEventListener("visibilitychange", () => {
 let _detectedIfaces = [];
 
 function _settingField(id, v, k) {
+    // The id holds the key, and a key can be a tracker's host: escaped as text is.
     if (Array.isArray(v)) {
         // Non-scalaire : lecture seule. Un champ texte editable reecrirait le
         // tableau en string et casserait le type au boot (cf B1 part 3).
@@ -10064,29 +10151,29 @@ function _settingField(id, v, k) {
             const lbl = nic ? `${n} \u2014 ${nic.ip}` : n;
             return `<option value="${esc(n)}"${n === cur ? " selected" : ""}>${esc(lbl)}</option>`;
         })).join("");
-        return `<select id="${id}" class="sr-input">${o}</select>`;
+        return `<select id="${esc(id)}" class="sr-input">${o}</select>`;
     }
     const opts = _SETTINGS_ENUM[k];
     if (opts) {
         const cur = String(v);
         const vals = opts.includes(cur) ? opts : [cur, ...opts];
         const o = vals.map(x => `<option value="${esc(x)}"${x === cur ? " selected" : ""}>${esc(x)}</option>`).join("");
-        return `<select id="${id}" class="sr-input">${o}</select>`;
+        return `<select id="${esc(id)}" class="sr-input">${o}</select>`;
     }
     if (k === "api_key") {
         return `<div class="sr-keygen">` +
-            `<input type="text" id="${id}" value="${esc(String(v))}" class="sr-input">` +
+            `<input type="text" id="${esc(id)}" value="${esc(String(v))}" class="sr-input">` +
             `<button type="button" class="btn-small" data-field="${esc(id)}" data-on-click="genApiKey(this.dataset.field)" title="${t("Generate random key")}">\u21bb</button>` +
             `<button type="button" class="btn-small" data-field="${esc(id)}" data-on-click="copyField(this.dataset.field, this)" title="${t("Copy")}">\u29c9</button>` +
             `</div>`;
     }
     if (typeof v === "boolean") {
-        return `<label class="toggle"><input type="checkbox" id="${id}" ${v ? "checked" : ""}><span class="toggle-track"></span></label>`;
+        return `<label class="toggle"><input type="checkbox" id="${esc(id)}" ${v ? "checked" : ""}><span class="toggle-track"></span></label>`;
     }
     if (typeof v === "number") {
-        return `<input type="number" id="${id}" value="${v}" step="any" class="sr-input sr-input-num">`;
+        return `<input type="number" id="${esc(id)}" value="${v}" step="any" class="sr-input sr-input-num">`;
     }
-    return `<input type="text" id="${id}" value="${esc(String(v))}" class="sr-input">`;
+    return `<input type="text" id="${esc(id)}" value="${esc(String(v))}" class="sr-input">`;
 }
 
 async function changePassword() {
@@ -10166,14 +10253,14 @@ function _configEngineNetworkMarkup(engines, measured, cfg, interfaces = [], sup
         const status = probe.state === "ok" && probe.exit_ip ? "" : `<span class="sr-desc">${esc(_netStateWord(probe.state || "unknown"))}</span>`;
         return `<div class="settings-row" style="flex-wrap:wrap;gap:12px">
             <div class="sr-label"><strong>${esc(e.id)} · ${esc(e.role)}</strong>
-                <div class="sr-desc">${esc(t("Active interface"))}: ${esc(e.bind_interface || t("Default interface"))}</div>
+                <div class="sr-desc">${esc(t("Active interface"))}: ${esc(_ifaceName(e.bind_interface) || t("Default interface"))}</div>
                 <div class="sr-desc">${esc(policy)}</div></div>
             <div class="sr-field" style="display:flex;flex-wrap:wrap;gap:12px;align-items:center">
                 <select id="config-net-${i}" style="width:auto;min-width:180px;max-width:100%;flex:0 1 240px" aria-label="${esc(t("Network interface"))} ${esc(e.id)}"${supported ? "" : " disabled"}>${options}</select>
                 <button class="btn-small" data-engine="${esc(e.id)}" data-index="${i}" data-on-click="saveConfigEngineNetwork(this.dataset.engine, this.dataset.index)"${supported ? "" : " disabled"}>${t("Save")}</button>
                 <span>${esc(t("Exit IP"))}: ${esc(probe.exit_ip ? incoExitIP(probe.exit_ip) : "—")}</span>${status}
             </div>
-            <div id="config-net-result-${i}" role="status" class="sr-desc" style="flex-basis:100%">${pending ? esc(t("Saved interface differs from the active one. Restart to apply.")) : ""}</div>
+            <div id="config-net-result-${i}" role="status" class="sr-desc" style="flex-basis:100%">${e.bind_interface === _NO_WAY_OUT ? esc(t("A key of this engine's block in the config file cannot be read. Correct it, then restart.")) : pending ? esc(t("Saved interface differs from the active one. Restart to apply.")) : ""}</div>
         </div>`;
     }).join("");
 }
@@ -10797,8 +10884,12 @@ async function _updateRaceBadge() {
         const prev = latest.get(d.volume);
         if (!prev || ts > (prev.timestamp || 0)) latest.set(d.volume, d);
     }
-    const jammed = [...latest.values()].filter(d => (d.stuck || 0) > 0);
-    const n = jammed.reduce((a, d) => a + (d.stuck || 0), 0);
+    // Unfinished downloads are counted apart: the drain only reports them when
+    // they hold the volume over its low mark, and nothing is misconfigured.
+    const jammed = [...latest.values()].filter(d => (d.stuck || 0) + (d.unfinished || 0) > 0);
+    const stuck = jammed.reduce((a, d) => a + (d.stuck || 0), 0);
+    const unfinished = jammed.reduce((a, d) => a + (d.unfinished || 0), 0);
+    const n = stuck + unfinished;
     let dot = el.querySelector(".tab-badge");
     if (!n) { if (dot) dot.remove(); return; }
     if (!dot) {
@@ -10809,7 +10900,7 @@ async function _updateRaceBadge() {
     dot.textContent = String(n);
     dot.className = "tab-badge red";
     dot.style.cursor = "pointer";
-    dot.title = t("{n} torrent(s) the drain can neither delete nor move: they still owe seeding time and their category has no graduate_to. Click for the drain history.", { n });
+    dot.title = [unfinished && t("{n} unfinished download(s) keep the volume over its low mark: the drain never removes them. Let them finish, remove some, or give the volume more room.", { n: unfinished }), stuck && t("{n} torrent(s) the drain can neither delete nor move: they still owe seeding time and their category has no graduate_to. Click for the drain history.", { n: stuck })].filter(Boolean).join(" ");
     // Straight to the evidence. The history carries a Stuck column already, but
     // it is folded shut by default, which is one fold too many for the thing
     // that explains why the disk is full.
@@ -11074,7 +11165,7 @@ async function updateTrackers() {
             // words the Network tab warned with when the proxy was saved.
             const err = counts.length
                 ? esc(counts.map(([c, n]) => (c === "udp_proxied" ? t(UDP_PROXIED_MSG) : c) + " x" + n).join(", "))
-                : (r.last_error ? esc(trackerErrorText(r.last_error)) : "-");
+                : (r.last_error ? esc(incoMsg(trackerErrorText(r.last_error))) : "-");
             // Read-only here on purpose: this row carries a torrent count and a
             // last-announce time, so it is rewritten on every poll. A control
             // living in it would be torn out from under the pointer mid-click.
@@ -11116,7 +11207,7 @@ async function updateTrackers() {
                 ? esc(incoTracker(r.host) + ": " + SEV[sev][1]
                     + (sevWhy.length ? " -- " + sevWhy.join("; ") : "")
                     + (counts.length ? " (" + counts.map(([c, n]) => c + " x" + n).join(", ") + ")" : ""))
-                : esc(trackerErrorText(r.last_error || ""));
+                : esc(incoMsg(trackerErrorText(r.last_error || "")));
             const errTip = counts.some(([c]) => c === "udp_proxied") ? t(UDP_PROXIED_MSG) : (incoMsg(trackerErrorText(r.last_error, true)) || "");
             return `<tr title="${rowTip}"><td><strong>${esc(incoTracker(r.host))}</strong></td><td>${r.torrents}</td><td>${status}</td><td>${passkey}</td><td>${minseed}</td><td>${ipmode}</td><td class="sr-desc" style="max-width:280px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(errTip)}">${counts.length ? `<a href="#" class="trk-err-link" data-host="${esc(r.host)}" data-on-click="showTrackerErrors(this.dataset.host);return false">${err}</a>` : err}</td><td>${mute} ${hide} <button class="btn-small" data-host="${esc(r.host)}" data-cur="${esc(cur)}" data-msh="${typeof r.min_seed_hours === "number" ? r.min_seed_hours : -1}" data-on-click="editTracker(this.dataset.host,this.dataset.cur,Number(this.dataset.msh))">Edit</button></td></tr>`;
         }).join("") || (_trackerAlert ? `<tr><td colspan="8" class="empty">${esc(t(health ? "No tracker alerts." : "Tracker health unavailable."))}</td></tr>` : "");
@@ -11966,7 +12057,7 @@ function renderPieceMap(piecesHave, piecesAvail, canvasId, infoId, cardId, piece
 // column must not widen every existing table on upgrade.
 function PEER_COLS() {
     return [
-        { id: "ip", label: "IP", sort: "ip", mobile: true, render: p => `<td title="${esc(incoIP(p.ip) + ":" + p.port)}">${esc(incoIP(p.ip))}:${p.port}</td>` },
+        { id: "ip", label: "IP", sort: "ip", mobile: true, render: p => `<td title="${esc(incoIP(p.ip) + ":" + p.port)}">${esc(incoIP(p.ip))}:${esc(p.port)}</td>` },
         { id: "client", label: "Client", sort: "client", render: p => `<td>${esc(p.client || "-")}</td>` },
         { id: "progress", label: "Progress", sort: "progress", mobile: true, render: p => `<td>${((p.progress || 0) * 100).toFixed(0)}%</td>` },
         { id: "dl", label: "Down", sort: "dl", mobile: true, render: p => `<td>${formatSpeed(peerRate(p, "dl"))}</td>` },
@@ -11999,14 +12090,14 @@ function _swarmCell(t, which) {
 
 const TABLE_COLS = {
     "hoard-table": [
-        { id: "name", label: "Name", sort: "name", mobile: true, render: t => `<td title="${esc(t.torrent_error ? (t.torrent_error_msg || 'Torrent error') : (t.tracker_error ? trackerErrorText(t.tracker_error_msg || 'Tracker error') : t.info_hash))}">${esc(incoName(t))}${t.tracker_error ? ' <span class="tracker-warn">!</span>' : ''}${t.torrent_error ? ' <span class="torrent-err-badge">ERR</span>' : ''}${(() => {
+        { id: "name", label: "Name", sort: "name", mobile: true, render: t => `<td title="${esc(t.torrent_error ? (t.torrent_error_msg || 'Torrent error') : (t.tracker_error ? incoMsg(trackerErrorText(t.tracker_error_msg || 'Tracker error')) : t.info_hash))}">${esc(incoName(t))}${t.tracker_error ? ' <span class="tracker-warn">!</span>' : ''}${t.torrent_error ? ' <span class="torrent-err-badge">ERR</span>' : ''}${(() => {
             // The reason under the name, so a torrent in error is readable
             // without hovering; a torrent error outranks a tracker one.
-            const m = t.torrent_error ? (t.torrent_error_msg || 'Torrent error') : (t.tracker_error ? trackerErrorText(t.tracker_error_msg || 'Tracker error') : '');
+            const m = t.torrent_error ? (t.torrent_error_msg || 'Torrent error') : (t.tracker_error ? incoMsg(trackerErrorText(t.tracker_error_msg || 'Tracker error')) : '');
             return m ? `<div class="name-err${t.torrent_error ? '' : ' tracker'}" title="${esc(m)}">${esc(m)}</div>` : '';
         })()}</td>` },
         { id: "total_size", label: "Size", sort: "total_size", render: t => `<td>${t.total_size ? formatBytes(t.total_size) : "-"}</td>` },
-        { id: "state", label: "State", sort: "state", mobile: true, render: t => { const d = displayState(t); return `<td><span class="state-badge ${d.cls}" title="${esc(d.title)}">${d.label}</span></td>`; } },
+        { id: "state", label: "State", sort: "state", mobile: true, render: t => { const d = displayState(t); return `<td><span class="state-badge ${d.cls}" title="${esc(d.title)}">${esc(d.label)}</span></td>`; } },
         { id: "progress", label: "Progress", sort: "progress", mobile: true, render: t => { const pct = _pctText(_barProgress(t)); return `<td><div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div><div class="progress-text">${pct}%</div></td>`; } },
         { id: "swarm_seeds", label: "Seeds", sort: "swarm_seeds", render: t => _swarmCell(t, "seeds") },
         { id: "swarm_leechers", label: "Leechers", sort: "swarm_leechers", render: t => _swarmCell(t, "leechers") },
@@ -12039,7 +12130,7 @@ const TABLE_COLS = {
     "detail-peers-table": PEER_COLS(),
     "h-detail-peers-table": PEER_COLS(),
     "race-table": [
-        { id: "name", label: "Name", sort: "name", mobile: true, render: t => `<td title="${esc(t.info_hash)}">${esc(incoName(t))}${t.tracker_error ? ' <span class="tracker-warn" title="Tracker error">!</span>' : ''}${t.injected_peers ? ` <span class="uploader-badge ${t.injection_hit ? 'injection-hit' : ''}" title="Uploader: ${t.uploader} - ${t.injected_peers} peers injected${t.injection_hit ? ' HIT' : ''}">${t.injection_hit ? '&#9889;&#10003;' : '&#9889;'}${t.injected_peers}</span>` : ''}</td>` },
+        { id: "name", label: "Name", sort: "name", mobile: true, render: t => `<td title="${esc(t.info_hash)}">${esc(incoName(t))}${t.tracker_error ? ' <span class="tracker-warn" title="Tracker error">!</span>' : ''}${t.injected_peers ? ` <span class="uploader-badge ${t.injection_hit ? 'injection-hit' : ''}" title="Uploader: ${esc(t.uploader)} - ${esc(t.injected_peers)} peers injected${t.injection_hit ? ' HIT' : ''}">${t.injection_hit ? '&#9889;&#10003;' : '&#9889;'}${esc(t.injected_peers)}</span>` : ''}</td>` },
         { id: "total_size", label: "Size", sort: "total_size", render: t => `<td>${t.total_size ? formatBytes(t.total_size) : "-"}</td>` },
         { id: "progress", label: "Progress", sort: "progress", mobile: true, render: t => { const pct = _pctText(_barProgress(t)); return `<td><div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div><div class="progress-text">${pct}%</div></td>`; } },
         { id: "swarm_seeds", label: "Seeds", sort: "swarm_seeds", render: t => _swarmCell(t, "seeds") },
@@ -12402,7 +12493,7 @@ async function checkForUpdate() {
     try {
         const d = await api("/api/update-check");
         if (d && d.enabled && d.update_available) {
-            el.innerHTML = ` <a href="${d.url || '#'}" target="_blank" rel="noopener" class="update-badge" title="${t("A newer version ({v}) is available", { v: esc(d.latest) })}">${t("update {v}", { v: esc(d.latest) })}</a>`;
+            el.innerHTML = ` <a href="${esc(d.url || '#')}" target="_blank" rel="noopener" class="update-badge" title="${t("A newer version ({v}) is available", { v: esc(d.latest) })}">${t("update {v}", { v: esc(d.latest) })}</a>`;
         } else {
             el.innerHTML = "";
         }
@@ -12676,7 +12767,7 @@ function _netSelect(id, label, value, options, hint) {
     const opts = options.slice();
     if (value && !opts.includes(value)) opts.push(value);
     let html = `<option value=""${value ? "" : " selected"}>${esc(t("Select an interface"))}</option>`;
-    for (const o of opts) html += `<option value="${esc(o)}"${o === value ? " selected" : ""}>${esc(o)}</option>`;
+    for (const o of opts) html += `<option value="${esc(o)}"${o === value ? " selected" : ""}>${esc(_ifaceName(o))}</option>`;
     return `<div class="settings-row">
         <div class="sr-label"><span class="sr-key">${esc(t(label))}</span>${hint ? `<span class="sr-desc">${esc(t(hint))}</span>` : ""}</div>
         <div class="sr-field"><select class="sr-input" id="${id}">${html}</select></div>
@@ -13154,7 +13245,7 @@ function netModeCollectExtras() {
         return {
             id: e.id,
             role: e.role,
-            bind_interface: !_bindIfaceOK() ? "" : iface ? iface.value.trim() : (e.bind_interface || ""),
+            bind_interface: !_bindIfaceOK() && e.bind_interface !== _NO_WAY_OUT ? "" : iface ? iface.value.trim() : (e.bind_interface || ""),
             listen_port: port ? Number(port.value || 0) : (e.listen_port || 0),
         };
     });
@@ -13298,7 +13389,7 @@ async function loadJobs() {
     try {
         jobs = await api("/api/jobs?limit=200");
     } catch (err) {
-        tbody.innerHTML = `<tr><td colspan="7">${t("Could not load jobs")}: ${String(err.message)}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="7">${t("Could not load jobs")}: ${esc(err.message)}</td></tr>`;
         return;
     }
     if (!Array.isArray(jobs)) jobs = [];
@@ -13620,7 +13711,7 @@ function _netPanelRowsMarkup(engines) {
         const i2p = e.network === "i2p";
         const addresses = i2p ? esc(t("No public IP (I2P)"))
             : [e.exit_ip, e.exit_ip_v6].filter(Boolean).map(ip => esc(incoExitIP(ip))).join("<br>") || esc(t("Exit address unknown"));
-        const where = e.bind_interface ? " · " + esc(e.bind_interface) : "";
+        const where = e.bind_interface ? " · " + esc(_ifaceName(e.bind_interface)) : "";
         const port = e.listen_port ? " · " + esc(t("port {port}", {port: e.listen_port})) : "";
         const state = i2p ? (e.state === "ok" ? t("I2P session active") : t("I2P session unavailable")) : _netStateWord(e.state);
         return `<div class="net-row">
@@ -14392,9 +14483,9 @@ const WF_ACTIONS = [
     // moved nothing, the opposite of what the word promised.
     { type: "set_category", label: "set category (files stay)" },
     { type: "set_location", label: "move files to a folder" },
-    // The one that moves the data to the OTHER engine and files it under a
+    // The one that moves the data to ANOTHER engine and files it under a
     // category there: "set category" only writes the label.
-    { type: "graduate", label: "move to the other engine (graduate)" },
+    { type: "graduate", label: "move to another engine (graduate)" },
     { type: "add_trackers", label: "add trackers" },
     { type: "add_tags", label: "add tags" },
     { type: "remove_tags", label: "remove tags" },
@@ -14414,6 +14505,18 @@ function _wfCategorySelect(value) {
     const opts = list.slice();
     if (value && !opts.includes(value)) opts.unshift(value);
     return `<select class="wf-a-arg">`
+        + opts.map(o => `<option value="${esc(o)}" ${o === value ? "selected" : ""}>${esc(o)}</option>`).join("")
+        + `</select>`;
+}
+
+/// The engine a graduation goes to: the one the category names, or one picked
+/// here. A saved engine this node no longer runs stays in the list, so that a
+/// save does not quietly send the torrents elsewhere.
+function _wfEngineSelect(value) {
+    const opts = ((_wfChoices && _wfChoices.engines) || []).slice();
+    if (value && !opts.includes(value)) opts.unshift(value);
+    return `<select class="wf-a-engine" aria-label="${esc(t("Engine"))}">`
+        + `<option value="" ${value ? "" : "selected"}>${esc(t("engine of the category's mode"))}</option>`
         + opts.map(o => `<option value="${esc(o)}" ${o === value ? "selected" : ""}>${esc(o)}</option>`).join("")
         + `</select>`;
 }
@@ -14440,8 +14543,9 @@ function _wfArgControl(type, value, act) {
     if (type === "set_category") return _wfCategorySelect(value);
     if (type === "graduate") {
         const allow = !!(act && act.allow_breaking_hardlinks);
-        return `<span class="wf-a-arg-wrap" style="display:flex;flex-direction:column;gap:4px;flex:1">`
+        return `<span class="wf-a-arg-wrap" style="display:flex;flex-direction:column;gap:4px;flex:1 1 170px">`
             + _wfCategorySelect(value)
+            + _wfEngineSelect((act && act.engine) || "")
             + `<label class="sr-desc"><input type="checkbox" class="wf-a-allow" ${allow ? "checked" : ""}> ${esc(t("copy hardlinked files across disks anyway (breaks the link, uses the space twice)"))}</label>`
             + `</span>`;
     }
@@ -14465,7 +14569,7 @@ function _wfActionNote(type) {
     if (type === "set_location") return t("Moves the data as Set location does, category unchanged. Hardlinked files are not copied across disks unless the box is ticked: such a torrent is reported as failed.");
     if (type === "add_trackers") return t("Never applied to a private torrent. Every tracker added learns this node's IP for the torrent.");
     if (type === "set_category") return t("Changes the label only; use \"move files to a folder\" to move the data.");
-    if (type === "graduate") return t("Moves the data to the engine of the other mode (race to hoard, or back) and files the torrent in this category, as Graduate does. A torrent whose engine is already of this category's mode, or whose graduation is refused (hardlinks, space, a folder outside the roots...), is reported as failed and takes no place: at most 20 graduations are queued per pass, and at most 200 are tried.");
+    if (type === "graduate") return t("Moves the data to another engine and files the torrent in this category, as Graduate does. Without an engine picked, it goes to the engine of the other mode (race to hoard, or back); pick one, of the category's mode, to move between two engines of the same mode. A torrent whose graduation is refused (already in that engine, hardlinks, space, a folder outside the roots...) is reported as failed and takes no place: at most 20 graduations are queued per pass, and at most 200 are tried.");
     return "";
 }
 
@@ -14517,7 +14621,10 @@ function _wfActionPayload(type, arg, extra) {
     // The checkbox is the only way to keep this: 4.3 had no control and
     // every save through the editor reset it to false.
     if (type === "set_location") return { type, to: arg, allow_breaking_hardlinks: allow };
-    if (type === "graduate") return { type, to: arg, allow_breaking_hardlinks: allow };
+    if (type === "graduate") {
+        const engine = (extra && extra.engine) || "";
+        return { type, to: arg, ...(engine ? { engine } : {}), allow_breaking_hardlinks: allow };
+    }
     if (type === "add_trackers") {
         return { type, urls: arg.split(/\s+/).map(s => s.trim()).filter(Boolean), list_url: (extra && extra.list) || "" };
     }
@@ -14546,6 +14653,7 @@ function _wfCollect() {
         return _wfActionPayload(type, arg, {
             allow: !!r.querySelector(".wf-a-allow")?.checked,
             list: (r.querySelector(".wf-a-arg2")?.value || "").trim(),
+            engine: r.querySelector(".wf-a-engine")?.value || "",
         });
     });
     return {
@@ -14816,7 +14924,7 @@ async function rssSaveFeed() {
     };
     try {
         const editing = _rssEditingFeed !== null;
-        await api(editing ? `/api/rss/feeds/${_rssEditingFeed}` : "/api/rss/feeds", {
+        await api(editing ? `/api/rss/feeds/${encodeURIComponent(_rssEditingFeed)}` : "/api/rss/feeds", {
             method: editing ? "PATCH" : "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(body),
@@ -14830,7 +14938,7 @@ async function rssSaveFeed() {
 
 async function rssRefresh(id, btn) {
     if (btn) btn.disabled = true;
-    try { await api(`/api/rss/feeds/${id}/refresh`, { method: "POST" }); }
+    try { await api(`/api/rss/feeds/${encodeURIComponent(id)}/refresh`, { method: "POST" }); }
     catch (e) { alert(e.message); }
     updateRss();
 }
@@ -14845,7 +14953,7 @@ async function rssRefreshAll() {
 async function rssDeleteFeed(id) {
     const f = ((_rssState && _rssState.feeds) || []).find(x => x.id === id);
     if (!confirm(t("Delete the feed {name} and its articles?", { name: f ? f.path : id }))) return;
-    try { await api(`/api/rss/feeds/${id}`, { method: "DELETE" }); } catch (e) { alert(e.message); }
+    try { await api(`/api/rss/feeds/${encodeURIComponent(id)}`, { method: "DELETE" }); } catch (e) { alert(e.message); }
     if (_rssOpenFeed === id) rssCloseArticles();
     updateRss();
 }
@@ -14860,7 +14968,7 @@ async function rssOpenArticles(id) {
     document.getElementById("rss-articles-title").textContent = t("Articles of {name}", { name: f.path });
     const body = document.getElementById("rss-articles");
     try {
-        _rssArticles = await api(`/api/rss/feeds/${id}/articles`);
+        _rssArticles = await api(`/api/rss/feeds/${encodeURIComponent(id)}/articles`);
     } catch (e) {
         body.innerHTML = `<tr><td colspan="5">${esc(e.message)}</td></tr>`;
         return;
@@ -14901,7 +15009,7 @@ async function rssDownload(i, btn) {
     const category = document.getElementById("rss-dl-category").value;
     if (btn) btn.disabled = true;
     try {
-        const d = await api(`/api/rss/feeds/${_rssOpenFeed}/download`, {
+        const d = await api(`/api/rss/feeds/${encodeURIComponent(_rssOpenFeed)}/download`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ guid: a.guid, category: category }),
@@ -14916,7 +15024,7 @@ async function rssDownload(i, btn) {
 async function rssMarkAllRead() {
     if (_rssOpenFeed === null) return;
     try {
-        await api(`/api/rss/feeds/${_rssOpenFeed}/read`, {
+        await api(`/api/rss/feeds/${encodeURIComponent(_rssOpenFeed)}/read`, {
             method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
         });
     } catch (e) { alert(e.message); }

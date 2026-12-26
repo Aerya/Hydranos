@@ -174,10 +174,58 @@ async fn unpaged_lists_wait_for_one_of_two_places() {
     let page = list_rows(&s.state, "hoard", "limit=10").await;
     assert_eq!(page.len(), 10);
 
+    // The qBittorrent routes that answer with the whole catalogue wait too;
+    // one category (what the *arrs ask for) does not.
+    let state = s.state.clone();
+    let mut sync = tokio::spawn(async move {
+        qbit_sync_maindata(State(state), RawQuery(None), keyed(KEY))
+            .await
+            .status()
+    });
+    let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut sync).await;
+    assert!(early.is_err(), "sync/maindata took no place");
+    let state = s.state.clone();
+    let mut info = tokio::spawn(async move {
+        qbit_torrents_info(State(state), RawQuery(None), keyed(KEY), String::new())
+            .await
+            .status()
+    });
+    let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut info).await;
+    assert!(early.is_err(), "torrents/info took no place");
+    let one = qbit_torrents_info(
+        State(s.state.clone()),
+        RawQuery(Some("category=films".into())),
+        keyed(KEY),
+        String::new(),
+    );
+    let one = tokio::time::timeout(std::time::Duration::from_secs(60), one)
+        .await
+        .expect("a category waits for nothing");
+    assert_eq!(one.status(), 200);
+
     drop(held);
+    for waiting in [sync, info] {
+        let status = tokio::time::timeout(std::time::Duration::from_secs(60), waiting)
+            .await
+            .expect("answered once a place is free")
+            .unwrap();
+        assert_eq!(status, 200);
+    }
     let rows = tokio::time::timeout(std::time::Duration::from_secs(60), third)
         .await
         .expect("answered once a place is free")
         .unwrap();
     assert_eq!(rows.len(), N);
+}
+
+/// `torrents/count` is a number: no list is built to be counted.
+#[tokio::test]
+async fn the_count_builds_no_list() {
+    let s = filled("qbit-count", "hoard");
+    let lists = || QBIT_LISTS_BUILT.with(|c| c.get());
+    let before = lists();
+    let r = qbit_torrents_count(State(s.state.clone()), RawQuery(None), keyed(KEY)).await;
+    let body = axum::body::to_bytes(r.into_body(), 64).await.unwrap();
+    assert_eq!(body, N.to_string().as_bytes());
+    assert_eq!(lists(), before, "a list was built to be counted");
 }

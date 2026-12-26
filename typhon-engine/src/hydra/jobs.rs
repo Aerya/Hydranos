@@ -116,7 +116,9 @@ pub fn free_space(path: &Path) -> Option<u64> {
     crate::platform::free_space(path)
 }
 
-/// Copy one file, leaving the source where it is.
+/// Copy one file onto a path that must not exist, leaving the source where it
+/// is: the file is created exclusively, so a file that is already there (even
+/// one that appeared a moment ago) is never opened, truncated or removed.
 ///
 /// ⚠ Deliberately a read/write loop and NOT `std::fs::copy`. On Linux that
 /// calls `copy_file_range`, which ZFS turns into block cloning -- and block
@@ -127,33 +129,18 @@ pub fn free_space(path: &Path) -> Option<u64> {
 /// next must not be deleting the only complete copy.
 ///
 /// ⭐ A copy that fails (a full disk above all) does not leave its partial
-/// file: it would sit on the destination, fill the disk a little more, and
-/// make every retry meet "a file is already there".
-pub fn copy_only(source: &Path, target: &Path) -> std::io::Result<u64> {
-    copy_to(source, target, false)
-}
-
-/// `copy_only` onto a path that must not exist: the file is created
-/// exclusively, so a file that is already there (even one that appeared a
-/// moment ago) is never opened, truncated or removed. The partial file a
-/// failure leaves is removed only because this call created it.
+/// file, removed only because this call created it: it would sit on the
+/// destination, fill the disk a little more, and make every retry meet "a file
+/// is already there".
 pub fn copy_new(source: &Path, target: &Path) -> std::io::Result<u64> {
-    copy_to(source, target, true)
-}
-
-fn copy_to(source: &Path, target: &Path, exclusive: bool) -> std::io::Result<u64> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let mut src = std::fs::File::open(source)?;
-    let mut dst = if exclusive {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(target)?
-    } else {
-        std::fs::File::create(target)?
-    };
+    let mut dst = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)?;
     match copy_loop(&mut src, &mut dst) {
         Ok(copied) => Ok(copied),
         Err(e) => {
@@ -188,63 +175,45 @@ fn copy_loop(src: &mut std::fs::File, dst: &mut std::fs::File) -> std::io::Resul
         dst.write_all(&buf[..n])?;
         copied += n as u64;
     }
+    // The date goes with the file, as `mv` does: it is what says the file is
+    // still the one whose pieces were checked. A filesystem that keeps none
+    // costs a new check, not the move.
+    if let Ok(date) = src.metadata().and_then(|m| m.modified()) {
+        let _ = dst.set_modified(date);
+    }
     dst.sync_all()?;
     Ok(copied)
 }
 
-/// Copy one file, then remove the source.
-///
-/// The source is removed only after the copy is complete and flushed: a
-/// half-copied file with its source already gone is data lost.
-pub fn copy_then_delete(source: &Path, target: &Path) -> std::io::Result<u64> {
-    let copied = copy_only(source, target)?;
-    std::fs::remove_file(source)?;
-    Ok(copied)
-}
-
-/// Run one move, breaking a hardlink only if the operator said so.
+/// `copy_new`, refused before the first byte if the target has no room for it,
+/// or if it would break a hardlink unasked.
 ///
 /// Breaking one is not data loss -- the other name keeps its bytes -- but it
 /// doubles the space those bytes take, which is why it is asked and never
 /// assumed.
-pub fn run_move_allowing(
+pub fn copy_keeping(
     source: &Path,
     target: &Path,
     allow_breaking_hardlinks: bool,
-) -> std::io::Result<Plan> {
-    let plan = plan(source, target)?;
-    match plan {
-        Plan::AlreadyThere => Ok(plan),
-        Plan::Rename => {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::rename(source, target)?;
-            Ok(plan)
+) -> std::io::Result<u64> {
+    let bytes = std::fs::metadata(source)?.len();
+    match free_space_near(target) {
+        Some(free) if free < bytes => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                format!("{bytes} bytes to move, {free} free on the target"),
+            ));
         }
-        Plan::CopyThenDelete { bytes } => {
-            // Refuse rather than fill the target disk and fail halfway, which
-            // leaves the source deleted for the files already done.
-            match free_space_near(target) {
-                Some(free) if free < bytes => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::StorageFull,
-                        format!("{bytes} bytes to move, {free} free on the target"),
-                    ));
-                }
-                _ => {}
-            }
-            if !allow_breaking_hardlinks && link_count(source) > 1 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "this file is hardlinked elsewhere: copying it across a filesystem \
-                     would break the link and double the space it takes",
-                ));
-            }
-            copy_then_delete(source, target)?;
-            Ok(plan)
-        }
+        _ => {}
     }
+    if !allow_breaking_hardlinks && link_count(source) > 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "this file is hardlinked elsewhere: copying it across a filesystem \
+             would break the link and double the space it takes",
+        ));
+    }
+    copy_new(source, target)
 }
 
 /// Free bytes where `path` would land. The target usually does not exist yet,
@@ -301,9 +270,6 @@ mod tests {
         let dst = dir.join("b");
         std::fs::write(&src, b"hello").unwrap();
         assert_eq!(plan(&src, &dst).unwrap(), Plan::Rename);
-        run_move_allowing(&src, &dst, false).unwrap();
-        assert_eq!(std::fs::read(&dst).unwrap(), b"hello");
-        assert!(!src.exists(), "the source is gone after a rename");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -324,15 +290,36 @@ mod tests {
     }
 
     #[test]
-    fn copy_only_leaves_the_source() {
+    fn a_copy_leaves_the_source() {
         let dir = std::env::temp_dir().join("hydra-jobs-test-copyonly");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let a = dir.join("a");
         let b = dir.join("sub").join("b");
         std::fs::write(&a, b"payload").unwrap();
-        assert_eq!(copy_only(&a, &b).unwrap(), 7);
+        assert_eq!(copy_new(&a, &b).unwrap(), 7);
         assert_eq!(std::fs::read(&b).unwrap(), b"payload");
         assert!(a.exists(), "a copy must not remove its source");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The date is part of what says a file is still the one that was checked:
+    /// a copy with a new date would have every piece read again.
+    #[test]
+    fn a_copy_keeps_the_date_of_its_source() {
+        let dir = std::env::temp_dir().join(format!("hydra-jobs-date-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::write(&a, b"payload").unwrap();
+        let date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&a)
+            .unwrap()
+            .set_modified(date)
+            .unwrap();
+        copy_new(&a, &b).unwrap();
+        assert_eq!(std::fs::metadata(&b).unwrap().modified().unwrap(), date);
         std::fs::remove_dir_all(&dir).ok();
     }
 

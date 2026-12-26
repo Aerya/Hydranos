@@ -858,7 +858,8 @@ async fn a_torrent_pulled_from_a_node_lands_only_where_this_node_allows() {
         })
         .unwrap();
 
-    let hash = "ab".repeat(20);
+    let meta = typhon_engine::torrent::metainfo::parse_torrent_bytes(&blob).unwrap();
+    let hash = typhon_engine::torrent::hex_encode(&meta.info_hash);
     let pull = |cat: &str| {
         format!(
             r#"{{"info_hash":"{hash}","engine":"hoard","from_engine":"hoard","category":"{cat}"}}"#

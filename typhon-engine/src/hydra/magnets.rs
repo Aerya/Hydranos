@@ -287,12 +287,12 @@ fn kick(state: &AppState, row: &crate::store::MagnetRow) -> Result<(), String> {
 pub fn drive(state: &AppState) -> usize {
     use typhon_engine::magnet::JobState;
     let rows = match state.store.lock() {
-        Ok(s) => s.magnets().unwrap_or_default(),
+        Ok(s) => s.magnets_resolving().unwrap_or_default(),
         Err(_) => return 0,
     };
     let now = crate::store::now_secs();
     let mut added = 0;
-    for mut row in rows.into_iter().filter(|r| r.state == "resolving") {
+    for mut row in rows {
         let Some(engine) = state.engines.get(&row.engine) else {
             let why = format!("no engine {}", row.engine);
             fail(state, &mut row, &why);
@@ -458,7 +458,7 @@ pub fn forget(state: &AppState, info_hash: &str) -> bool {
         .and_then(|s| s.magnet(info_hash).ok().flatten());
     if let (Some(row), Some(ih)) = (&row, crate::store::hex20(info_hash)) {
         if let Some(engine) = state.engines.get(&row.engine) {
-            engine.manager.magnet().forget(&ih);
+            engine.manager.magnet().discard(&ih);
         }
     }
     state
@@ -691,6 +691,38 @@ mod flow_tests {
 
     fn row(s: &TestState, hash: &str) -> Option<crate::store::MagnetRow> {
         s.state.store.lock().unwrap().magnet(hash).unwrap()
+    }
+
+    /// The turn that runs every two seconds reads the requests it has to
+    /// drive, not every one that ever failed; those stay listed.
+    #[test]
+    fn a_turn_does_not_read_the_requests_already_given_up() {
+        let s = st("mag-turn");
+        for i in 0..50 {
+            let failed = crate::store::MagnetRow {
+                info_hash: format!("{i:040x}"),
+                uri: format!("magnet:?xt=urn:btih:{i:040x}"),
+                name: String::new(),
+                engine: "hoard".into(),
+                category: String::new(),
+                save_path: "/tmp".into(),
+                tags: String::new(),
+                paused: false,
+                seed_mode: false,
+                options: String::new(),
+                added_at: i,
+                attempts: MAX_ATTEMPTS,
+                next_try: 0,
+                state: "failed".into(),
+                error: "no peer".into(),
+            };
+            s.state.store.lock().unwrap().put_magnet(&failed).unwrap();
+        }
+        let read = || crate::store::MAGNET_ROWS_READ.with(|c| c.get());
+        let before = read();
+        assert_eq!(drive(&s.state), 0);
+        assert_eq!(read() - before, 0, "failed requests read on every turn");
+        assert_eq!(s.state.store.lock().unwrap().magnets().unwrap().len(), 50);
     }
 
     /// Refused now, whatever can be refused now: a link that is not one, a

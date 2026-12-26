@@ -376,8 +376,16 @@ impl MaybeDualstackSocket<tokio::net::UdpSocket> {
     }
 
     pub async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        let (size, addr) = self.socket.recv_from(buf).await?;
-        Ok((size, addr.try_to_ipv4()))
+        loop {
+            match self.socket.recv_from(buf).await {
+                Ok((size, addr)) => return Ok((size, addr.try_to_ipv4())),
+                // Hydra/Typhon patch (Windows): a datagram longer than `buf` is an error
+                // there (WSAEMSGSIZE, 10040) where other systems cut it. It is one sender's
+                // datagram, already taken off the queue: drop it and keep reading.
+                Err(e) if cfg!(windows) && e.raw_os_error() == Some(10040) => continue,
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     pub async fn send_to(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {

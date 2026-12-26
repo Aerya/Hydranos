@@ -41,7 +41,8 @@ pub static MISS: AtomicU64 = AtomicU64::new(0);
 /// Requests that found their slice older than `TTL`; each is also a miss or
 /// a join.
 pub static STALE: AtomicU64 = AtomicU64::new(0);
-/// Requests that cross a slice boundary or exceed one: read alone, not kept.
+/// Requests that cross a slice boundary or exceed one, or that the slice kept
+/// does not cover (`Part`): read alone, not kept.
 pub static BYPASS: AtomicU64 = AtomicU64::new(0);
 /// Requests that waited on a read another request had started for the same
 /// slice instead of reading it again.
@@ -111,8 +112,26 @@ impl Walk {
     }
 }
 
+/// What was read of a slice. A torrent that lacks pieces has only the run of
+/// held pieces around the request read (`held_span`), so a slice may start
+/// late and end early; a request outside that is not answered from it.
+#[derive(Clone, Debug)]
+pub(super) struct Part {
+    /// Where `data` starts in the slice.
+    pub from: usize,
+    pub data: Bytes,
+}
+
+impl Part {
+    /// The bytes `at..end` of the slice, sharing its memory, if all were read.
+    pub fn cut(&self, at: usize, end: usize) -> Option<Bytes> {
+        let (from, to) = (at.checked_sub(self.from)?, end.checked_sub(self.from)?);
+        (from <= to && to <= self.data.len()).then(|| self.data.slice(from..to))
+    }
+}
+
 struct Entry {
-    data: Bytes,
+    part: Part,
     at: Instant,
     /// Read ahead and not yet asked for. Cleared by the first request that
     /// uses it; still set when the slice goes, it was read for nothing.
@@ -135,7 +154,7 @@ struct Shard {
 impl Shard {
     fn pop(&mut self, key: &Key) {
         if let Some(e) = self.lru.pop(key) {
-            self.bytes -= e.data.len() as u64;
+            self.bytes -= e.part.data.len() as u64;
             e.gone();
         }
     }
@@ -149,7 +168,7 @@ impl Shard {
                 break;
             }
             if let Some((_, e)) = self.lru.pop_lru() {
-                self.bytes -= e.data.len() as u64;
+                self.bytes -= e.part.data.len() as u64;
                 e.gone();
             }
         }
@@ -159,7 +178,7 @@ impl Shard {
 /// One read of one slice, which every request for that slice arriving while
 /// it runs waits on. A `OnceCell`: if the request running it is dropped
 /// (its peer went away), the next one waiting runs it instead.
-pub(super) type Flight = tokio::sync::OnceCell<Result<Bytes, ReadFailure>>;
+pub(super) type Flight = tokio::sync::OnceCell<Result<Part, ReadFailure>>;
 
 /// Slices of torrent data kept to answer peers' requests, within a byte
 /// budget, spread over one or more locks ("shards").
@@ -248,9 +267,10 @@ impl ReadCache {
         self.gen[key.mix() % STRIPES].load(Ordering::SeqCst)
     }
 
-    /// The slice, if held and younger than `TTL`. Counts the hit; an expired
-    /// one is dropped and counted stale.
-    pub(super) fn get(&self, key: &Key) -> Option<Bytes> {
+    /// What is held of the slice, if younger than `TTL`. An expired one is
+    /// dropped and counted stale; the hit is the caller's to count, once it
+    /// knows its bytes are in it.
+    pub(super) fn get(&self, key: &Key) -> Option<Part> {
         let mut s = self.shard(key).lock();
         let fresh = match s.lru.get_mut(key) {
             None => return None,
@@ -258,14 +278,13 @@ impl ReadCache {
                 if std::mem::take(&mut e.prefetched) {
                     PREFETCH_HIT.fetch_add(1, Ordering::Relaxed);
                 }
-                Some(e.data.clone())
+                Some(e.part.clone())
             }
             Some(_) => None,
         };
         match fresh {
             Some(d) => {
                 drop(s);
-                HIT.fetch_add(1, Ordering::Relaxed);
                 Some(d)
             }
             None => {
@@ -280,7 +299,7 @@ impl ReadCache {
     /// `keep` for a slice a request asked for: the tests' shorthand.
     #[cfg(test)]
     pub(super) fn put(&self, key: Key, data: Bytes, seen: u64) {
-        self.keep(key, data, seen, false);
+        self.keep(key, Part { from: 0, data }, seen, false);
     }
 
     /// Keep a slice read from disk, read ahead (`prefetched`) or asked for,
@@ -288,9 +307,9 @@ impl ReadCache {
     /// the shard lock, which `invalidate` takes after the write's bump: either
     /// this lands first and the write pops it, or the write came first and
     /// this read may predate it. Answers whether it was kept.
-    pub(super) fn keep(&self, key: Key, data: Bytes, seen: u64, prefetched: bool) -> bool {
+    pub(super) fn keep(&self, key: Key, part: Part, seen: u64, prefetched: bool) -> bool {
         let cap = self.shard_cap();
-        let len = data.len() as u64;
+        let len = part.data.len() as u64;
         if len > cap {
             return false;
         }
@@ -302,7 +321,7 @@ impl ReadCache {
         s.lru.put(
             key,
             Entry {
-                data,
+                part,
                 at: Instant::now(),
                 prefetched,
             },
@@ -385,7 +404,11 @@ impl ReadCache {
 
     #[cfg(test)]
     pub(super) fn holds(&self, key: &Key) -> Option<Bytes> {
-        self.shard(key).lock().lru.peek(key).map(|e| e.data.clone())
+        self.shard(key)
+            .lock()
+            .lru
+            .peek(key)
+            .map(|e| e.part.data.clone())
     }
 
     /// Whether the slice is held, read ahead and not yet used.
@@ -405,7 +428,7 @@ impl ReadCache {
             .lock()
             .lru
             .peek(key)
-            .is_some_and(|e| e.data.is_unique())
+            .is_some_and(|e| e.part.data.is_unique())
     }
 }
 
@@ -450,6 +473,27 @@ mod tests {
 
     fn slice_of(b: u8) -> Bytes {
         Bytes::from(vec![b; SLICE as usize])
+    }
+
+    fn whole(b: u8) -> Part {
+        Part {
+            from: 0,
+            data: slice_of(b),
+        }
+    }
+
+    /// A slice read in part answers for that part and nothing around it.
+    #[test]
+    fn a_part_answers_only_for_the_bytes_it_holds() {
+        let p = Part {
+            from: 100,
+            data: Bytes::from((0..50u8).collect::<Vec<_>>()),
+        };
+        assert_eq!(&p.cut(100, 150).unwrap()[..], &p.data[..]);
+        assert_eq!(&p.cut(110, 112).unwrap()[..], &[10, 11]);
+        for (at, end) in [(99, 110), (140, 151), (0, 50), (150, 160), (0, 200)] {
+            assert!(p.cut(at, end).is_none(), "{at}..{end}");
+        }
     }
 
     /// The budget is bytes, not slices, and a smaller one applies at once.
@@ -498,7 +542,7 @@ mod tests {
     #[test]
     fn a_read_ahead_slice_is_used_by_its_first_request() {
         let c = ReadCache::new(4 * SLICE, 1);
-        assert!(c.keep(key(9, 0), slice_of(1), 0, true));
+        assert!(c.keep(key(9, 0), whole(1), 0, true));
         assert!(c.holds_unused_prefetch(&key(9, 0)));
         let hits = PREFETCH_HIT.load(Ordering::Relaxed);
         assert!(c.get(&key(9, 0)).is_some());
@@ -511,7 +555,7 @@ mod tests {
     #[test]
     fn a_read_ahead_slice_pushed_out_unused_is_waste() {
         let c = ReadCache::new(4 * SLICE, 1);
-        assert!(c.keep(key(8, 0), slice_of(1), 0, true));
+        assert!(c.keep(key(8, 0), whole(1), 0, true));
         let wasted = PREFETCH_WASTED.load(Ordering::Relaxed);
         c.set_budget(0);
         assert!(PREFETCH_WASTED.load(Ordering::Relaxed) > wasted);

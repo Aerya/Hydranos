@@ -614,7 +614,8 @@ pub struct PeerStats {
     /// A queue and not a direct send, because the socket belongs to this
     /// session's task and nothing else may write to it.
     pub punch_outbox: std::sync::Mutex<Vec<std::net::SocketAddr>>,
-    /// Wakes this session when its outbox is filled.
+    /// Wakes this session when its outbox is filled, or when pieces the peer
+    /// was offered are lost or found again (`TorrentState::wake_sessions`).
     ///
     /// Needed rather than merely polite: an idle seeding session registers no
     /// timer at all, so without a wake it would drain the queue at its next
@@ -799,6 +800,10 @@ impl Drop for PeerGuard {
         // closing so no eviction picks it afterwards.
         if !self.stats.closing.swap(true, Ordering::AcqRel) {
             self.torrent.peers_connected.fetch_sub(1, Ordering::Relaxed);
+        }
+        // Nobody left to check a piece for.
+        if self.torrent.peers_connected.load(Ordering::Relaxed) == 0 {
+            super::proof::try_release_hashes(&self.torrent);
         }
         self.torrent.limiter().connection_closed();
         if self.was_interested.load(Ordering::Relaxed) {
@@ -1147,18 +1152,7 @@ pub fn tracker_error_class(
     let recent = now - added_time < REGISTRATION_WINDOW_MAX_SECS;
     let mut worst = 0u8;
     for url in listed {
-        let key = tracker_key(url);
-        let code = match book.iter().find(|s| s.key == key) {
-            Some(s) => {
-                let registering = !s.started && s.refusals > 0 && recent;
-                if s.disabled || registering {
-                    0
-                } else {
-                    s.last_class
-                }
-            }
-            None => 0,
-        };
+        let code = tracker_code(url, book, recent);
         if code == 0 {
             return "";
         }
@@ -1170,6 +1164,42 @@ pub fn tracker_error_class(
         .and_then(|i| ERROR_CLASSES.get(i))
         .copied()
         .unwrap_or("")
+}
+
+/// The code of one tracker, from what it said over each address family; 0 when
+/// it is not in error, or not known to be.
+///
+/// One family without error is enough for 0. Otherwise the LEAST actionable of
+/// the two, as between trackers: `dead` over IPv6 while IPv4 cannot be reached
+/// is a doubt, not a verdict. One case is no doubt: an IPv6 half that could not
+/// connect and has never answered is a tracker with no AAAA record or a host
+/// with no IPv6 route. It says nothing of the torrent, and counting it would
+/// leave no torrent of an IPv4-only tracker ever reading `dead`.
+fn tracker_code(url: &str, book: &[TrackerSlot], recent: bool) -> u8 {
+    use crate::tracker::http::Family;
+    let slot = |family| {
+        let key = tracker_family_key(url, family);
+        book.iter().find(|s| s.key == key)
+    };
+    let code = |s: &TrackerSlot| {
+        let registering = !s.started && s.refusals > 0 && recent;
+        if s.disabled || registering {
+            0
+        } else {
+            s.last_class
+        }
+    };
+    let never_reached =
+        |s: &TrackerSlot| s.last_ok == 0 && s.last_class == class_code("unreachable");
+    match (slot(Family::V4), slot(Family::V6)) {
+        (Some(v4), Some(v6)) if never_reached(v6) => code(v4),
+        (Some(v4), Some(v6)) => match (code(v4), code(v6)) {
+            (0, _) | (_, 0) => 0,
+            (v4, v6) => v4.max(v6),
+        },
+        (Some(only), None) | (None, Some(only)) => code(only),
+        (None, None) => 0,
+    }
 }
 
 /// One shared copy of `host`. The pool only grows, by one entry per distinct
@@ -1216,6 +1246,23 @@ struct WriteState {
     free: Option<Arc<parking_lot::Mutex<FreeLinks>>>,
 }
 
+/// The key one family of a dual-stack announce to `url` is filed under. The
+/// v4 slot keeps the URL's own key, so a single-family book is unchanged; the
+/// v6 slot is the same key with a fixed tag, a family of its own: the tracker
+/// paces, registers and throttles the two families as two peers.
+pub fn tracker_family_key(url: &str, family: crate::tracker::http::Family) -> u64 {
+    match family {
+        crate::tracker::http::Family::V4 => tracker_key(url),
+        crate::tracker::http::Family::V6 => other_family_key(tracker_key(url)),
+    }
+}
+
+/// The key of the same tracker's other family (`tracker_family_key`).
+pub fn other_family_key(key: u64) -> u64 {
+    const V6_SLOT_TAG: u64 = 0x5f36_5f36_5f36_5f36;
+    key ^ V6_SLOT_TAG
+}
+
 /// The key a tracker URL is filed under in the announce book.
 pub fn tracker_key(url: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1253,7 +1300,7 @@ struct CheckSeen {
 
 /// A tracker an edit dropped while it held our session: its URL and the
 /// `trackerid` it gave.
-pub type LeavingTracker = (String, Option<String>);
+pub type LeavingTracker = (String, crate::tracker::http::Family, Option<String>);
 
 /// What a torrent can tell the manager that holds it, without holding the
 /// manager: one `Arc` per engine, handed to each torrent when it is inserted.
@@ -1596,8 +1643,12 @@ pub struct TorrentState {
     /// Behind an `Arc` so a verification already in flight keeps the table it
     /// is reading even if another thread releases it mid-check.
     piece_hashes: Mutex<Option<Arc<Vec<[u8; 20]>>>>,
+    /// Which pieces are known to match their hash, and what their files
+    /// looked like then: the others are checked before they are sent.
+    pub proofs: super::proof::Proofs,
     /// The same, for a v2 torrent: a merkle hash per piece. Loaded and
-    /// released on the same terms.
+    /// released on the same terms. Empty when the metainfo gives no usable
+    /// table: no piece can be checked (`piece_check`).
     v2_checks: Mutex<Option<Arc<Vec<crate::torrent::merkle::PieceCheck>>>>,
 
     // Download mode
@@ -1709,6 +1760,33 @@ pub fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Unix seconds that only move at the pace of real time: what an interval is
+/// measured on. The wall clock can be set forward by a month in one go (a
+/// machine with no clock battery, then NTP); this one stays where it was and
+/// goes on from there. A clock set back is followed.
+pub fn steady_now_secs() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static LEAD: AtomicI64 = AtomicI64::new(i64::MAX);
+    let ran = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as i64;
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    steady_secs(&LEAD, wall, ran)
+}
+
+/// `steady_now_secs` on the clocks given: `wall` and `ran` (time since the
+/// process started) in milliseconds, `lead` the smallest difference between
+/// the two seen so far.
+fn steady_secs(lead: &AtomicI64, wall: i64, ran: i64) -> i64 {
+    let gap = wall - ran;
+    let least = lead.fetch_min(gap, Ordering::Relaxed).min(gap);
+    (least + ran).div_euclid(1000)
+}
+
 /// A number no copy of any torrent in this process has had.
 fn next_read_copy() -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -1740,8 +1818,12 @@ impl TorrentState {
     /// be right. Relying on the sweep alone would credit a torrent paused two
     /// minutes after a sweep with the whole five minutes -- an over-count, and
     /// an over-counted obligation is one deleted too early.
+    ///
+    /// For the same reason `now` counts only as far as real time went
+    /// (`steady_now_secs`): a clock set forward has seeded nothing.
     pub fn fold_seed_time(&self, now: i64) {
         use std::sync::atomic::Ordering;
+        let now = now.min(steady_now_secs());
         let seeding = self.status.load(Ordering::Relaxed)
             == crate::torrent::TorrentStatus::Seeding as u8
             && !self.is_paused.load(Ordering::Relaxed)
@@ -1763,6 +1845,7 @@ impl TorrentState {
     /// What the API should report: folding on a read would make a GET a write.
     pub fn seed_time_now(&self, now: i64) -> i64 {
         use std::sync::atomic::Ordering;
+        let now = now.min(steady_now_secs());
         let base = self.seed_secs.load(Ordering::Relaxed);
         let since = self.seed_since.load(Ordering::Relaxed);
         if since > 0 {
@@ -1788,7 +1871,12 @@ impl TorrentState {
     /// A tracker an edit of the tier list dropped held our session: it is
     /// owed `stopped`, which the list the announcer walks no longer reaches.
     /// False for a torrent no manager holds.
-    pub fn file_leaving(&self, url: String, tracker_id: Option<String>) -> bool {
+    pub fn file_leaving(
+        &self,
+        url: String,
+        family: crate::tracker::http::Family,
+        tracker_id: Option<String>,
+    ) -> bool {
         let Some(link) = self.live_trackers.link() else {
             return false;
         };
@@ -1796,7 +1884,7 @@ impl TorrentState {
             .lock()
             .entry(self.info_hash)
             .or_default()
-            .push((url, tracker_id));
+            .push((url, family, tracker_id));
         link.leaving_n.fetch_add(1, Ordering::Release);
         true
     }
@@ -1827,8 +1915,8 @@ impl TorrentState {
     /// With several bindings, each listener and dial passes its binding's id
     /// here, and the announce passes the first binding's. The torrent's tail
     /// wins over every binding's: a tail configured on a binding is never
-    /// presented for a torrent (it is left to what has no torrent yet, a
-    /// magnet's metadata fetch). Every binding's id starts with the client's
+    /// presented for a torrent, nor for a magnet, whose id its torrent takes
+    /// over (`MagnetJobs::take_resolved_tail`). Every binding's id starts with the client's
     /// fingerprint (`EngineConfig::resolved_bindings` gives one naming another
     /// client the engine's id), so a torrent is the same peer on every binding
     /// and to every tracker.
@@ -2352,6 +2440,17 @@ impl TorrentState {
         self.forget_write_verdicts();
     }
 
+    /// `release_piece_hashes` from the async runtime: a table being loaded or
+    /// read right now is left to whoever is at it.
+    pub fn try_release_piece_hashes(&self) {
+        if let Ok(mut slot) = self.piece_hashes.try_lock() {
+            *slot = None;
+        }
+        if let Ok(mut slot) = self.v2_checks.try_lock() {
+            *slot = None;
+        }
+    }
+
     /// Whether a whole piece -- alignment padding included, as `map_block`
     /// reads it -- is the piece the metainfo describes. None when it cannot
     /// be told: no metainfo to check against, which a caller must treat as a
@@ -2373,17 +2472,23 @@ impl TorrentState {
             };
             if slot.is_none() {
                 let bytes = self.metainfo_bytes()?;
-                match crate::torrent::metainfo::v2_piece_table(&bytes) {
-                    Ok(t) if t.len() as u32 == self.meta.num_pieces => *slot = Some(Arc::new(t)),
+                // A metainfo that gives no table never will: an empty one is
+                // kept in its place, which answers None for every piece.
+                // Looked for again, each piece would read and parse the whole
+                // metainfo, and log the same error. A metainfo the store does
+                // not have (above) is asked for again.
+                let table = match crate::torrent::metainfo::v2_piece_table(&bytes) {
+                    Ok(t) if t.len() as u32 == self.meta.num_pieces => t,
                     Ok(t) => {
                         tracing::error!(info_hash = %self.info_hash_hex(), "v2 piece table has {} entries, {} pieces expected; refusing to verify", t.len(), self.meta.num_pieces);
-                        return None;
+                        Vec::new()
                     }
                     Err(e) => {
                         tracing::error!(info_hash = %self.info_hash_hex(), "v2 piece table: {e}; refusing to verify");
-                        return None;
+                        Vec::new()
                     }
-                }
+                };
+                *slot = Some(Arc::new(table));
             }
             slot.clone()?
         };
@@ -2478,6 +2583,7 @@ impl TorrentState {
             write_state: RwLock::new(WriteState::default()),
             recheck_note: AtomicBool::new(false),
             piece_hashes: Mutex::new(None),
+            proofs: super::proof::Proofs::default(),
             v2_checks: Mutex::new(None),
             picker,
             have_tx: RwLock::new(None),
@@ -2760,6 +2866,25 @@ impl TorrentState {
         }
     }
 
+    /// The torrent holds data and its files cannot be reached now: absent as
+    /// a whole with their disk (judged as a start judges it), or a disk that
+    /// refuses to answer. Files deleted from the disk they were on do not
+    /// count: those are gone for good.
+    ///
+    /// Touches the disk (one `stat` per file): never on the async runtime.
+    pub fn files_out_of_reach(&self) -> bool {
+        let holds = self
+            .picker
+            .get()
+            .is_none_or(|p| p.lock().unwrap().num_have() > 0);
+        holds
+            && (self.files_absent.load(Ordering::Relaxed)
+                || matches!(
+                    self.assess_files(),
+                    FilesVerdict::Offline(_) | FilesVerdict::Unreadable(_)
+                ))
+    }
+
     /// Act on what `assess_files` found. Returns whether the torrent is left
     /// with no park of its own making (the files back the state).
     fn apply_files_verdict(&self, verdict: FilesVerdict) -> bool {
@@ -2925,20 +3050,42 @@ impl TorrentState {
             }
             self.apply_download_order();
         }
-        let mut cleared = 0;
+        let mut cleared = Vec::new();
         {
             let mut p = picker.lock().unwrap();
             for piece in pieces {
                 if p.has_piece(*piece) {
                     p.clear_have(*piece);
-                    cleared += 1;
+                    cleared.push(*piece);
                 }
             }
         }
-        if cleared > 0 {
+        if !cleared.is_empty() {
             self.mark_data_lost(msg);
+            self.report_lost(&cleared);
         }
-        cleared
+        cleared.len()
+    }
+
+    /// Have the connected peers told that we no longer hold `pieces` (BEP 54).
+    ///
+    /// ⚠ Called once the bitfield AND the status say so: a seed's bitfield is
+    /// read off its status, so a peer that connects before the status changes
+    /// is still offered everything, and must find the loss after what it saw.
+    pub fn report_lost(&self, pieces: &[u32]) {
+        let noted = self
+            .picker
+            .get()
+            .is_some_and(|p| p.lock().unwrap().note_lost(pieces));
+        if noted {
+            self.wake_sessions();
+        }
+    }
+
+    /// Wake every session of this torrent, to look at what changed for its
+    /// peer. An idle seeding session has no timer to do it on.
+    pub fn wake_sessions(&self) {
+        self.peers.for_each(|p| p.punch_wake.notify_one());
     }
 
     /// Pieces we counted as held are not on the disk any more, or never
@@ -3101,11 +3248,7 @@ impl TorrentState {
         self.serving_suspended.store(false, Ordering::Relaxed);
         self.set_files_absent(false);
         self.files_checked.store(2, Ordering::SeqCst);
-        let whole = self.seed_mode
-            || self
-                .picker
-                .get()
-                .is_none_or(|p| p.lock().unwrap().is_complete());
+        let whole = self.is_whole();
         let target = if whole {
             TorrentStatus::Seeding
         } else {
@@ -3127,6 +3270,18 @@ impl TorrentState {
             self.fold_seed_time(now_secs());
         }
         true
+    }
+
+    /// Whether nothing is known to be missing: no picker (added with
+    /// `seed_mode`, or loaded complete), or a complete one.
+    ///
+    /// Not `seed_mode`: that is how the torrent was added, and it stays set
+    /// when a recheck, or a piece given back, then finds pieces missing. Both
+    /// make a picker to say so, so the picker is the fact.
+    pub fn is_whole(&self) -> bool {
+        self.picker
+            .get()
+            .is_none_or(|p| p.lock().unwrap_or_else(|e| e.into_inner()).is_complete())
     }
 
     /// Every file of the torrent is on disk at its full length.
@@ -3464,7 +3619,10 @@ mod tests {
         // Raised by 16: the torrent's own peer id tail (`own_peer_tail`, 12
         // bytes and its `Once`), so each torrent presents its own id. The
         // eight bytes of fingerprint are the engine's, not stored again.
-        let bound = if cfg!(windows) { 1000 } else { 992 };
+        //
+        // Raised by 16: which pieces were checked (`proofs`), a lock and one
+        // pointer, null until a piece is. 16 MB at a million torrents.
+        let bound = if cfg!(windows) { 1016 } else { 1008 };
         assert!(state <= bound, "TorrentState grew to {state} bytes");
         let meta = size_of::<TorrentMeta>();
         assert!(meta <= 160, "TorrentMeta grew to {meta} bytes");
@@ -3583,6 +3741,43 @@ mod tests {
             None,
             "verified a piece with no blob source"
         );
+    }
+
+    /// ⭐ A v2 torrent whose piece layers are missing refuses every piece, and
+    /// finds that out once: its metainfo is not read again for each of them. A
+    /// metainfo the store did not have yet is still asked for again.
+    #[test]
+    fn a_v2_table_that_cannot_be_built_is_looked_for_once() {
+        let mut bytes =
+            b"d4:infod9:file treed5:a.bind0:d6:lengthi163840e11:pieces root32:".to_vec();
+        bytes.extend_from_slice(&[7u8; 32]);
+        bytes.extend_from_slice(b"eee12:meta versioni2e4:name5:a.bin12:piece lengthi16384eee");
+        let meta = crate::torrent::metainfo::parse_torrent_bytes(&bytes).expect("a held v2 loads");
+        assert!(meta.v2);
+        assert_eq!(meta.num_pieces, 10);
+        let st = TorrentState::new(meta, std::path::PathBuf::from("/tmp"), true);
+        let store: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (from, count) = (store.clone(), reads.clone());
+        let _ = st.blob_source.set(Arc::new(move |_: &str| {
+            count.fetch_add(1, Ordering::SeqCst);
+            from.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }));
+
+        assert!(st.piece_check(0).is_none(), "no metainfo");
+        assert!(st.piece_check(1).is_none(), "no metainfo");
+        assert_eq!(reads.swap(0, Ordering::SeqCst), 2, "asked for again");
+
+        *store.lock().unwrap() = Some(bytes);
+        for piece in 0..10 {
+            assert!(st.piece_check(piece).is_none(), "piece {piece} was checked");
+            assert_ne!(st.verify_piece(piece, &[0u8; 16384]), Some(true));
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "read once for all pieces");
+        // Released with the other tables, and looked for again after that.
+        st.release_piece_hashes();
+        assert!(st.piece_check(0).is_none());
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
     }
 
     /// A seeder holds no hashes until something asks to verify, and then it
@@ -3788,6 +3983,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// The wall clock is set forward by a month (no battery behind it, then
+    /// NTP): the month was not seeded, and is not credited.
+    #[test]
+    fn a_clock_set_forward_is_not_seeding_time() {
+        let st = seeded_under(scratch("seed-clock"));
+        st.status
+            .store(TorrentStatus::Seeding as u8, Ordering::Relaxed);
+        st.is_paused.store(false, Ordering::Relaxed);
+        let now = now_secs();
+        let later = now + 30 * 86_400;
+        st.fold_seed_time(now);
+        assert!(st.seed_time_now(later) < 60, "the interval still open");
+        st.fold_seed_time(later);
+        assert!(
+            st.seed_secs.load(Ordering::Relaxed) < 60,
+            "the interval closed: {} s",
+            st.seed_secs.load(Ordering::Relaxed)
+        );
+    }
+
+    /// The clock intervals are measured on: real time, whatever the wall clock
+    /// is set to, forward, back, and forward again.
+    #[test]
+    fn the_steady_clock_never_runs_ahead_of_real_time() {
+        let lead = AtomicI64::new(i64::MAX);
+        let at = |wall, ran| steady_secs(&lead, wall, ran);
+        const DAY: i64 = 86_400_000;
+        assert_eq!(at(1_000_000, 0), 1_000);
+        assert_eq!(at(1_010_000, 10_000), 1_010, "ten seconds");
+        assert_eq!(at(1_020_000 + 30 * DAY, 20_000), 1_020, "set forward");
+        assert_eq!(at(1_030_000, 30_000), 1_030, "and corrected");
+        assert_eq!(at(1_040_000 - DAY, 40_000), 1_040 - 86_400, "set back");
+        assert_eq!(at(1_050_000, 50_000), 1_050 - 86_400, "and forward");
+    }
+
+    /// Time that did pass is credited in full.
+    #[test]
+    fn seeding_time_that_passed_is_credited() {
+        let st = seeded_under(scratch("seed-clock-real"));
+        st.status
+            .store(TorrentStatus::Seeding as u8, Ordering::Relaxed);
+        st.is_paused.store(false, Ordering::Relaxed);
+        st.fold_seed_time(1_000);
+        st.fold_seed_time(1_300);
+        assert_eq!(st.seed_secs.load(Ordering::Relaxed), 300);
+        assert_eq!(st.seed_time_now(1_400), 400);
     }
 
     /// A file on disk that is shorter than the saved state claims still takes
@@ -4475,6 +4718,56 @@ mod announce_session_tests {
     /// The class of a torrent added 30 days ago, long past any registration.
     fn class_of(listed: &[&str], book: &[TrackerSlot]) -> &'static str {
         class_aged(listed, book, 30 * 86400)
+    }
+
+    #[test]
+    fn a_tracker_one_family_answers_is_not_in_error() {
+        use crate::tracker::http::Family;
+        let v6_unreachable = TrackerSlot {
+            key: tracker_family_key(A, Family::V6),
+            last_class: class_code("unreachable"),
+            ..Default::default()
+        };
+        assert_eq!(class_of(&[A], &[said(A, ""), v6_unreachable.clone()]), "");
+        let v4_unreachable = TrackerSlot {
+            key: tracker_family_key(A, Family::V4),
+            last_class: class_code("unreachable"),
+            ..Default::default()
+        };
+        assert_eq!(
+            class_of(&[A], &[v4_unreachable, v6_unreachable]),
+            "unreachable",
+            "both families in error is an error"
+        );
+        assert_eq!(tracker_family_key(A, Family::V4), tracker_key(A));
+        assert_ne!(tracker_family_key(A, Family::V6), tracker_key(A));
+    }
+
+    /// A rule can delete files on `dead`: one family saying it is not enough
+    /// while the other is in another error. Only an IPv6 half that never
+    /// connected is left out, as on any IPv4-only tracker.
+    #[test]
+    fn one_family_saying_dead_is_not_enough() {
+        use crate::tracker::http::Family;
+        let over = |family, class: &str, last_ok: i64| TrackerSlot {
+            key: tracker_family_key(A, family),
+            last_class: class_code(class),
+            last_ok,
+            ..Default::default()
+        };
+        for (v4, v6, v6_last_ok, expected) in [
+            ("unreachable", "dead", 0, "unreachable"),
+            ("throttled", "dead", 0, "throttled"),
+            ("dead", "throttled", 0, "throttled"),
+            ("dead", "dead", 0, "dead"),
+            ("dead", "unreachable", 0, "dead"),
+            ("dead", "unreachable", 1, "unreachable"),
+            ("", "dead", 0, ""),
+            ("dead", "", 1, ""),
+        ] {
+            let book = [over(Family::V4, v4, 0), over(Family::V6, v6, v6_last_ok)];
+            assert_eq!(class_of(&[A], &book), expected, "v4 {v4:?}, v6 {v6:?}");
+        }
     }
 
     /// The slot is one per tracker per torrent, a node holds a million

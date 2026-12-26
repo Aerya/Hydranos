@@ -94,6 +94,11 @@ pub struct ResumeData {
     /// Kept so the id survives a restart and an engine move.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub peer_id_tail: String,
+    /// The pieces known to match their hash, and the size and date of their
+    /// files then (`Proofs::save`). '' = none. The others are checked before
+    /// they are sent.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proofs: String,
 }
 
 fn is_zero(v: &u64) -> bool {

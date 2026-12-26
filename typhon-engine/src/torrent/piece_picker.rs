@@ -175,6 +175,8 @@ pub struct PieceMem {
     /// Bytes `reserved + writing` may reach before no piece is started. 0 =
     /// no limit.
     budget: AtomicU64,
+    /// What each source (see `peer::memory_source`) has reserved of it.
+    by_source: std::sync::Mutex<HashMap<std::net::IpAddr, u64>>,
     /// Woken when a write returns: sessions held back by the budget try again
     /// at once instead of at their next choke tick.
     freed: tokio::sync::Notify,
@@ -230,6 +232,64 @@ impl PieceMem {
                     .then_some(reserved + size)
             })
             .is_ok()
+    }
+
+    /// Share of the budget a source may hold whatever the others do, and the
+    /// share only sources below it may use: a quarter.
+    ///
+    /// A source past its quarter goes on starting pieces as long as a quarter
+    /// of the budget stays free. A download with a single seeder, over however
+    /// many connections, so runs on three quarters of the budget, while a
+    /// source that reserves pieces and does not send them leaves the others
+    /// room to work.
+    fn source_admits(&self, held: u64, size: u64) -> bool {
+        let budget = self.budget();
+        let share = budget / 4;
+        budget == 0
+            || held == 0
+            || held + size <= share
+            || self.committed() + size <= budget - share
+    }
+
+    /// `admits`, for a piece asked of `source`.
+    pub fn admits_from(&self, size: u64, source: Option<std::net::IpAddr>) -> bool {
+        self.admits(size)
+            && source.is_none_or(|ip| {
+                let by_source = self.by_source.lock().unwrap_or_else(|e| e.into_inner());
+                self.source_admits(by_source.get(&ip).copied().unwrap_or(0), size)
+            })
+    }
+
+    /// `admits_from` and the reservation in one step, charged to `source`.
+    fn try_reserve_from(&self, size: u64, source: Option<std::net::IpAddr>) -> bool {
+        let Some(ip) = source else {
+            return self.try_reserve(size);
+        };
+        let mut by_source = self.by_source.lock().unwrap_or_else(|e| e.into_inner());
+        let held = by_source.get(&ip).copied().unwrap_or(0);
+        if !self.source_admits(held, size) || !self.try_reserve(size) {
+            return false;
+        }
+        by_source.insert(ip, held + size);
+        true
+    }
+
+    fn charge(&self, source: Option<std::net::IpAddr>, size: u64) {
+        if let Some(ip) = source {
+            let mut by_source = self.by_source.lock().unwrap_or_else(|e| e.into_inner());
+            *by_source.entry(ip).or_insert(0) += size;
+        }
+    }
+
+    fn uncharge(&self, source: Option<std::net::IpAddr>, size: u64) {
+        let Some(ip) = source else { return };
+        let mut by_source = self.by_source.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(held) = by_source.get_mut(&ip) {
+            *held = held.saturating_sub(size);
+            if *held == 0 {
+                by_source.remove(&ip);
+            }
+        }
     }
 
     /// Count `len` bytes as being written until the hold is dropped.
@@ -367,6 +427,31 @@ const MAX_BAN_ADDRS: usize = 4096;
 /// How long a ban, or a strike, is held against an address.
 const BAN_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
+/// Whom a strike or a ban on `ip` is held against: an IPv4 address (however it
+/// is spelled), or the IPv6 /64 one host moves about in freely. A local
+/// address is one host by itself; so is each I2P destination, which is given
+/// an address of that range.
+fn charged_source(ip: std::net::IpAddr) -> std::net::IpAddr {
+    let std::net::IpAddr::V6(v6) = ip.to_canonical() else {
+        return ip.to_canonical();
+    };
+    let s = v6.segments();
+    if v6.is_loopback() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 {
+        return v6.into();
+    }
+    std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0).into()
+}
+
+/// The pieces lost since they were offered, each with the number of its loss:
+/// a session remembers the last number it has seen and asks for what came
+/// after. Bounded by the torrent's pieces: one entry each, gone once the piece
+/// is held again.
+#[derive(Default)]
+struct LostPieces {
+    seq: u64,
+    at: HashMap<u32, u64>,
+}
+
 /// Rarest-first piece picker for download mode.
 pub struct PiecePicker {
     num_pieces: u32,
@@ -389,7 +474,7 @@ pub struct PiecePicker {
     /// The torrent's download order, when it is not the default. Boxed so the
     /// default costs one null pointer, and checked once per pick.
     order: Option<Box<PickOrder>>,
-    /// Addresses cut off for sending pieces that failed their hash, with when.
+    /// Sources (`charged_source`) cut off for sending pieces that failed their hash, with when.
     /// Kept after the torrent completes (a recheck can reopen the download),
     /// bounded by `MAX_BAN_ADDRS` and forgotten after `BAN_TTL`.
     banned: HashMap<std::net::IpAddr, std::time::Instant>,
@@ -409,6 +494,9 @@ pub struct PiecePicker {
     sessions: HashMap<Owner, Option<std::net::IpAddr>>,
     /// Sessions proven to have sent a bad block. They end themselves.
     convicted: std::collections::HashSet<Owner>,
+    /// Pieces we told peers we hold and no longer do, until they are held again
+    /// (BEP 54, see `note_lost`). `None`, one pointer, until a first loss.
+    lost: Option<Box<LostPieces>>,
     /// Bumped by every change that can alter what `pick_piece` answers for a
     /// given peer: pieces held, in flight or on parole, and the download
     /// order. Not by availability, which only orders the candidates. A
@@ -460,7 +548,9 @@ struct PendingPiece {
     /// Everyone fetching it. Usually one; several in endgame, where the same
     /// piece is asked of several peers on purpose. The piece and its blocks go
     /// when the last of them lets go.
-    owners: Vec<Owner>,
+    owners: Vec<Fetcher>,
+    /// Times it was taken from a fetcher that crawled, on parole.
+    takeovers: u32,
     /// Who delivered its blocks. One name means a failed hash is that peer's
     /// doing; several (endgame) leave it open which of them sent the bad
     /// bytes, so the piece goes on parole (see `put_on_parole`).
@@ -468,6 +558,8 @@ struct PendingPiece {
     /// Who sent each block, by slot; `None` for a block nobody here sent (a
     /// webseed's) or not yet in. What a failed piece is remembered by.
     block_src: Vec<Option<Owner>>,
+    /// The source its size is charged to in `PieceMem`: who it was started for.
+    charged: Option<std::net::IpAddr>,
     /// When it was started, or last given a block, or last changed hands.
     last_progress: std::time::Instant,
 }
@@ -479,7 +571,70 @@ struct PendingPiece {
 /// went on starting it again as soon as it was freed.
 pub const PAROLE_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long a fetcher may take to show its rate on a piece, and the average
+/// rate, bytes per second of that piece, below which it is crawling: it then
+/// no longer keeps the piece from others. It is not made to stop. Counted from
+/// the start of the piece, so what was still queued before it counts too.
+const CRAWL_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
+const CRAWL_RATE: u64 = 4096;
+
+/// One of those fetching a piece.
+struct Fetcher {
+    owner: Owner,
+    since: std::time::Instant,
+    /// Bytes of the piece it has delivered.
+    bytes: u64,
+}
+
+impl Fetcher {
+    fn new(owner: Owner) -> Self {
+        Self {
+            owner,
+            since: std::time::Instant::now(),
+            bytes: 0,
+        }
+    }
+
+    fn crawls(&self, now: std::time::Instant, grace: std::time::Duration) -> bool {
+        let held = now.saturating_duration_since(self.since);
+        held >= grace && self.bytes < held.as_secs() * CRAWL_RATE
+    }
+}
+
 impl PendingPiece {
+    fn has_owner(&self, owner: Owner) -> bool {
+        self.owners.iter().any(|f| f.owner == owner)
+    }
+
+    /// Are as many fetching it as may? Those that crawl do not count.
+    fn is_crowded(&self, now: std::time::Instant) -> bool {
+        self.owners.len() >= MAX_PIECE_OWNERS
+            && self
+                .owners
+                .iter()
+                .filter(|f| !f.crawls(now, CRAWL_GRACE))
+                .count()
+                >= MAX_PIECE_OWNERS
+    }
+
+    /// On parole: does its one fetcher crawl? The time it is given doubles each
+    /// time the piece has changed hands for that, so that where every peer is
+    /// slow one of them still gets to finish it.
+    fn crawled_on_parole(&self) -> bool {
+        let grace = CRAWL_GRACE * (1u32 << self.takeovers.min(10));
+        let now = std::time::Instant::now();
+        self.owners.iter().all(|f| f.crawls(now, grace))
+    }
+
+    /// Forget the blocks received, and who sent them. Returns the bytes freed.
+    fn discard_blocks(&mut self) -> u64 {
+        self.blocks.fill(None);
+        self.block_src.fill(None);
+        self.sources.clear();
+        self.received = 0;
+        std::mem::take(&mut self.bytes)
+    }
+
     /// Has nothing been delivered, and nothing happened, for `PAROLE_IDLE`?
     fn idle(&self) -> bool {
         self.received == 0 && self.last_progress.elapsed() >= PAROLE_IDLE
@@ -506,6 +661,9 @@ impl Drop for PiecePicker {
         if let Some(m) = &self.mem {
             m.add(-(self.pending.len() as i64), -(self.held_bytes as i64));
             m.reserve(-(self.reserved_bytes as i64));
+            for p in self.pending.values() {
+                m.uncharge(p.charged, p.piece_size as u64);
+            }
         }
     }
 }
@@ -529,6 +687,7 @@ impl PiecePicker {
             failed: HashMap::new(),
             sessions: HashMap::new(),
             convicted: std::collections::HashSet::new(),
+            lost: None,
             epoch: 0,
             #[cfg(test)]
             scans: AtomicU64::new(0),
@@ -552,6 +711,12 @@ impl PiecePicker {
         if let Some(old) = self.mem.take() {
             old.add(-n, -b);
             old.reserve(-r);
+            for p in self.pending.values() {
+                old.uncharge(p.charged, p.piece_size as u64);
+            }
+        }
+        for p in self.pending.values() {
+            mem.charge(p.charged, p.piece_size as u64);
         }
         mem.add(n, b);
         mem.reserve(r);
@@ -567,7 +732,14 @@ impl PiecePicker {
     /// May a new piece of `size` bytes be started under the engine's budget?
     /// Always for a picker outside an engine.
     pub fn may_start(&self, size: u32) -> bool {
-        self.mem.as_ref().is_none_or(|m| m.admits(size as u64))
+        self.may_start_from(size, None)
+    }
+
+    /// `may_start`, for a piece asked of a peer at `source`.
+    pub fn may_start_from(&self, size: u32, source: Option<std::net::IpAddr>) -> bool {
+        self.mem
+            .as_ref()
+            .is_none_or(|m| m.admits_from(size as u64, source))
     }
 
     /// Pieces in flight and the block bytes they hold, for this torrent.
@@ -590,6 +762,7 @@ impl PiecePicker {
         self.reserved_bytes = self.reserved_bytes.saturating_sub(p.piece_size as u64);
         if let Some(m) = &self.mem {
             m.reserve(-(p.piece_size as i64));
+            m.uncharge(p.charged, p.piece_size as u64);
         }
         Some(p)
     }
@@ -616,8 +789,9 @@ impl PiecePicker {
         self.have_count = 0;
     }
 
-    /// Mark a piece as completed.
-    pub fn set_have(&mut self, index: u32) {
+    /// Mark a piece as completed. True when it was on the list of lost pieces
+    /// (`note_lost`): peers told it was gone are owed a Have.
+    pub fn set_have(&mut self, index: u32) -> bool {
         self.epoch += 1;
         if (index as usize) < self.have.len() {
             if !self.have[index as usize] {
@@ -627,6 +801,51 @@ impl PiecePicker {
             self.drop_pending(index);
             self.writing.remove(&index);
         }
+        self.lost
+            .as_mut()
+            .is_some_and(|l| l.at.remove(&index).is_some())
+    }
+
+    /// Put `pieces` on the list of lost ones: peers may have been told we hold
+    /// them. One held again meanwhile is left out. Returns whether any went on.
+    pub fn note_lost(&mut self, pieces: &[u32]) -> bool {
+        let gone: Vec<u32> = pieces
+            .iter()
+            .copied()
+            .filter(|&i| i < self.num_pieces && !self.has_piece(i))
+            .collect();
+        if gone.is_empty() {
+            return false;
+        }
+        let lost = self.lost.get_or_insert_with(Box::default);
+        lost.seq += 1;
+        lost.at.extend(gone.into_iter().map(|i| (i, lost.seq)));
+        true
+    }
+
+    /// The number of the last loss: what a session about to say what we hold
+    /// remembers, to hear only of later ones.
+    pub fn lost_seq(&self) -> u64 {
+        self.lost.as_ref().map_or(0, |l| l.seq)
+    }
+
+    /// The pieces lost after loss `seen` and still not held, in index order.
+    pub fn lost_since(&self, seen: u64) -> Vec<u32> {
+        let Some(l) = self.lost.as_ref().filter(|l| l.seq > seen) else {
+            return Vec::new();
+        };
+        let mut out: Vec<u32> =
+            l.at.iter()
+                .filter(|(_, &seq)| seq > seen)
+                .map(|(&i, _)| i)
+                .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Which pieces are held, one flag each.
+    pub fn held(&self) -> Vec<bool> {
+        self.have.clone()
     }
 
     /// Stop counting a piece as held: its bytes are not known to be on disk.
@@ -659,6 +878,13 @@ impl PiecePicker {
         }
     }
 
+    /// A peer no longer has this piece (BEP 54).
+    pub fn remove_have(&mut self, piece: u32) {
+        if let Some(n) = self.availability.get_mut(piece as usize) {
+            *n = n.saturating_sub(1);
+        }
+    }
+
     /// Remove peer's contribution to availability.
     pub fn remove_bitfield(&mut self, bitfield: &[u8]) {
         for piece in 0..self.num_pieces {
@@ -680,13 +906,13 @@ impl PiecePicker {
     /// Is this piece in flight and not free for `owner` to take? The free
     /// pass only: sharing a piece in flight is the endgame pass's
     /// (`pick_shared`). A piece on parole has a single fetcher -- unless that
-    /// one has delivered nothing for `PAROLE_IDLE`: it is then free to take
-    /// over, by anyone but that same fetcher.
+    /// one has delivered nothing for `PAROLE_IDLE`, or crawls: it is then free
+    /// to take over, by anyone but that same fetcher.
     fn held_back_from_pick(&self, piece: u32, owner: Option<Owner>) -> bool {
         match self.pending.get(&piece) {
             None => self.writing.contains(&piece),
             Some(p) if self.parole.contains(&piece) => {
-                !p.idle() || owner.is_some_and(|o| p.owners.contains(&o))
+                !(p.idle() || p.crawled_on_parole()) || owner.is_some_and(|o| p.has_owner(o))
             }
             Some(_) => true,
         }
@@ -713,7 +939,7 @@ impl PiecePicker {
     /// even asked: stragglers must not be able to hold the end of a download.
     ///
     /// The endgame prefers the piece with the fewest owners and stops at
-    /// `MAX_PIECE_OWNERS`; a piece `owner` already holds, and a piece on
+    /// `MAX_PIECE_OWNERS`, not counting owners that crawl; a piece `owner` already holds, and a piece on
     /// parole, are never handed out (an idle one is taken over by the free
     /// pass, see `held_back_from_pick`).
     pub fn pick_piece_for(&self, peer_has: &[u8], owner: Option<Owner>) -> Option<u32> {
@@ -744,7 +970,7 @@ impl PiecePicker {
     /// memory budget) to leave out reservations on pieces held anyway. Paid
     /// only after `pick_free` found nothing for the peer, never on the hot
     /// path of a download with plenty to fetch.
-    fn has_free_piece(&self) -> bool {
+    pub fn has_free_piece(&self) -> bool {
         let lacking = (self.num_pieces - self.have_count) as usize;
         if lacking > self.pending.len() + self.writing.len() {
             return true;
@@ -840,12 +1066,13 @@ impl PiecePicker {
         let mut best: Option<(i32, usize, u32, u32)> = None;
         let mut best_count = 0u32;
         let mut rng = rand::thread_rng();
+        let now = std::time::Instant::now();
 
         for (&piece, pp) in &self.pending {
             if self.have[piece as usize]
-                || pp.owners.len() >= MAX_PIECE_OWNERS
+                || pp.is_crowded(now)
                 || self.parole.contains(&piece)
-                || owner.is_some_and(|o| pp.owners.contains(&o))
+                || owner.is_some_and(|o| pp.has_owner(o))
                 || !peer_has_piece(peer_has, piece)
             {
                 continue;
@@ -900,7 +1127,7 @@ impl PiecePicker {
         self.epoch += 1;
         let last = match self.pending.get_mut(&piece) {
             Some(p) => {
-                p.owners.retain(|&o| o != owner);
+                p.owners.retain(|f| f.owner != owner);
                 p.owners.is_empty()
             }
             None => false,
@@ -961,7 +1188,7 @@ impl PiecePicker {
         block_size: u32,
         owner: Owner,
     ) -> Vec<(u32, u32, u32)> {
-        self.start_piece_impl(piece, piece_size, block_size, owner, false)
+        self.start_piece_impl(piece, piece_size, block_size, owner, None, false)
             .unwrap_or_default()
     }
 
@@ -975,7 +1202,20 @@ impl PiecePicker {
         block_size: u32,
         owner: Owner,
     ) -> Option<Vec<(u32, u32, u32)>> {
-        self.start_piece_impl(piece, piece_size, block_size, owner, true)
+        self.start_piece_from(piece, piece_size, block_size, owner, None)
+    }
+
+    /// `start_piece_within_budget`, for a piece asked of a peer at `source`,
+    /// which also has to leave the other sources their share of the budget.
+    pub fn start_piece_from(
+        &mut self,
+        piece: u32,
+        piece_size: u32,
+        block_size: u32,
+        owner: Owner,
+        source: Option<std::net::IpAddr>,
+    ) -> Option<Vec<(u32, u32, u32)>> {
+        self.start_piece_impl(piece, piece_size, block_size, owner, source, true)
     }
 
     fn start_piece_impl(
@@ -984,25 +1224,33 @@ impl PiecePicker {
         piece_size: u32,
         block_size: u32,
         owner: Owner,
+        source: Option<std::net::IpAddr>,
         gated: bool,
     ) -> Option<Vec<(u32, u32, u32)>> {
         if let Some(p) = self.pending.get_mut(&piece) {
-            if !p.owners.contains(&owner) {
+            let mut freed = 0;
+            if !p.has_owner(owner) {
                 // A piece on parole has one fetcher: a second would make a
                 // bad hash unattributable again.
                 if self.parole.contains(&piece) {
                     if !p.idle() {
-                        return Some(Vec::new());
+                        if !p.crawled_on_parole() {
+                            return Some(Vec::new());
+                        }
+                        p.takeovers += 1;
                     }
-                    // The one fetcher has delivered nothing: the piece changes
-                    // hands whole, so it still has one.
+                    // The piece changes hands whole, without what the last
+                    // fetcher sent of it: it still has one, and one sender.
+                    freed = p.discard_blocks();
                     p.owners.clear();
                     p.last_progress = std::time::Instant::now();
                     self.epoch += 1;
                 }
-                p.owners.push(owner);
+                p.owners.push(Fetcher::new(owner));
             }
-            return Some(p.missing(piece));
+            let requests = p.missing(piece);
+            self.account(0, -(freed as i64));
+            return Some(requests);
         }
         if block_size == 0 {
             return Some(Vec::new());
@@ -1010,7 +1258,7 @@ impl PiecePicker {
         let mut reserved = false;
         if gated {
             if let Some(m) = &self.mem {
-                if !m.try_reserve(piece_size as u64) {
+                if !m.try_reserve_from(piece_size as u64, source) {
                     return None;
                 }
                 reserved = true;
@@ -1023,9 +1271,11 @@ impl PiecePicker {
             bytes: 0,
             block_size,
             piece_size,
-            owners: vec![owner],
+            owners: vec![Fetcher::new(owner)],
+            takeovers: 0,
             sources: Vec::new(),
             block_src: vec![None; num_blocks],
+            charged: source,
             last_progress: std::time::Instant::now(),
         };
         let requests = p.missing(piece);
@@ -1035,6 +1285,7 @@ impl PiecePicker {
         self.reserved_bytes += piece_size as u64;
         if let Some(m) = self.mem.as_ref().filter(|_| !reserved) {
             m.reserve(piece_size as i64);
+            m.charge(source, piece_size as u64);
         }
         Some(requests)
     }
@@ -1060,6 +1311,9 @@ impl PiecePicker {
         let b = self.store_block(piece, offset, data);
         if matches!(b, Block::Stored | Block::Complete) {
             if let Some(p) = self.pending.get_mut(&piece) {
+                if let Some(f) = p.owners.iter_mut().find(|f| f.owner == from) {
+                    f.bytes += data.len() as u64;
+                }
                 if !p.sources.contains(&from) {
                     p.sources.push(from);
                 }
@@ -1281,10 +1535,16 @@ impl PiecePicker {
         self.convicted.remove(&owner);
     }
 
-    /// Is any piece on parole? Such a piece comes free again with the clock
-    /// (`PAROLE_IDLE`), which moves no `epoch`.
-    pub fn has_parole(&self) -> bool {
-        !self.parole.is_empty()
+    /// Has a piece on parole that this peer holds come free for `owner` to take
+    /// over? It does so with the clock (`PAROLE_IDLE`, a fetcher that crawls),
+    /// which moves no `epoch`.
+    /// Walks the pieces on parole, not the torrent.
+    pub fn parole_takeover_for(&self, peer_has: &[u8], owner: Owner) -> bool {
+        self.parole.iter().any(|&piece| {
+            self.pending.contains_key(&piece)
+                && peer_has_piece(peer_has, piece)
+                && !self.held_back_from_pick(piece, Some(owner))
+        })
     }
 
     /// Test hook: make the fetcher of `piece` look idle for longer than
@@ -1294,6 +1554,28 @@ impl PiecePicker {
         if let Some(p) = self.pending.get_mut(&piece) {
             p.last_progress =
                 std::time::Instant::now() - PAROLE_IDLE - std::time::Duration::from_secs(1);
+        }
+    }
+
+    /// Test hook: let `by` go by for everything that is timed on `piece`.
+    #[cfg(test)]
+    pub(crate) fn age_fetch(&mut self, piece: u32, by: std::time::Duration) {
+        if let Some(p) = self.pending.get_mut(&piece) {
+            p.last_progress = p.last_progress.checked_sub(by).unwrap();
+            for f in &mut p.owners {
+                f.since = f.since.checked_sub(by).unwrap();
+            }
+        }
+    }
+
+    /// Our own download cap holds back what `owner` would be asked of `piece`:
+    /// measure its rate afresh. Otherwise a low cap makes every fetcher crawl,
+    /// and ever more peers are asked for the same blocks out of that same cap.
+    pub fn excuse_fetch(&mut self, piece: u32, owner: Owner) {
+        if let Some(p) = self.pending.get_mut(&piece) {
+            if let Some(f) = p.owners.iter_mut().find(|f| f.owner == owner) {
+                *f = Fetcher::new(owner);
+            }
         }
     }
 
@@ -1311,6 +1593,7 @@ impl PiecePicker {
     /// Refuse this address for `BAN_TTL`. Bounded: past `MAX_BAN_ADDRS`, the
     /// expired go first, then the oldest ban.
     pub fn ban(&mut self, ip: std::net::IpAddr) {
+        let ip = charged_source(ip);
         let now = std::time::Instant::now();
         if self.banned.len() >= MAX_BAN_ADDRS && !self.banned.contains_key(&ip) {
             self.banned
@@ -1334,6 +1617,7 @@ impl PiecePicker {
     /// expired counts go first, and a new address that still finds no room
     /// counts for 1 and is not remembered.
     pub fn strike(&mut self, ip: std::net::IpAddr) -> u32 {
+        let ip = charged_source(ip);
         let now = std::time::Instant::now();
         if self.strikes.len() >= MAX_BAN_ADDRS && !self.strikes.contains_key(&ip) {
             self.strikes
@@ -1353,7 +1637,7 @@ impl PiecePicker {
 
     pub fn is_banned(&self, ip: std::net::IpAddr) -> bool {
         self.banned
-            .get(&ip)
+            .get(&charged_source(ip))
             .is_some_and(|at| at.elapsed() < BAN_TTL)
     }
 
@@ -1373,7 +1657,7 @@ impl PiecePicker {
     /// endgame, or from this one after a choke voided the request.
     pub fn wants_block(&self, piece: u32, offset: u32, owner: Owner) -> bool {
         match self.pending.get(&piece) {
-            Some(p) if p.owners.contains(&owner) && p.block_size > 0 => {
+            Some(p) if p.has_owner(owner) && p.block_size > 0 => {
                 let i = (offset / p.block_size) as usize;
                 i < p.blocks.len() && p.blocks[i].is_none()
             }
@@ -1383,9 +1667,7 @@ impl PiecePicker {
 
     /// Does `owner` hold a reservation on this piece?
     pub fn holds(&self, piece: u32, owner: Owner) -> bool {
-        self.pending
-            .get(&piece)
-            .is_some_and(|p| p.owners.contains(&owner))
+        self.pending.get(&piece).is_some_and(|p| p.has_owner(owner))
     }
 
     #[cfg(test)]
@@ -1615,6 +1897,32 @@ mod receive_block_tests {
         );
     }
 
+    /// BEP 54: a session hears of the losses after the last it saw, and of none
+    /// that has been made good since.
+    #[test]
+    fn lost_pieces_are_told_once_and_forgotten_when_held_again() {
+        let mut p = PiecePicker::new(4);
+        assert!(!p.set_have(0), "never lost: nobody is owed anything");
+        p.set_have(1);
+        p.set_have(2);
+        assert_eq!(p.lost_seq(), 0);
+
+        p.clear_have(1);
+        p.clear_have(2);
+        assert!(p.note_lost(&[2, 1]));
+        assert_eq!(p.lost_since(0), [1, 2]);
+        let seen = p.lost_seq();
+        assert!(p.lost_since(seen).is_empty(), "told already");
+
+        assert!(!p.note_lost(&[0, 9]), "held, and not a piece");
+        p.clear_have(0);
+        assert!(p.note_lost(&[0]));
+        assert_eq!(p.lost_since(seen), [0], "only the later loss");
+
+        assert!(p.set_have(1), "peers were told it was gone");
+        assert_eq!(p.lost_since(0), [0, 2]);
+    }
+
     /// A fetcher that has delivered a block keeps its parole piece.
     #[test]
     fn a_parole_fetcher_that_delivers_keeps_its_piece() {
@@ -1662,6 +1970,32 @@ mod receive_block_tests {
         p.age_bans(BAN_TTL + std::time::Duration::from_secs(1));
         assert!(!p.is_banned(ip), "a day later it is over");
         assert_eq!(p.strike(ip), 1, "and the count starts again");
+    }
+
+    /// One host moves freely inside its IPv6 /64: what it is charged with
+    /// follows it there, and stops at the next one. Local addresses (the
+    /// stand-ins of I2P destinations among them) are each their own.
+    #[test]
+    fn a_strike_and_a_ban_cover_an_ipv6_allocation() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let mut p = PiecePicker::new(1);
+        assert_eq!(p.strike(ip("2001:db8:0:1::a")), 1);
+        assert_eq!(p.strike(ip("2001:db8:0:1::b")), 2, "one count for the /64");
+        assert_eq!(p.strike(ip("2001:db8:0:2::a")), 1, "another allocation");
+        p.ban(ip("2001:db8:0:1::a"));
+        assert!(p.is_banned(ip("2001:db8:0:1:ffff::1")));
+        assert!(!p.is_banned(ip("2001:db8:0:2::a")));
+
+        p.ban(ip("::ffff:192.0.2.1"));
+        assert!(p.is_banned(ip("192.0.2.1")), "one host, two spellings");
+        assert!(!p.is_banned(ip("192.0.2.2")));
+
+        p.ban(ip("fd00:0:0:1::a"));
+        assert!(p.is_banned(ip("fd00:0:0:1::a")));
+        assert!(
+            !p.is_banned(ip("fd00:0:0:1::b")),
+            "a local address is one host"
+        );
     }
 
     /// Bans and strikes are bounded; the newest ban is always kept.

@@ -46,13 +46,28 @@ pub fn scrape_url(announce: &str) -> Option<String> {
     ))
 }
 
-/// Scrape an HTTP tracker for up to `BATCH` torrents.
+/// [`http_scrape_in`] from whichever family the system picks.
 pub async fn http_scrape_on(
     scrape_url: &str,
     hashes: &[InfoHash],
     user_agent: &str,
     device: &str,
     proxy: &str,
+) -> Result<Vec<ScrapeEntry>, String> {
+    let any = super::http::IpMode::Auto;
+    http_scrape_in(scrape_url, hashes, user_agent, device, proxy, any).await
+}
+
+/// Scrape an HTTP tracker for up to `BATCH` torrents, from the address family
+/// its announces are pinned to (`mode`): the tracker must not see an address
+/// the announces keep from it.
+pub async fn http_scrape_in(
+    scrape_url: &str,
+    hashes: &[InfoHash],
+    user_agent: &str,
+    device: &str,
+    proxy: &str,
+    mode: super::http::IpMode,
 ) -> Result<Vec<ScrapeEntry>, String> {
     crate::i2p::validate_tracker_on(scrape_url, proxy)?;
     let mut url = scrape_url.to_string();
@@ -82,7 +97,15 @@ pub async fn http_scrape_on(
         device,
     )?;
     if let Some(px) = super::http::proxy_for(proxy)? {
+        // The tracker sees the proxy's exit: our own family says nothing.
         builder = builder.proxy(px);
+    } else {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        builder = match mode {
+            super::http::IpMode::V4 => builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            super::http::IpMode::V6 => builder.local_address(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+            super::http::IpMode::Auto => builder,
+        };
     }
     let client = builder.build().map_err(|e| format!("http client: {e}"))?;
     // The error names the host, never the URL: it carries the passkey.
@@ -112,7 +135,8 @@ fn only_asked(mut entries: Vec<ScrapeEntry>, asked: &[InfoHash]) -> Vec<ScrapeEn
 /// `d5:filesd<20-byte hash>d8:completei..e10:incompletei..e...e...ee`.
 ///
 /// Its own walker: the keys of `files` are raw hashes, and the general
-/// decoder turns dict keys into (lossy) strings.
+/// decoder turns dict keys into (lossy) strings. An entry without both counts
+/// has measured nothing and is left out.
 pub fn parse_http_scrape(data: &[u8]) -> Result<Vec<ScrapeEntry>, String> {
     let mut p = Parser { d: data, i: 0 };
     p.expect(b'd')?;
@@ -125,7 +149,7 @@ pub fn parse_http_scrape(data: &[u8]) -> Result<Vec<ScrapeEntry>, String> {
                 while p.peek()? != b'e' {
                     let hash = p.bytes()?;
                     let ih: Option<InfoHash> = hash.try_into().ok();
-                    let (mut complete, mut incomplete) = (0i64, 0i64);
+                    let (mut complete, mut incomplete) = (-1i64, -1i64);
                     p.expect(b'd')?;
                     while p.peek()? != b'e' {
                         match p.bytes()? {
@@ -135,7 +159,7 @@ pub fn parse_http_scrape(data: &[u8]) -> Result<Vec<ScrapeEntry>, String> {
                         }
                     }
                     p.i += 1;
-                    if let Some(info_hash) = ih {
+                    if let Some(info_hash) = ih.filter(|_| complete >= 0 && incomplete >= 0) {
                         out.push(ScrapeEntry {
                             info_hash,
                             complete: complete.clamp(0, u32::MAX as i64) as u32,
@@ -147,7 +171,9 @@ pub fn parse_http_scrape(data: &[u8]) -> Result<Vec<ScrapeEntry>, String> {
             }
             b"failure reason" => {
                 let why = p.bytes()?;
-                return Err(format!("tracker: {}", String::from_utf8_lossy(why)));
+                let why = String::from_utf8_lossy(why);
+                let why = crate::tracker::http::refusal_words(&why);
+                return Err(format!("tracker: {why}"));
             }
             _ => p.skip()?,
         }
@@ -289,6 +315,26 @@ mod tests {
         // No path: the host is never rewritten, whatever it is called.
         assert_eq!(scrape_url("http://announce-x.example?pk=K"), None);
         assert_eq!(scrape_url("https://announce.t.example"), None);
+    }
+
+    /// An entry that does not give both counts has measured no swarm: it is
+    /// not the same as one that counts nobody.
+    #[test]
+    fn a_scrape_entry_without_both_counts_measures_nothing() {
+        for (entry, measured) in [
+            ("de", false),
+            ("d8:completei3ee", false),
+            ("d10:incompletei3ee", false),
+            ("d8:completei-1e10:incompletei3ee", false),
+            ("d8:completei0e10:incompletei0ee", true),
+        ] {
+            let mut body = b"d5:filesd20:".to_vec();
+            body.extend_from_slice(&[0x41u8; 20]);
+            body.extend_from_slice(entry.as_bytes());
+            body.extend_from_slice(b"ee");
+            let got = parse_http_scrape(&body).unwrap();
+            assert_eq!(got.len(), usize::from(measured), "{entry}");
+        }
     }
 
     #[test]

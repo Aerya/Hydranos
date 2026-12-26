@@ -201,12 +201,17 @@ pub enum Action {
         #[serde(default)]
         allow_breaking_hardlinks: bool,
     },
-    /// Move the torrent's data to the other engine, into the category `to`
-    /// (which is of the other mode: race to hoard, or back), and file it
-    /// there: the job the "graduate" route queues, with the same checks.
-    /// Queued, never inline. Not a `SetCategory`, which only relabels.
+    /// Move the torrent's data to another engine, into the category `to`, and
+    /// file it there: the job the "graduate" route queues, with the same
+    /// checks. Queued, never inline. Not a `SetCategory`, which only relabels.
+    ///
+    /// `engine` names the engine, which must be of the category's mode; it may
+    /// be of the mode the torrent is already in (hoard to a second hoard).
+    /// Empty, the category names it: the engine of the other mode.
     Graduate {
         to: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        engine: String,
         #[serde(default)]
         allow_breaking_hardlinks: bool,
     },
@@ -796,9 +801,13 @@ fn bool_of(f: &Facts, field: &str) -> Option<bool> {
         // Offered in the picker and filled by the link index, but missing
         // here: in 4.3 the condition never matched, and NOT of it matched
         // every torrent.
+        //
+        // `None` when no measurement backs a "no" (the link facts of the same
+        // measurement are missing): files nobody looked at are not there.
+        "data_missing" if !f.data_missing && f.link_count.is_nan() => return None,
         "data_missing" => f.data_missing,
-        // The one flag that can be unknown: `None` flows out as "cannot
-        // tell", which no `=`, `!=` nor `not` turns into a match.
+        // Unknown too when nothing could measure it: `None` flows out as
+        // "cannot tell", which no `=`, `!=` nor `not` turns into a match.
         "shared_blocks" => return f.shared_blocks,
         _ => return None,
     })
@@ -1017,7 +1026,7 @@ pub fn compile_raw(c: &Cond) -> Result<Matcher, CompileError> {
 /// Compile a condition tree into one closure.
 ///
 /// A condition carrying `for` can only be judged against a `Timing`; compiled
-/// without one it never holds, which is the safe answer (nothing acts on a
+/// without one it is never true, which is the safe answer (nothing acts on a
 /// duration nobody measured).
 #[cfg(test)]
 pub fn compile(node: &Node) -> Result<Matcher, CompileError> {
@@ -1027,6 +1036,32 @@ pub fn compile(node: &Node) -> Result<Matcher, CompileError> {
 /// `compile`, with the record of how long each condition has held.
 pub fn compile_in(node: &Node, timing: Option<&Arc<Timing>>) -> Result<Matcher, CompileError> {
     judge_in(node, timing).map(matcher)
+}
+
+/// What a condition that is true now, and that nothing says has held `secs`,
+/// answers: false when it is PROVEN not to have held that long, unknown
+/// otherwise.
+///
+/// ⭐ The record is a floor: it starts at the first pass that saw the condition
+/// true, which may have been true for a year by then. "Not seen for 7 days" is
+/// therefore not "has not held for 7 days", and only the difference keeps a
+/// `not` around the condition from matching what it was written to spare.
+/// `at_most` is the longest the condition can have held, NaN when unknown.
+fn not_held(at_most: f64, secs: i64) -> Option<bool> {
+    (at_most >= 0.0 && at_most < secs as f64).then_some(false)
+}
+
+/// The longest a `tag_age` condition that is true now can have been true: since
+/// the tag reached the age asked for, or, for the other comparisons, since it
+/// was set.
+fn tag_age_held_at_most(c: &Cond, f: &Facts, elapsed: i64) -> f64 {
+    let tag = c.tag.as_deref().map(str::trim).unwrap_or_default();
+    let age = f.tag_ages.iter().find(|(t, _)| t == tag).map(|(_, a)| *a);
+    let since = match c.op {
+        Op::Gt | Op::Ge => parse_duration(&c.value).unwrap_or(0.0),
+        _ => 0.0,
+    };
+    age.map_or(NEVER, |a| a + elapsed as f64 - since)
 }
 
 fn judge_in(node: &Node, timing: Option<&Arc<Timing>>) -> Result<Judge, CompileError> {
@@ -1045,21 +1080,34 @@ fn judge_in(node: &Node, timing: Option<&Arc<Timing>>) -> Result<Judge, CompileE
                 let c = c.clone();
                 let timing = timing.cloned();
                 return Ok(Box::new(move |f: &Facts| {
-                    raw(f).map(|now| {
-                        now && timing.as_ref().is_some_and(|t| {
-                            t.is_ungated()
-                                || t.origin() + t.elapsed() >= tag_age_hold_due(&c, f, t, secs)
-                        })
-                    })
+                    if !raw(f)? {
+                        return Some(false);
+                    }
+                    let held = timing.as_ref().is_some_and(|t| {
+                        t.is_ungated()
+                            || t.origin() + t.elapsed() >= tag_age_hold_due(&c, f, t, secs)
+                    });
+                    if held {
+                        return Some(true);
+                    }
+                    let elapsed = timing.as_ref().map_or(0, |t| t.elapsed());
+                    not_held(tag_age_held_at_most(&c, f, elapsed), secs)
                 }));
             }
             let (key, timing) = (condition_key(c), timing.cloned());
             Ok(Box::new(move |f: &Facts| {
-                raw(f).map(|now| {
-                    now && timing
-                        .as_ref()
-                        .is_some_and(|t| t.held(&key, &f.info_hash, secs))
-                })
+                if !raw(f)? {
+                    return Some(false);
+                }
+                if timing
+                    .as_ref()
+                    .is_some_and(|t| t.held(&key, &f.info_hash, secs))
+                {
+                    return Some(true);
+                }
+                // Nothing is true of a torrent for longer than it has been here.
+                let elapsed = timing.as_ref().map_or(0, |t| t.elapsed());
+                not_held(f.added_age + elapsed as f64, secs)
             }))
         }
         Node::Not { of } => {
@@ -1459,7 +1507,12 @@ pub fn already_satisfied(action: &Action, f: &Facts) -> bool {
         // Done once the torrent wears the target category: the job files it
         // there when its data has arrived. While the job runs the label is
         // still the old one, and the hook treats a job already queued as done.
-        Action::Graduate { to, .. } => f.category.eq_ignore_ascii_case(to.trim()),
+        // With an engine named, the category alone says nothing: a torrent may
+        // wear it in the engine it is to leave.
+        Action::Graduate { to, engine, .. } => {
+            let engine = engine.trim();
+            f.category.eq_ignore_ascii_case(to.trim()) && (engine.is_empty() || f.engine == engine)
+        }
         // A private torrent counts as done: it is never touched, and skipping
         // it here keeps it out of the pass instead of failing every time.
         // A list not fetched yet is not done; the action fetches it.
@@ -1605,6 +1658,42 @@ mod tests {
             current_value(&yes, "shared_blocks", None),
             serde_json::Value::Bool(true)
         );
+    }
+
+    /// Files nobody looked at are neither missing nor there: no form of the
+    /// condition matches.
+    #[test]
+    fn data_missing_of_an_unmeasured_torrent_matches_nothing() {
+        let cond = |op: Op, value: &str| {
+            Node::Cond(Cond {
+                field: "data_missing".into(),
+                op,
+                value: value.into(),
+                hold: None,
+                tag: None,
+            })
+        };
+        let unmeasured = Facts {
+            link_count: NEVER,
+            external_links: NEVER,
+            freeable_bytes: NEVER,
+            ..Default::default()
+        };
+        let measured = Facts {
+            link_count: 1.0,
+            ..Default::default()
+        };
+        for node in [
+            cond(Op::Eq, "false"),
+            cond(Op::Ne, "true"),
+            Node::Not {
+                of: Box::new(cond(Op::Eq, "true")),
+            },
+        ] {
+            let m = compile(&node).unwrap();
+            assert!(!m(&unmeasured), "{node:?}");
+            assert!(m(&measured), "witness: {node:?}");
+        }
     }
 
     /// `data_missing` is read like every other flag: 4.3 offered it and

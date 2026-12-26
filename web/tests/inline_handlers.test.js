@@ -48,7 +48,7 @@ const win = { fetch, eval, setTimeout };
 const before = H.snapshot(win);
 win.f = function (...a) { calls.push(["f", ...a]); return undefined; };
 win.nope = function () { calls.push(["nope"]); return false; };
-const fns = H.resolver(win, before);
+const fns = H.resolver(win, before, new Set(["f", "nope"]));
 function go(src, e, v) { calls = []; return H.run(src, e || el(), v || ev(), fns); }
 
 go("f(this.dataset.id)");
@@ -92,6 +92,48 @@ for (const bad of [
     assert.ok(!calls.length || calls[0][0] !== "f" || /^f\(/.test(bad), "ran part of: " + bad);
 }
 
+// 3b. Markup presses the page's buttons and nothing else: a function of the page
+// that no button names is refused, whatever arguments the markup brings.
+{
+    const page = { fetch };
+    const held = H.snapshot(page), ran = [];
+    for (const name of ["api", "_runSelection", "handleRowClick", "saveSettings", "_removeSelected"]) {
+        page[name] = (...a) => { ran.push([name, ...a]); };
+    }
+    const found = H.resolver(page, held);
+    const node = el({ dataset: { method: "POST", body: "{}" } });
+    for (const src of ["api('/x', this.dataset)", "api('/x')", "_runSelection('remove', this.dataset)", "handleRowClick(event, 'x')"]) {
+        let failed = false;
+        try { H.run(src, node, ev(), found); } catch (e) { failed = true; }
+        assert.deepStrictEqual(ran, [], "ran: " + src);
+        assert.ok(failed, "should refuse: " + src);
+    }
+    H.run("saveSettings(); _removeSelected(true)", node, ev(), found);
+    assert.deepStrictEqual(ran, [["saveSettings"], ["_removeSelected", true]], "a button's own call still runs");
+}
+
+// 3c. A button's argument names one thing under its own route: it cannot walk
+// the request to another one.
+async function routes() {
+    const grab = name => {
+        const at = app.indexOf("async function " + name + "(");
+        assert.ok(at >= 0, name);
+        return app.slice(at, app.indexOf("\n}\n", at) + 2);
+    };
+    const asked = [];
+    const page = new Function("asked", `
+        const api = async (url, o) => { asked.push(url); return []; }, t = s => s, esc = String, confirm = () => true, alert = () => {};
+        const node = { value: "", options: [1], style: {} }, document = { getElementById: () => node }, textToTiers = () => [];
+        const _rssSay = () => {}, updateRss = () => {}, rssCloseArticles = () => {}, closeTrackerEditor = () => {};
+        const id = "../../x?", _rssState = { feeds: [{ id: id, path: "p" }] }, _trkEditHash = id, _trkEditAgent = "local";
+        let _rssOpenFeed = id, _rssArticles = [{ guid: "g" }];
+        ${["rssRefresh", "rssDeleteFeed", "rssOpenArticles", "rssDownload", "rssMarkAllRead", "saveTrackerEditor"].map(grab).join("\n")}
+        return async () => { await rssDownload(0); await rssRefresh(id); await rssDeleteFeed(id); await rssMarkAllRead(); await saveTrackerEditor(); };`)(asked);
+    await page();
+    assert.ok(asked.length >= 5, "the requests were made");
+    assert.deepStrictEqual(asked.filter(u => !u.includes("/..%2F..%2Fx%3F")), []);
+}
+
 // 4. Every handler the page contains can be run, and calls only functions the
 // page declares at its top level (a lexical variable cannot be reached from
 // here, which is why the two that needed one became functions).
@@ -120,6 +162,7 @@ function concrete(src) {
         .replace(/\\'/g, "'");
 }
 let seen = 0;
+const called = new Set();
 const problems = [];
 for (const [file, text] of [["index.html", tpl], ["app.js", app]]) {
     for (const h of handlers(text)) {
@@ -128,6 +171,7 @@ for (const [file, text] of [["index.html", tpl], ["app.js", app]]) {
         let prog;
         try { prog = H.parse(src); } catch (e) { problems.push(`${file}: cannot parse ${h.type} handler ${JSON.stringify(h.src)}: ${e.message}`); continue; }
         for (const name of src.replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"/g, "").match(/(?<![.\w$])[A-Za-z_$][\w$]*(?=\s*\()/g) || []) {
+            if (!allowedNames.has(name)) called.add(name);
             if (!(declared.has(name) || allowedNames.has(name))) problems.push(`${file}: ${h.type} handler calls ${name}, which app.js does not declare at its top level`);
         }
         assert.ok(prog.length > 0);
@@ -135,6 +179,14 @@ for (const [file, text] of [["index.html", tpl], ["app.js", app]]) {
 }
 assert.deepStrictEqual(problems, []);
 assert.ok(seen > 250, "found the page's handlers (" + seen + ")");
+// None written in a form the reading above misses.
+const written = [tpl, app].reduce((n, text) => n + (text.match(/data-on-(?:click|change|input|keydown|contextmenu)=/g) || []).length, 0);
+assert.strictEqual(seen, written, "every data-on-* attribute was read");
+// CALLABLE in inline-handlers.js is the list of what those handlers call: a
+// name missing there is a dead button, a name too many is one more thing
+// markup from outside could call.
+assert.deepStrictEqual([...called].filter(n => !H.CALLABLE.has(n)).sort(), [], "add to CALLABLE in inline-handlers.js");
+assert.deepStrictEqual([...H.CALLABLE].filter(n => !called.has(n)).sort(), [], "no handler calls these: remove from CALLABLE");
 
 // 5. install(): a handler is bound once, its attribute removed, and an element
 // added later is bound too.
@@ -158,7 +210,7 @@ assert.ok(seen > 250, "found the page's handlers (" + seen + ")");
     global.MutationObserver = function (cb) { this.observe = () => { observed = cb; }; };
     calls = [];
     const win2 = { fetch };
-    H.install({ documentElement: rootEl }, win2);
+    H.install({ documentElement: rootEl }, win2, new Set(["f"]));
     win2.f = win.f;
     global.MutationObserver = undefined;
     assert.strictEqual(listeners.length, 1);
@@ -171,4 +223,5 @@ assert.ok(seen > 250, "found the page's handlers (" + seen + ")");
     listeners[1][2](ev());
     assert.deepStrictEqual(calls, [["f", 1], ["f", 2]]);
 }
-console.log("inline handlers: OK (" + seen + " handlers read)");
+routes().then(() => console.log("inline handlers: OK (" + seen + " handlers read)"),
+    e => { console.error(e); process.exit(1); });

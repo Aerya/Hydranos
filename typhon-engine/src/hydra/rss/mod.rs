@@ -397,6 +397,31 @@ pub(crate) async fn fetch_via(
     fetch_from_via(route, url, None, max, hosts, is_internal).await
 }
 
+/// Feeds that were read from a public address, by URL. Their articles' links
+/// are judged by that, not by resolving the feed's name again: whoever holds
+/// the name may answer something else the second time. In memory only, URLs
+/// carry keys; after a restart a feed is judged by its name until it is read.
+static READ_FROM_PUBLIC: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// Far more feeds than anyone polls; past it the set starts again.
+const READ_FROM_PUBLIC_MAX: usize = 4096;
+
+fn note_read_from_public(url: &str) {
+    let mut seen = READ_FROM_PUBLIC.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(HashSet::new);
+    if seen.len() >= READ_FROM_PUBLIC_MAX && !seen.contains(url) {
+        seen.clear();
+    }
+    seen.insert(url.to_string());
+}
+
+fn was_read_from_public(url: &str) -> bool {
+    READ_FROM_PUBLIC
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|seen| seen.contains(url))
+}
+
 /// `fetch_via`, the start judged by `origin` when there is one, else by `url`.
 pub(crate) async fn fetch_from_via(
     route: &Route,
@@ -416,6 +441,7 @@ pub(crate) async fn fetch_from_via(
     // through a tunnel, so it is fetched by the host's default route.
     let route = &typhon_engine::egress::route_for(route, url);
     let guard = std::sync::Arc::new(match origin {
+        Some(o) if was_read_from_public(o) => typhon_engine::webseed::StartGuard::public(),
         Some(o) => typhon_engine::egress::start_guard_from(route, o, hosts, is_internal).await,
         None => typhon_engine::webseed::StartGuard::for_url(url),
     });
@@ -437,6 +463,7 @@ pub(crate) async fn fetch_from_via(
             ));
         }
     }
+    let start = guard.clone();
     let client = typhon_engine::egress::client_resolving(route, hosts, guard, is_internal)?;
     let mut resp = client
         .get(url)
@@ -460,6 +487,10 @@ pub(crate) async fn fetch_from_via(
             return Err(format!("{shown} is larger than {max} bytes"));
         }
         out.extend_from_slice(&chunk);
+    }
+    // Undecided (behind a proxy, which resolves the name itself) says nothing.
+    if origin.is_none() && !start.is_undecided() && !start.began_internal() {
+        note_read_from_public(url);
     }
     Ok(out)
 }

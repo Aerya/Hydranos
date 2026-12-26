@@ -120,6 +120,7 @@ fn only_adding_trackers_needs_the_tracker_list() {
         (
             Action::Graduate {
                 to: "films".into(),
+                engine: String::new(),
                 allow_breaking_hardlinks: false,
             },
             false,

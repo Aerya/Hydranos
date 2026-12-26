@@ -235,6 +235,18 @@ fn is_v6(cidr: &str) -> bool {
     cidr.contains(':')
 }
 
+/// Whether an `Address` covers more than a tunnel's own network: wider than
+/// /16, or /48 in IPv6. The kernel puts a route to an address's network in the
+/// MAIN table, so a /1 would send half the internet through the tunnel for
+/// every socket on the host. These are added without that route; what the
+/// peers' AllowedIPs say still goes in the tunnel's own table.
+fn is_wide(cidr: &str) -> bool {
+    let widest = if is_v6(cidr) { 48 } else { 16 };
+    cidr.split_once('/')
+        .and_then(|(_, p)| p.trim().parse::<u8>().ok())
+        .is_some_and(|p| p < widest)
+}
+
 /// Remove a tunnel, whatever state it was left in. Every step may fail.
 ///
 /// No route flush: the tunnel's table only ever holds routes through its
@@ -302,19 +314,15 @@ pub fn up_plan(w: &Want, conf: &Conf) -> Result<Vec<Step>, String> {
     setconf.stdin = Some(wgtun::setconf_text(conf));
     plan.push(setconf);
     for a in &conf.addresses {
-        if is_v6(a) {
-            let mut s = step(
-                &["ip", "-6", "address", "add", a, "dev", dev],
-                OnFail::DropV6,
-            );
-            s.v6 = true;
-            plan.push(s);
-        } else {
-            plan.push(step(
-                &["ip", "-4", "address", "add", a, "dev", dev],
-                OnFail::Abort,
-            ));
+        let v6 = is_v6(a);
+        let family = if v6 { "-6" } else { "-4" };
+        let mut argv = vec!["ip", family, "address", "add", a.as_str(), "dev", dev];
+        if is_wide(a) {
+            argv.push("noprefixroute");
         }
+        let mut s = step(&argv, if v6 { OnFail::DropV6 } else { OnFail::Abort });
+        s.v6 = v6;
+        plan.push(s);
     }
     let mtu = if conf.mtu > 0 { conf.mtu } else { DEFAULT_MTU }.to_string();
     plan.push(step(
@@ -1625,6 +1633,35 @@ Endpoint = 192.0.2.10:51820
         assert!(
             fed.contains("PrivateKey = aPrivateKeyValue=") && !fed.contains("Address"),
             "{fed}"
+        );
+    }
+
+    /// An `Address` with a very short prefix brings no route of that width into
+    /// the main table; an ordinary one is added as it always was.
+    #[test]
+    fn a_wide_address_brings_no_route_into_the_main_table() {
+        let adds = |addresses: &str| -> Vec<String> {
+            let text = CONF.replace("10.2.0.2/32, fd00::2/128", addresses);
+            let conf = wgtun::parse(&text).unwrap();
+            up_plan(&want("race"), &conf)
+                .unwrap()
+                .iter()
+                .map(|s| s.argv.join(" "))
+                .filter(|l| l.contains(" address add "))
+                .collect()
+        };
+        let wide = adds("198.51.100.1/1, fd00::2/0");
+        assert_eq!(wide.len(), 2, "still added: {wide:?}");
+        for l in wide {
+            assert!(l.ends_with(" noprefixroute"), "{l}");
+        }
+        assert_eq!(
+            adds("10.2.0.2/32, 10.66.0.2/24, fd00::2/128"),
+            [
+                "ip -4 address add 10.2.0.2/32 dev wg-race",
+                "ip -4 address add 10.66.0.2/24 dev wg-race",
+                "ip -6 address add fd00::2/128 dev wg-race",
+            ]
         );
     }
 

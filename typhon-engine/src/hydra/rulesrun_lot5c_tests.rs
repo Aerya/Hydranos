@@ -234,6 +234,22 @@ fn a_webhook_is_sent_once_unless_the_receiver_fails() {
     );
 }
 
+/// A receiver that has just failed its three tries is not tried again for the
+/// next torrent of the pass: each one waited up to 37 s for the same dead host.
+#[test]
+fn a_receiver_that_just_failed_is_not_tried_again_at_once() {
+    let payload = serde_json::json!({"hello": "world"});
+    let (url, hits) = receiver(vec![500, 500, 500, 200]);
+    assert!(send_webhook(&url, &payload).is_err());
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+    let t = std::time::Instant::now();
+    let e = send_webhook(&url, &payload).expect_err("tried again at once");
+    assert_eq!(hits.load(Ordering::SeqCst), 3, "no new request");
+    assert!(t.elapsed() < std::time::Duration::from_secs(1));
+    assert!(!e.contains("127.0.0.1"), "the reason names no URL: {e}");
+}
+
 /// What a workflow may add: announce URLs (http, https or udp with a host)
 /// and the URL of a list. A good one among bad ones is not the one refused.
 #[test]
@@ -279,6 +295,7 @@ fn a_graduate_action_must_name_its_category() {
         let mut w = workflow(Trigger::Schedule);
         w.then = vec![Action::Graduate {
             to: to.into(),
+            engine: String::new(),
             allow_breaking_hardlinks: false,
         }];
         rules::compile_workflow(&w).err()
@@ -297,6 +314,7 @@ fn a_graduate_action_must_name_its_category() {
 fn a_torrent_already_in_the_target_category_is_graduated_enough() {
     let graduate = |to: &str| Action::Graduate {
         to: to.into(),
+        engine: String::new(),
         allow_breaking_hardlinks: false,
     };
     let f = facts(); // category "films"
@@ -312,6 +330,7 @@ fn a_graduate_action_reads_and_writes_the_documented_json() {
         a,
         Action::Graduate {
             to: "films".into(),
+            engine: String::new(),
             allow_breaking_hardlinks: false
         }
     );

@@ -32,6 +32,8 @@
 
 use std::path::{Path, PathBuf};
 
+use typhon_engine::torrent::metainfo::decode_path_str;
+
 /// One bencode value starting at `at`: the index just past it. A structural
 /// walk (strings are skipped by their length prefix, never searched), so bytes
 /// inside a string can never be mistaken for keys. Depth-bounded.
@@ -63,21 +65,24 @@ fn str_at(b: &[u8], at: usize) -> Option<(&[u8], usize)> {
 }
 
 /// The raw bytes of the value stored under `key` at the TOP LEVEL of the
-/// bencode dictionary `dict` (which must start with `d`).
+/// bencode dictionary `dict` (which must start with `d`). The LAST one when the
+/// key is repeated, as the engine reads it: an add refuses such a torrent, one
+/// already held keeps loading, and its files are the ones the engine writes.
 fn dict_get<'a>(dict: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
     if dict.first() != Some(&b'd') {
         return None;
     }
+    let mut found = None;
     let mut i = 1;
     while *dict.get(i)? != b'e' {
         let (k, after_key) = str_at(dict, i)?;
         let end = skip_value(dict, after_key, 0)?;
         if k == key {
-            return Some(&dict[after_key..end]);
+            found = Some(&dict[after_key..end]);
         }
         i = end;
     }
-    None
+    found
 }
 
 /// The `info` dictionary of a torrent, found by structure: a lookalike key
@@ -208,10 +213,11 @@ fn plain_rel(rel: &str) -> bool {
 ///
 /// A structural walk of the `info` dict only (never a substring search of the
 /// whole blob), so it reads what the validated metainfo says and nothing an
-/// outer field could impersonate.
+/// outer field could impersonate. Names are decoded by the engine's own rule, so
+/// that two names it keeps apart on disk never read as one here.
 pub fn layout(torrent_bytes: &[u8]) -> Option<Layout> {
     let info = info_dict(torrent_bytes)?;
-    let name = String::from_utf8_lossy(bfield(torrent_bytes, b"name")?).into_owned();
+    let name = decode_path_str(bfield(torrent_bytes, b"name")?);
 
     // Single-file torrents have `length` in the info dict and no `files` key.
     let Some(files_v) = dict_get(info, b"files") else {
@@ -243,7 +249,7 @@ pub fn layout(torrent_bytes: &[u8]) -> Option<Layout> {
         let mut j = 1;
         while *path.get(j)? != b'e' {
             let (c, next) = str_at(path, j)?;
-            comps.push(String::from_utf8_lossy(c).into_owned());
+            comps.push(decode_path_str(c));
             j = next;
         }
         files.push(Entry {
@@ -747,6 +753,42 @@ mod tests {
         assert_eq!(h.m, Method::Hardlink);
         assert!(toml::from_str::<T>("m = \"copy\"").is_err());
         assert_eq!(Method::default(), Method::Hardlink);
+    }
+
+    /// ⭐ The file list read here is the one the engine writes: the last of a
+    /// repeated key, and names that are not UTF-8 kept apart.
+    #[test]
+    fn the_layout_is_the_one_the_engine_reads() {
+        let torrent = |files: &[u8]| {
+            let mut v = b"d4:infod5:filesl".to_vec();
+            v.extend_from_slice(files);
+            v.extend_from_slice(b"e4:name4:P\xe9ck12:piece lengthi16384e6:pieces20:");
+            v.extend_from_slice(&[7u8; 20]);
+            v.extend_from_slice(b"ee");
+            v
+        };
+        for files in [
+            &b"d6:lengthi5e4:pathl5:a.binee"[..],
+            b"d6:lengthi5e4:pathl5:a.bine4:pathl5:b.binee",
+            b"d6:lengthi9e6:lengthi5e4:pathl5:a.binee",
+            b"d6:lengthi5e4:pathl3:sub5:\xe9.binee",
+        ] {
+            let t = torrent(files);
+            let engine = typhon_engine::torrent::metainfo::parse_torrent_bytes(&t).unwrap();
+            let l = layout(&t).unwrap();
+            assert_eq!(l.name, engine.name);
+            let here: Vec<(PathBuf, u64)> = l
+                .files
+                .iter()
+                .map(|f| (PathBuf::from(&f.rel), f.len))
+                .collect();
+            let there: Vec<(PathBuf, u64)> = engine
+                .files
+                .iter()
+                .map(|f| (f.path.clone(), f.length))
+                .collect();
+            assert_eq!(here, there, "{}", String::from_utf8_lossy(files));
+        }
     }
 
     #[test]

@@ -82,7 +82,7 @@ fn pass(s: &TestState, hash: &str) -> Vec<crate::store::ActivityEntry> {
         &[m],
         &Default::default(),
         &mut report,
-        &|_, _, _, _| Ok(()),
+        &|_, _, _, _, _| Ok(()),
     );
     assert_eq!(report.applied, 1, "the torrent is removed either way");
     s.state.store.lock().unwrap().workflow_activity(10).unwrap()
@@ -147,7 +147,7 @@ fn run_pass(
         &[match_of(hash)],
         &Default::default(),
         &mut report,
-        &|_, _, _, _| Ok(()),
+        &|_, _, _, _, _| Ok(()),
         timed,
     );
     let log = s.state.store.lock().unwrap().workflow_activity(10).unwrap();

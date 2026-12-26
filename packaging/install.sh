@@ -30,15 +30,23 @@ install -d -o hydranos -g hydranos "$CFG" "$DATA"
 # updater behind.
 install -m 0755 hydranos hydranos-update "$PREFIX"/
 
+# $CFG belongs to the service account, which can replace any name inside it
+# with a link. Root therefore touches nothing in there: everything on the
+# config is done as that account, with its rights only.
+as_service() { runuser -u hydranos -- "$@"; }
+
 # Seed config only on first install; never clobber an existing one.
 if [ ! -f "$CFG/default.toml" ]; then
-    install -m 0600 default.toml.example "$CFG/default.toml"
-    sed -i "s#^data_dir = .*#data_dir = \"$DATA\"#" "$CFG/default.toml"
-    chown hydranos:hydranos "$CFG/default.toml"
+    seed=$(sed "s#^data_dir = .*#data_dir = \"$DATA\"#" default.toml.example)
+    # shellcheck disable=SC2016 # $1 is for the inner shell
+    printf '%s\n' "$seed" | as_service sh -c 'umask 077 && cat > "$1"' sh "$CFG/default.toml"
     echo "hydranos: seeded $CFG/default.toml (data_dir=$DATA)"
 fi
 # The daemon writes its API key and password hash into the config: owner only.
-chmod 0600 "$CFG/default.toml"
+if ! as_service chmod 0600 "$CFG/default.toml"; then
+    echo "hydranos: $CFG/default.toml is not the hydranos account's own file; its mode was left as is" >&2
+    echo "hydranos: check what it is (ls -l $CFG/default.toml), then: chown hydranos: and chmod 600" >&2
+fi
 
 # The unit is installed once. A re-run used to overwrite it, losing any edit;
 # changes belong in a drop-in (systemctl edit hydranos), and a newer shipped

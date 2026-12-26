@@ -292,6 +292,16 @@ pub fn engine_verdict_with(
             "{mode} mode, and it has no proxy, no interface and no allow_direct"
         ))
     };
+    // Such an engine reaches nobody, armed or not: no socket opens on it.
+    let (state, how) = if iface == crate::config::NO_WAY_OUT {
+        let state = match state {
+            Coverage::Blocked => Coverage::Blocked,
+            _ => Coverage::Covered,
+        };
+        (state, "kept off the network: a key of its block in the config file that decides how it leaves cannot be read".into())
+    } else {
+        (state, how)
+    };
     let blocked = (state == Coverage::Blocked).then(|| how.clone());
     Verdict {
         engine: e.id.clone(),
@@ -880,10 +890,7 @@ pub fn set_allow_direct(doc: &str, id: &str, on: bool) -> Result<String, String>
         crate::tomledit::set_agent_session_key(doc, id, "allow_direct", "true")
             .ok_or_else(|| format!("engine {id}: its block was not found in the file"))
     } else {
-        Ok(
-            crate::tomledit::delete_agent_session_key(doc, id, "allow_direct")
-                .unwrap_or_else(|| doc.to_string()),
-        )
+        Ok(crate::config::drop_engine_key(doc, id, "allow_direct"))
     }
 }
 

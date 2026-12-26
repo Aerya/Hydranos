@@ -215,3 +215,102 @@ fn the_window_is_replaced_and_every_other_filter_survives() {
     assert!(q.contains("limit=1000"), "{q}");
     assert!(!q.contains("offset=500"), "the old window must go: {q}");
 }
+
+/// A node whose list answers are `page` and whose selection answers are `sel`.
+async fn listing_node(page: String, sel: String) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().route(
+        "/api/hoard/page",
+        axum::routing::get(move |RawQuery(q): RawQuery| {
+            let hash = q.unwrap_or_default().contains("fields=hash");
+            let body = if hash { sel.clone() } else { page.clone() };
+            async move { ([("content-type", "application/json")], body) }
+        }),
+    );
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (url, task)
+}
+
+fn declare_node(s: &super::testing::TestState, name: &str, url: &str) {
+    let node = crate::store::Node {
+        name: name.into(),
+        url: url.into(),
+        api_key: "k".into(),
+        enabled: true,
+        added_at: 0,
+        fingerprint: String::new(),
+    };
+    s.store.lock().unwrap().put_node(&node).unwrap();
+}
+
+/// A node's page of rows is read within the cap of a JSON answer: one far past
+/// it counts as a node that did not answer, and the page comes without it.
+#[tokio::test]
+async fn a_node_page_past_the_cap_is_left_out_of_the_fleet_page() {
+    let s = super::testing::state_from("fleet-page-cap", "");
+    let small = r#"{"total":1,"filtered":1,"rows":[{"info_hash":"aa","agent":"local-hoard"}]}"#;
+    let (url, _small) = listing_node(small.into(), String::new()).await;
+    declare_node(&s, "small", &url);
+    let page = fleet_page(&s.state, "hoard", "limit=50").await;
+    assert_eq!(page["total"], 1, "a page of an ordinary size is merged");
+
+    let big = format!(
+        r#"{{"total":7,"filtered":7,"rows":[],"pad":[0{}]}}"#,
+        ",0".repeat(10 << 20)
+    );
+    let (url, _big) = listing_node(big, String::new()).await;
+    declare_node(&s, "big", &url);
+    let page = fleet_page(&s.state, "hoard", "limit=50").await;
+    assert_eq!(page["total"], 1, "the oversized page is not decoded");
+}
+
+/// The selection of a large node is legitimately bigger than a page: every
+/// copy of a 200,000-torrent node is still there. What does not
+/// name torrents is not read.
+#[tokio::test]
+async fn a_large_node_selection_is_whole_and_holds_only_torrents() {
+    let s = super::testing::state_from("fleet-selection-cap", "");
+    let n = 200_000;
+    let copies: Vec<String> = (0..n)
+        .map(|i| format!(r#"{{"agent":"local-vpn1","hash":"{i:040x}"}}"#))
+        .collect();
+    let flat: Vec<String> = (0..n).map(|i| format!(r#""{i:040x}""#)).collect();
+    let sel = format!(
+        r#"{{"total":{n},"filtered":{n},"hashes":[{}],"copies":[{}]}}"#,
+        flat.join(","),
+        copies.join(",")
+    );
+    assert!(sel.len() > 16 << 20);
+    let (url, _big) = listing_node("{}".into(), sel).await;
+    declare_node(&s, "big", &url);
+    let v = fleet_page(&s.state, "hoard", "fields=hash").await;
+    assert_eq!(v["copies"].as_array().unwrap().len(), n);
+    assert_eq!(v["copies"][5]["agent"], "big-vpn1");
+    assert_eq!(v["hashes"].as_array().unwrap().len(), n);
+    assert_eq!(v["filtered"], n);
+
+    // An older node answers the flat list alone.
+    let s = super::testing::state_from("fleet-selection-old", "");
+    let ok = "0a".repeat(20);
+    let sel = format!(r#"{{"total":1,"filtered":1,"hashes":["{ok}"]}}"#);
+    let (url, _old) = listing_node("{}".into(), sel).await;
+    declare_node(&s, "old", &url);
+    let v = fleet_page(&s.state, "hoard", "fields=hash").await;
+    assert_eq!(
+        v["copies"],
+        serde_json::json!([{"hash": ok, "agent": "old-hoard"}])
+    );
+
+    // An entry that is no info hash is dropped, the others stay.
+    let s = super::testing::state_from("fleet-selection-junk", "");
+    let sel = format!(
+        r#"{{"total":1,"filtered":1,"hashes":["x"],"copies":[{{"hash":"x","agent":"local-hoard"}},{{"hash":"{ok}","agent":"local-hoard"}}]}}"#
+    );
+    let (url, _junk) = listing_node("{}".into(), sel).await;
+    declare_node(&s, "junk", &url);
+    let v = fleet_page(&s.state, "hoard", "fields=hash").await;
+    assert_eq!(v["hashes"], serde_json::json!([ok]));
+}

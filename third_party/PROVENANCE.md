@@ -1,6 +1,6 @@
 # Vendored crates: provenance
 
-Both crates are published on crates.io and substituted here through
+These crates are published on crates.io and substituted here through
 `[patch.crates-io]` in `typhon-engine/Cargo.toml`. `Cargo.toml.orig` in each
 directory is the upstream manifest, untouched. Every local change is listed
 below; anything a diff shows beyond this list is not ours.
@@ -15,6 +15,7 @@ below; anything a diff shows beyond this list is not ours.
 - `src/dht.rs`: at most 256 `get_peers` requests in flight.
 - `src/dht.rs`: per-request tracing spans at debug level instead of error.
 - `src/dht.rs`: the UDP reader skips `ConnectionReset` instead of stopping (Windows, error 10054).
+- `src/dht.rs`: the UDP reader skips a datagram longer than its buffer instead of stopping (Windows, error 10040).
 - `src/dht.rs`: `SIO_UDP_CONNRESET` off on the DHT socket (Windows).
 - `src/dht.rs`: `DhtConfig::bind_device` pins the socket with `SO_BINDTODEVICE`, and fails where that is not supported.
 - `src/dht.rs`: the node id is 20 random bytes (no client prefix), and the transaction id counter starts at a random value instead of 0.
@@ -25,6 +26,8 @@ below; anything a diff shows beyond this list is not ours.
 - `src/dht.rs`: the queries we are sent are answered at most 30 in a burst then 10 a second per source IP (a token bucket, at most 4096 sources kept, the idlest dropped first); beyond that the query gets no reply. Our own requests are not limited.
 - `src/dht.rs`: an address another node lists in `nodes` or `values` is neither queried nor reported when its port is 0, or it is multicast, broadcast, `0.0.0.0/8` or `240.0.0.0/4`; the local machine and private networks (loopback, RFC 1918, link local, 100.64.0.0/10) only when the node that listed it is on one too. The BEP 42 tie between node id and IP is not enforced.
 - `src/dht.rs`: BEP 33 requests use independent wakeups and merge the filters in arrival order.
+- `src/dht.rs`: a find_node search sends at most 1000 requests, at most 32 nodes are read from one reply, and at most 4 stale buckets are refreshed at once (160 waiting).
+- `src/routing_table.rs`, `src/dht.rs`: an answer, an error or a removal applies to a routing table node only when it comes from that node's own address, not from another address listed under its id.
 
 ## librqbit-dualstack-sockets 0.7.0
 
@@ -32,20 +35,28 @@ below; anything a diff shows beyond this list is not ours.
 - sha256 of the .crate: `f7189f1ff66ca75055137a38b062ba7df9691d071b7172e5090997c62eb4b4de`
 - `Cargo.toml`: `windows-sys` 0.59 under `cfg(windows)`, `Win32_System_IO` included.
 - `src/socket.rs`: `SIO_UDP_CONNRESET` off on new UDP sockets (Windows).
+- `src/socket.rs`: `recv_from` skips a datagram longer than the buffer instead of failing (Windows, error 10040).
+
+## librqbit-utp 0.7.0
+
+- Upstream: https://static.crates.io/crates/librqbit-utp/librqbit-utp-0.7.0.crate
+- sha256 of the .crate: `4f3bfdc73944bc76cab24d5690a98816770040a654c449edf5ff2b9ba22626aa`
+- `src/stream_tx_segments.rs`: an MTU probe taken off the send queue gives its bytes back, so the next segment starts with them.
+- `src/stream_tx_segments.rs`: `calc_pipe` never looks past the end of the send queue.
 
 ## Checking it
 
 From the repository root:
 
 ```sh
-mkdir -p /tmp/prov && for p in librqbit-dht-5.3.1 librqbit-dualstack-sockets-0.7.0; do
+mkdir -p /tmp/prov && for p in librqbit-dht-5.3.1 librqbit-dualstack-sockets-0.7.0 librqbit-utp-0.7.0; do
   curl -fsSL "https://static.crates.io/crates/${p%-*}/$p.crate" -o "/tmp/prov/$p.crate"
   sha256sum "/tmp/prov/$p.crate" && tar xzf "/tmp/prov/$p.crate" -C /tmp/prov
   diff -ru -x target -x .git "/tmp/prov/$p" "third_party/${p%-*}"
 done
 ```
 
-A change to either crate updates this file in the same commit. CI checks it
+A change to any of them updates this file in the same commit. CI checks it
 (`.github/scripts/vendored_guard.py`, job `vendored`): the `.crate` must have the
 sha256 above, a file that differs from it must be listed here, and the files
 that differ are pinned by content in `third_party/vendored.sha256`

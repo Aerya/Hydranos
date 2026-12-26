@@ -49,4 +49,13 @@ check "owner of /opt/hydranos/hydranos" root "$(stat -c %U /opt/hydranos/hydrano
 check "mode of /etc/hydranos/default.toml" 600 "$(stat -c %a /etc/hydranos/default.toml)"
 check "config kept" 1 "$(grep -c '^api_key = "kept"' /etc/hydranos/default.toml)"
 
+echo "== re-run with default.toml a link to a file of root's"
+echo witness > /etc/witness
+chmod 644 /etc/witness
+ln -sf /etc/witness /etc/hydranos/default.toml
+(cd "$stage" && sh ./install.sh >/dev/null 2>&1)
+check "mode of the file the link names" 644 "$(stat -c %a /etc/witness)"
+check "owner of the file the link names" root "$(stat -c %U /etc/witness)"
+check "content of the file the link names" witness "$(cat /etc/witness)"
+
 exit $fail

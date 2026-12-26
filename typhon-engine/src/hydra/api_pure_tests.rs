@@ -104,6 +104,36 @@ fn the_loopback_guard_sees_through_an_ipv6_literal() {
     assert!(!is_loopback_host(&url_host("http://[2001:db8::1]:8199")));
 }
 
+/// The host judged is the one the HTTP client connects to, whatever else the
+/// address carries.
+#[test]
+fn the_host_of_a_url_is_the_one_the_client_would_call() {
+    for u in [
+        "http://x:y@127.0.0.1:9000",
+        "http://x:y@127.0.0.1",
+        "http://u@[::1]:9000",
+        "http:/127.0.0.1:9000",
+        "http:127.0.0.1:9000",
+        r"http:\\127.0.0.1",
+        "http://127.0.0.1:9000?x=//example.com",
+        "http://127.0.0.1#@example.com",
+        "HTTP://LocalHost:9000",
+        "localhost:8199",
+    ] {
+        let host = url_host(u);
+        assert!(
+            is_loopback_host(&host),
+            "{u} reaches loopback, read as {host}"
+        );
+    }
+    assert_eq!(
+        url_host("https://user:pass@nas.example:8199/x"),
+        "nas.example"
+    );
+    assert_eq!(url_host("nas.example:8199"), "nas.example");
+    assert_eq!(url_host("192.0.2.7:8199"), "192.0.2.7");
+}
+
 #[test]
 fn loopback_is_recognised_by_every_spelling_the_ui_offers() {
     for h in [

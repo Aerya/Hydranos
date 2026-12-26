@@ -371,3 +371,98 @@ async fn engine_identity_settings_validate_and_persist_without_mutating_live_ses
     assert!(!loaded.client_identities.contains_key("race"));
     assert_eq!(loaded.daemon.api_key, KEY);
 }
+
+fn log_line(msg: &str) -> crate::logbuf::Entry {
+    crate::logbuf::Entry {
+        ts: String::new(),
+        source: "hydra".into(),
+        level: "INFO".into(),
+        module: "test".into(),
+        msg: msg.into(),
+        seq: 0,
+        unix: now_secs(),
+    }
+}
+
+/// Reads until the stream ends; what it said on the way.
+async fn read_to_the_end(
+    body: &mut axum::body::BodyDataStream,
+    within: std::time::Duration,
+) -> Result<String, String> {
+    let mut seen = String::new();
+    let end = tokio::time::timeout(within, async {
+        while let Some(chunk) = body.next().await {
+            seen.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+        }
+    })
+    .await;
+    match end {
+        Ok(()) => Ok(seen),
+        Err(_) => Err(seen),
+    }
+}
+
+/// A stream opened by a session ends with it: a new password, a new key or a
+/// logout closes what is already open, not only the next request.
+#[tokio::test]
+async fn an_open_stream_ends_with_the_session_that_opened_it() {
+    let s = state_from("sse-revoked", &format!("[daemon]\napi_key = \"{KEY}\"\n"));
+    let mut h = HeaderMap::new();
+    let sid = s.state.sessions.create();
+    h.insert("cookie", format!("SID={sid}").parse().unwrap());
+
+    let logs = stream_logs(State(s.state.clone()), RawQuery(None), h.clone()).await;
+    assert_eq!(logs.status(), StatusCode::OK);
+    let mut logs = logs.into_body().into_data_stream();
+    let events = stream_events(
+        State(s.state.clone()),
+        RawQuery(Some("hydrate=0".into())),
+        h,
+    )
+    .await;
+    assert_eq!(events.status(), StatusCode::OK);
+    let mut events = events.into_body().into_data_stream();
+
+    s.state.logs.push(log_line("before-the-change"));
+    let got = read_until(&mut logs, &["before-the-change"], 5).await;
+    assert!(got.contains("before-the-change"), "{got}");
+    read_until(&mut events, &["\"status_snapshot\""], 5).await;
+
+    s.state.sessions.revoke_all();
+    s.state.logs.push(log_line("after-the-change"));
+    let within = std::time::Duration::from_secs(5);
+    let rest = read_to_the_end(&mut logs, within)
+        .await
+        .unwrap_or_else(|seen| panic!("the log stream outlived its session: {seen}"));
+    assert!(!rest.contains("after-the-change"), "{rest}");
+    if let Err(seen) = read_to_the_end(&mut events, within).await {
+        panic!(
+            "the event stream outlived its session ({} bytes since)",
+            seen.len()
+        );
+    }
+}
+
+/// The same for a stream opened with the key, once the key is another; and a
+/// stream whose credentials still stand goes on.
+#[tokio::test]
+async fn an_open_stream_ends_with_the_key_that_opened_it() {
+    let s = state_from("sse-rotated", &format!("[daemon]\napi_key = \"{KEY}\"\n"));
+    let logs = stream_logs(State(s.state.clone()), RawQuery(None), keyed(KEY)).await;
+    let mut logs = logs.into_body().into_data_stream();
+    // Other people's sessions closing changes nothing for the key.
+    s.state.sessions.revoke_all();
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    s.state.logs.push(log_line("still-here"));
+    let got = read_until(&mut logs, &["still-here"], 5).await;
+    assert!(got.contains("still-here"), "{got}");
+
+    let mut cfg = (*s.state.cfg()).clone();
+    cfg.daemon.api_key = "fedcba9876543210fedcba9876543210".into(); // leak-ok: made up
+    s.state.set_cfg(cfg);
+    s.state.logs.push(log_line("after-the-change"));
+    let rest = read_to_the_end(&mut logs, std::time::Duration::from_secs(5))
+        .await
+        .unwrap_or_else(|seen| panic!("the log stream outlived its key: {seen}"));
+    assert!(!rest.contains("after-the-change"), "{rest}");
+}
