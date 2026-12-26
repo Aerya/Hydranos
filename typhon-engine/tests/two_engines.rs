@@ -490,6 +490,68 @@ async fn a_torrent_completes_from_a_webseed_with_no_peer_at_all() {
     );
 }
 
+/// The engine's download cap holds for a mirror as for the peers: 1 MiB at
+/// 512 KiB/s cannot all arrive at once. Timed from the first request, so the
+/// scan that finds the torrent does not count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_webseed_obeys_the_download_cap() {
+    let data = content().repeat(8);
+    let payload: &'static [u8] = Box::leak(data.clone().into_boxed_slice());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let first: &'static std::sync::OnceLock<std::time::Instant> =
+        Box::leak(Box::new(std::sync::OnceLock::new()));
+    let app = axum::Router::new().route(
+        "/capped.bin",
+        axum::routing::get(move |headers: axum::http::HeaderMap| async move {
+            first.get_or_init(std::time::Instant::now);
+            let range = headers
+                .get(axum::http::header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("bytes="))
+                .and_then(|v| {
+                    let (a, b) = v.split_once('-')?;
+                    Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+                });
+            match range {
+                Some((from, to)) if from <= to && to < payload.len() => (
+                    axum::http::StatusCode::PARTIAL_CONTENT,
+                    payload[from..=to].to_vec(),
+                ),
+                _ => (axum::http::StatusCode::OK, payload.to_vec()),
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}/capped.bin");
+    let torrent = build_torrent_with_urllist("capped.bin", &data, &base);
+    let e = engine("webseed-cap", torrent.clone());
+    e.mgr.rates().engine.down.set_rate(512 * 1024);
+    e.mgr
+        .add_torrent_bytes(
+            &torrent,
+            &e.root.join("data").to_string_lossy(),
+            false,
+            false,
+        )
+        .expect("added");
+    let mut cfg: typhon_engine::config::EngineConfig = toml::from_str("").unwrap();
+    cfg.enable_webseed = true;
+    cfg.webseed_allow_internal = true;
+    typhon_engine::webseed::start(e.mgr.clone(), &cfg);
+
+    let got = file_when_whole(&e.root.join("data").join("capped.bin"), &data).await;
+    assert!(got == data, "the mirror's file never came in whole");
+    let took = first.get().expect("the mirror was asked").elapsed();
+    assert!(
+        took >= Duration::from_secs(1),
+        "1 MiB came in {took:?} under a 512 KiB/s cap"
+    );
+}
+
 /// ⭐ A mirror that serves the WRONG bytes must not have them kept: the piece
 /// hash is the only thing standing between a bad mirror and a corrupt library,
 /// and HTTP has no other guarantee.

@@ -170,13 +170,15 @@ jobs:
         run: |
           shellcheck -s sh entrypoint.sh
           shellcheck tools/interop/run.sh
-          shellcheck -s sh packaging/install.sh packaging/test-install.sh
+          shellcheck -s sh packaging/install.sh packaging/test-install.sh packaging/test-install-links.sh
           shellcheck -s sh install.sh packaging/test-enrol.sh
           shellcheck -s sh packaging/test-unit.sh packaging/test-entrypoint.sh packaging/test-options.sh packaging/test-rollback.sh packaging/test-system-sandbox.sh packaging/test-enrol-register.sh packaging/test-enrol-tls.sh
           shellcheck -s sh packaging/release-notes.sh packaging/test-release-notes.sh
           shellcheck -s sh packaging/changelog-assemble.sh packaging/changelog-guard.sh packaging/test-changelog-assemble.sh
       - name: Bare-metal installer, run as root in a container
         run: sh packaging/test-install.sh
+      - name: Bare-metal installer, nothing done as root on the account's files
+        run: sh packaging/test-install-links.sh
       - name: Node enrolment script, against a stand-in controller
         run: sh packaging/test-enrol.sh
       - name: systemd unit sandboxing, rated by systemd-analyze

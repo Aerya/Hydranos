@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use typhon_engine::torrent::AddDates;
 
 /// Where to reach the client we are taking over from.
 ///
@@ -82,6 +83,11 @@ pub struct QbitTorrent {
     /// Comma-separated, as qBit sends it.
     #[serde(default)]
     pub tags: String,
+    /// Unix seconds. `completion_on` is 0 or negative until it completes.
+    #[serde(default)]
+    pub added_on: i64,
+    #[serde(default)]
+    pub completion_on: i64,
     /// Bytes of every file in the torrent, wanted or not.
     #[serde(default)]
     pub total_size: u64,
@@ -128,6 +134,8 @@ impl Default for QbitTorrent {
             uploaded: 0,
             downloaded: 0,
             tags: String::new(),
+            added_on: 0,
+            completion_on: 0,
             total_size: 0,
             ratio_limit: follow_ratio(),
             seeding_time_limit: follow(),
@@ -645,7 +653,33 @@ impl Qbit {
         } else {
             format!("http://{base}")
         };
-        let mut builder = reqwest::Client::builder().timeout(timeout);
+        // An address that cannot be read is left to the request, which says so.
+        let parsed = reqwest::Url::parse(&base).ok();
+        // The API paths are added to it: after a `?` or a `#` they would not be
+        // part of the path, and another page would be asked for.
+        if parsed
+            .as_ref()
+            .is_some_and(|u| u.query().is_some() || u.fragment().is_some())
+        {
+            return Err(
+                "the qBittorrent URL must be the address of its WebUI alone, without ? or #".into(),
+            );
+        }
+        let host = parsed.and_then(|u| u.host_str().map(str::to_string));
+        let mut builder = reqwest::Client::builder()
+            .timeout(timeout)
+            // A proxy may send http to https, or to another port: the same
+            // host is followed. The credentials and the session are for the
+            // host the user named, and for no other.
+            .redirect(reqwest::redirect::Policy::custom(move |next| {
+                if next.previous().len() > 10 {
+                    next.error("too many redirects")
+                } else if next.url().host_str() == host.as_deref() {
+                    next.follow()
+                } else {
+                    next.stop()
+                }
+            }));
         if creds.insecure {
             // The user said to trust this WebUI's certificate (a self-signed
             // one, as most are). Scoped to this client, which talks to that
@@ -750,10 +784,18 @@ impl Qbit {
             .join("; ");
         let text = short_text(resp).await;
         if !login_accepted(status, &text) {
-            let why = if text.trim().is_empty() {
-                format!("http {status}")
-            } else {
-                text.trim().to_string()
+            // Never the answer itself: whatever is at that address wrote it,
+            // and it may not be a qBittorrent. Its one known refusal is named.
+            let why = match status {
+                200..=299 => "Fails. (wrong username or password)".to_string(),
+                300..=399 => {
+                    format!("http {status} (a redirect to another host is not followed)")
+                }
+                401 => "http 401 (wrong username or password)".to_string(),
+                403 => "http 403 (qBittorrent answers this to an address it has banned \
+                        after too many failed logins)"
+                    .to_string(),
+                _ => format!("http {status}"),
             };
             return Err(LoginFailure {
                 message: format!("qBittorrent refused the login: {why}"),
@@ -1005,6 +1047,26 @@ pub struct Candidate {
     pub size: u64,
     /// What the source client set on this torrent besides where it is.
     pub settings: Settings,
+    /// When the source client got and completed it.
+    pub dates: AddDates,
+}
+
+/// The dates a source client gives, or none where it gives nothing usable: an
+/// unset date is 0 or negative (or `u32::MAX`, from old qBittorrent versions),
+/// and one in the future would make every age negative.
+fn source_dates(added: i64, completed: i64, now: i64) -> AddDates {
+    let usable = |t: i64| Some(t).filter(|t| (1..=now).contains(t));
+    AddDates {
+        added: usable(added),
+        completed: usable(completed),
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// The per-torrent settings an import carries over, and the ones it counts
@@ -1102,6 +1164,7 @@ impl Candidate {
             source: Source::Qbit(t.hash.clone()),
             size: t.total_size,
             settings: Settings::from_qbit(t),
+            dates: source_dates(t.added_on, t.completion_on, unix_now()),
         }
     }
 }
@@ -1768,6 +1831,7 @@ pub struct AddRequest {
     pub note: Option<String>,
     /// Share limits, speed caps and download order, set once it is added.
     pub settings: Settings,
+    pub dates: AddDates,
 }
 
 pub type AddFn = Arc<dyn Fn(AddRequest) -> Result<Added, String> + Send + Sync>;
@@ -1913,6 +1977,7 @@ pub async fn run_job_listed(
                         downloaded: c.downloaded,
                         note,
                         settings: c.settings.clone(),
+                        dates: c.dates,
                     });
                     (added, held)
                 })
@@ -2098,6 +2163,7 @@ mod tests {
             source: Source::Qbit("aa".into()),
             size: 0,
             settings: Default::default(),
+            dates: Default::default(),
         }
     }
 
@@ -2248,6 +2314,34 @@ mod tests {
 
     fn qrow_json(json: &str) -> QbitTorrent {
         serde_json::from_str(json).unwrap()
+    }
+
+    /// #96: the dates qBittorrent gives come along, and a value that is not a
+    /// date (unset, or qBittorrent 4's `u32::MAX`, or a day to come) does not.
+    #[test]
+    fn from_qbit_carries_the_dates_that_are_dates() {
+        let dates = |added: i64, done: i64| {
+            Candidate::from_qbit(&qrow_json(&format!(
+                r#"{{"hash":"ab","added_on":{added},"completion_on":{done}}}"#
+            )))
+            .dates
+        };
+        assert_eq!(
+            dates(1_500_000_000, 1_500_000_600),
+            AddDates {
+                added: Some(1_500_000_000),
+                completed: Some(1_500_000_600),
+            }
+        );
+        assert_eq!(dates(1_500_000_000, -1).completed, None, "not complete");
+        assert_eq!(dates(1_500_000_000, 0).completed, None, "not complete");
+        let max = i64::from(u32::MAX);
+        assert_eq!(dates(max, max), AddDates::default(), "unset, or to come");
+        assert_eq!(
+            Candidate::from_qbit(&qrow_json(r#"{"hash":"ab"}"#)).dates,
+            AddDates::default(),
+            "a listing without them"
+        );
     }
 
     #[test]
@@ -2651,6 +2745,9 @@ pub struct ResumeFacts {
     pub paused: bool,
     pub labels: Vec<String>,
     pub complete: bool,
+    /// Unix seconds; 0 when the file does not say.
+    pub added: i64,
+    pub done: i64,
 }
 
 /// Read a Transmission `.resume` file (bencode).
@@ -2683,6 +2780,8 @@ pub fn resume_facts(data: &[u8], num_pieces: u32) -> Option<ResumeFacts> {
             })
             .unwrap_or_default(),
         complete: false,
+        added: int("added-date"),
+        done: int("done-date"),
     };
     if let Some(progress) = dict.get("progress").and_then(|v| v.as_dict()) {
         let says_all = ["have", "blocks", "pieces"]
@@ -2799,6 +2898,7 @@ pub fn scan_transmission(
             source: Source::File(path),
             size: meta.total_size,
             settings: Default::default(),
+            dates: source_dates(f.added, f.done, unix_now()),
         });
     }
     Ok(out)
@@ -2974,6 +3074,7 @@ mod transmission_tests {
             (10, 20, true, true)
         );
         assert_eq!(f.labels, vec!["a", "b"]);
+        assert_eq!((f.added, f.done), (0, 0), "it gives no date");
         // A pieces bitfield: 4 pieces, all set (0xF0) is complete; 0xE0 is not.
         let bits = |b: u8| {
             let mut v = b"d11:destination1:/8:progressd6:pieces1:".to_vec();
@@ -3013,12 +3114,19 @@ mod transmission_tests {
         std::fs::write(dir.join("torrents/C.c3.torrent"), b"junk").unwrap();
         std::fs::write(
             dir.join("resume/A.a1.resume"),
-            b"d11:destination11:/data/films6:labelsl1:xe8:progressd4:have3:alle8:uploadedi9ee",
+            b"d10:added-datei1500000000e11:destination11:/data/films9:done-datei1500000600e6:labelsl1:xe8:progressd4:have3:alle8:uploadedi9ee",
         )
         .unwrap();
         let s = scan_transmission(&dir, true, true).unwrap();
         assert_eq!(s.cands.len(), 1);
         let a = &s.cands[0];
+        assert_eq!(
+            a.dates,
+            AddDates {
+                added: Some(1_500_000_000),
+                completed: Some(1_500_000_600),
+            }
+        );
         assert_eq!(
             (a.name.as_str(), a.category.as_str(), a.save_path.as_str()),
             ("Alpha", "films", "/data/films")
@@ -3998,6 +4106,7 @@ mod qbit_session_tests {
             source: Source::File(path),
             size: 0,
             settings: Default::default(),
+            dates: Default::default(),
         }
     }
 
@@ -4691,5 +4800,104 @@ mod body_cap_tests {
         assert!(small.len() < 4096);
         assert!(gunzip_within(&small, 4096).is_err());
         assert_eq!(gunzip_within(&small, 1 << 20).unwrap().len(), 1 << 20);
+    }
+
+    /// A server that answers every request with `answer`, and how many it got.
+    async fn canned(answer: String) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                seen.fetch_add(1, Ordering::Relaxed);
+                let answer = answer.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(answer.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                    // What is left of the request: closing over it would reset
+                    // the connection under the answer.
+                    while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        (addr, hits)
+    }
+
+    fn answer(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn at(url: String) -> QbitCreds {
+        QbitCreds {
+            url,
+            username: "u".into(),
+            password: "p".into(),
+            insecure: false,
+        }
+    }
+
+    /// A refused login gives the status, not what the server at that address
+    /// answered: it may be anything, and is not for the caller to read.
+    #[tokio::test]
+    async fn a_refused_login_does_not_quote_the_answer() {
+        for status in [
+            "500 Internal Server Error",
+            "404 Not Found",
+            "403 Forbidden",
+            "401 Unauthorized",
+        ] {
+            let (addr, _) = canned(answer(status, "", "PRIVATE-PAGE")).await;
+            let err = Qbit::login(&at(format!("http://{addr}")))
+                .await
+                .err()
+                .expect("refused");
+            assert!(!err.contains("PRIVATE-PAGE"), "{err}");
+            assert!(err.contains("refused the login"), "{err}");
+            assert!(err.contains(&status[..3]), "{err}");
+        }
+        // qBittorrent's own refusal is still named.
+        let (addr, _) = canned(answer("200 OK", "", "Fails.")).await;
+        let err = Qbit::login(&at(format!("http://{addr}"))).await.err();
+        assert!(err.is_some_and(|e| e.contains("Fails.")));
+    }
+
+    /// The address is a base the API paths are added to: one with a query or a
+    /// fragment would swallow them and ask for another page.
+    #[tokio::test]
+    async fn an_address_with_a_query_or_a_fragment_is_refused_unasked() {
+        let (addr, hits) = canned(answer("200 OK", "", "Ok.")).await;
+        for tail in ["/page#", "/page?", "/page?a=1", "/#/"] {
+            let r = Qbit::login(&at(format!("http://{addr}{tail}"))).await;
+            assert!(r.is_err(), "{tail} was accepted");
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 0, "nothing was asked");
+    }
+
+    /// A redirect to another host is not followed; one on the same host is.
+    #[tokio::test]
+    async fn a_login_is_not_redirected_to_another_host() {
+        let (target, hits) = canned(answer("200 OK", "", "Ok.")).await;
+        let to = |host: &str| {
+            answer(
+                "307 Temporary Redirect",
+                &format!("Location: http://{host}:{}/x\r\n", target.port()),
+                "",
+            )
+        };
+        let (addr, _) = canned(to("localhost")).await;
+        let r = Qbit::login(&at(format!("http://{addr}"))).await;
+        assert_eq!(hits.load(Ordering::Relaxed), 0, "another host was asked");
+        assert!(r.is_err());
+        let (addr, _) = canned(to("127.0.0.1")).await;
+        let r = Qbit::login(&at(format!("http://{addr}"))).await;
+        assert_eq!(r.err(), None, "the same host, another port");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 }

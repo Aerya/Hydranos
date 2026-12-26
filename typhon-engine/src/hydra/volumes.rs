@@ -53,6 +53,10 @@ pub struct Volume {
     pub committed: u64,
     pub torrents: usize,
     pub policy: Policy,
+    /// Why the policy or the quota saved for this volume could not be read.
+    /// `policy` and `quota` are then only what a display falls back to: they
+    /// are not what the operator set, and nothing is removed on them.
+    pub unread: Option<String>,
 }
 
 impl Volume {
@@ -100,6 +104,7 @@ impl Volume {
             committed,
             torrents,
             policy,
+            unread: None,
         }
     }
 
@@ -215,41 +220,61 @@ impl Policy {
 
 const POLICY_PREFIX: &str = "volume_policy:";
 
-/// Read one volume's override, if it has one.
-///
-/// In the store rather than in `default.toml` on purpose: a threshold typed
-/// into the panel has to apply on the NEXT tick, and a TOML value only applies
-/// after a restart. The whole race panel used to carry an "Apply & restart"
-/// button for this reason.
+/// What the operator saved under `key`, `None` when nothing is (or it was
+/// cleared). A store that cannot be read is an error, never "nothing saved".
+fn saved(state: &crate::api::AppState, key: &str) -> Result<Option<String>, String> {
+    let store = match state.store.lock() {
+        Ok(s) => s,
+        Err(e) => e.into_inner(),
+    };
+    store
+        .meta_doc_checked(key)
+        .map(|v| v.filter(|s| !s.trim().is_empty()))
+        .map_err(|e| format!("{key}: {e}"))
+}
+
+/// `policy_checked` for a test: the global default when it cannot be read.
+#[cfg(test)]
 pub fn policy_for(
     state: &crate::api::AppState,
     mount: &str,
     cfg: &crate::config::RaceDrain,
 ) -> Policy {
+    policy_checked(state, mount, cfg).unwrap_or_else(|_| Policy::global(cfg))
+}
+
+/// One volume's policy: its override, or the global default when it has none.
+/// An error when the override is there and cannot be read: the default may
+/// well allow what the operator turned off for this volume.
+///
+/// In the store rather than in `default.toml` on purpose: a threshold typed
+/// into the panel has to apply on the NEXT tick, and a TOML value only applies
+/// after a restart. The whole race panel used to carry an "Apply & restart"
+/// button for this reason.
+pub fn policy_checked(
+    state: &crate::api::AppState,
+    mount: &str,
+    cfg: &crate::config::RaceDrain,
+) -> Result<Policy, String> {
     let mut p = Policy::global(cfg);
     let key = format!("{POLICY_PREFIX}{mount}");
-    let raw = {
-        let store = match state.store.lock() {
-            Ok(s) => s,
-            Err(e) => e.into_inner(),
-        };
-        store.meta_doc(&key)
+    let Some(raw) = saved(state, &key)? else {
+        return Ok(p);
     };
-    let Some(raw) = raw else { return p };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return p;
-    };
-    if let Some(b) = v.get("enabled").and_then(|x| x.as_bool()) {
-        p.enabled = b;
+    let damaged = || format!("{key}: not a drain policy");
+    let doc: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&raw).map_err(|_| damaged())?;
+    if let Some(x) = doc.get("enabled") {
+        p.enabled = x.as_bool().ok_or_else(damaged)?;
     }
-    if let Some(n) = v.get("high").and_then(|x| x.as_i64()) {
-        p.high = n;
+    if let Some(x) = doc.get("high") {
+        p.high = x.as_i64().ok_or_else(damaged)?;
     }
-    if let Some(n) = v.get("low").and_then(|x| x.as_i64()) {
-        p.low = n;
+    if let Some(x) = doc.get("low") {
+        p.low = x.as_i64().ok_or_else(damaged)?;
     }
     p.inherited = false;
-    p
+    Ok(p)
 }
 
 pub fn save_policy(state: &crate::api::AppState, mount: &str, p: &Policy) -> anyhow::Result<()> {
@@ -279,14 +304,21 @@ const QUOTA_PREFIX: &str = "volume_quota:";
 /// out of the global default, and "follow the default" on the watermarks must
 /// not forget how big the slot is.
 pub fn quota_for(state: &crate::api::AppState, mount: &str) -> Option<u64> {
-    let raw = {
-        let store = match state.store.lock() {
-            Ok(s) => s,
-            Err(e) => e.into_inner(),
-        };
-        store.meta_doc(&format!("{QUOTA_PREFIX}{mount}"))
-    }?;
-    raw.trim().parse::<u64>().ok().filter(|q| *q > 0)
+    quota_checked(state, mount).ok().flatten()
+}
+
+/// `quota_for`, but a quota that is there and cannot be read is an error and
+/// not "no quota": the percentages would then be of the whole disk, with the
+/// data of everyone else on it.
+pub fn quota_checked(state: &crate::api::AppState, mount: &str) -> Result<Option<u64>, String> {
+    let key = format!("{QUOTA_PREFIX}{mount}");
+    let Some(raw) = saved(state, &key)? else {
+        return Ok(None);
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(q) => Ok(Some(q).filter(|q| *q > 0)),
+        Err(_) => Err(format!("{key}: not a size")),
+    }
 }
 
 /// Declare, or with `None` drop, a volume's capacity.
@@ -624,9 +656,12 @@ fn build(
 ) -> Option<Volume> {
     let disk = usage(mount)?;
     let id = mount.to_string_lossy().to_string();
-    let policy = policy_for(state, &id, cfg);
-    let quota = quota_for(state, &id);
-    Some(Volume::measure(
+    let policy = policy_checked(state, &id, cfg);
+    let quota = quota_checked(state, &id);
+    let unread = policy.as_ref().err().or(quota.as_ref().err()).cloned();
+    let policy = policy.unwrap_or_else(|_| Policy::global(cfg));
+    let quota = quota.unwrap_or_default();
+    let mut volume = Volume::measure(
         id,
         dev,
         disk,
@@ -635,7 +670,9 @@ fn build(
         tally.committed_within(quota.filter(|q| *q > 0).unwrap_or(disk.1)),
         tally.torrents,
         policy,
-    ))
+    );
+    volume.unread = unread;
+    Some(volume)
 }
 
 #[cfg(test)]

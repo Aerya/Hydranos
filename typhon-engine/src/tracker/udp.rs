@@ -191,7 +191,7 @@ pub(crate) fn reply_body(buf: &[u8], tx: u32, want: u32) -> Result<&[u8], String
     }
     if action == ACTION_ERROR {
         let msg = String::from_utf8_lossy(&buf[8..]);
-        let msg = crate::tracker::http::without_markers(msg.trim_end_matches('\0').trim());
+        let msg = crate::tracker::http::refusal_words(msg.trim_end_matches('\0').trim());
         return Err(format!(
             "tracker: {}",
             if msg.is_empty() {
@@ -256,6 +256,8 @@ pub(crate) fn parse_announce(buf: &[u8], tx: u32, v6: bool) -> Result<AnnounceRe
         peers,
         complete,
         incomplete,
+        // Fixed fields of every BEP 15 answer.
+        swarm_known: true,
         failure: None,
         tracker_id: None,
         warning: None,
@@ -500,10 +502,15 @@ impl Client {
         &self,
         tracker: &str,
         hashes: &[[u8; 20]],
+        mode: IpMode,
     ) -> Result<Vec<super::scrape::ScrapeEntry>, String> {
         let (host, port, _) = split_url(tracker)
             .ok_or_else(|| "udp: not a udp://host:port tracker URL".to_string())?;
-        let v6 = self.resolve(&host, port, false).await.is_err();
+        let v6 = match mode {
+            IpMode::V4 => false,
+            IpMode::V6 => true,
+            IpMode::Auto => self.resolve(&host, port, false).await.is_err(),
+        };
         let fam = self.family(v6)?;
         let to = self.resolve(&host, port, v6).await?;
         let conn = match self
@@ -640,12 +647,14 @@ pub(crate) fn parse_scrape(
 
 /// Scrape a `udp://` tracker from the engine's interface. Refused while the
 /// engine's announces are proxied, exactly as an announce is: sent around
-/// the proxy, it would show the tracker this host's own address.
+/// the proxy, it would show the tracker this host's own address. `mode` is the
+/// family the announces to it are pinned to.
 pub async fn send_scrape_on(
     tracker: &str,
     hashes: &[[u8; 20]],
     device: &str,
     proxy: &str,
+    mode: IpMode,
 ) -> Result<Vec<super::scrape::ScrapeEntry>, String> {
     crate::i2p::validate_tracker(tracker, false)?;
     if super::http::announces_proxied(proxy) {
@@ -655,7 +664,7 @@ pub async fn send_scrape_on(
     if device.is_empty() {
         return CLIENT
             .get_or_init(Client::default)
-            .scrape(tracker, hashes)
+            .scrape(tracker, hashes, mode)
             .await;
     }
     let client = {
@@ -670,7 +679,7 @@ pub async fn send_scrape_on(
             })
             .clone()
     };
-    client.scrape(tracker, hashes).await
+    client.scrape(tracker, hashes, mode).await
 }
 
 #[cfg(test)]

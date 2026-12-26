@@ -84,7 +84,7 @@ pub(crate) fn proxy_for(configured: &str) -> Result<Option<reqwest::Proxy>, Stri
 
 /// Whether this engine's announces go through a proxy. A UDP announce
 /// cannot, and must not go out beside it.
-pub(crate) fn announces_proxied(configured: &str) -> bool {
+pub fn announces_proxied(configured: &str) -> bool {
     effective_proxy(configured).is_some()
 }
 
@@ -98,6 +98,9 @@ pub struct AnnounceResponse {
     pub peers: Vec<SocketAddr>,
     pub complete: u32,
     pub incomplete: u32,
+    /// The answer gave both counts. They are optional in BEP 3: without them
+    /// the two fields above are zero and say nothing about the swarm.
+    pub swarm_known: bool,
     pub failure: Option<String>,
     /// BEP 3 `tracker id`: a token the tracker wants echoed back as
     /// `trackerid=` on every later announce to it. None when it sent none.
@@ -128,6 +131,60 @@ const MAX_RETRY_HINT: std::time::Duration = std::time::Duration::from_secs(24 * 
 pub(crate) fn without_markers(text: &str) -> String {
     text.replace("[retry-", "[retry ")
 }
+
+/// Most characters kept of a tracker's refusal. It is held per torrent, logged
+/// and served by the API for as long as the error lasts.
+const MAX_REASON: usize = 500;
+
+/// Most characters kept of a tracker's warning, which the announcer masks and
+/// cuts further before logging it. Cut between two words, as a refusal is.
+const MAX_WARNING: usize = 4096;
+
+/// A tracker's refusal as it is kept: at most `MAX_REASON` characters, control
+/// characters escaped, unable to pass for one of our markers.
+///
+/// Cut between two words: the announcer masks the keys a refusal quotes, and
+/// would not recognise half of one.
+pub(crate) fn refusal_words(text: &str) -> String {
+    let kept = match cut_at_word(text, MAX_REASON) {
+        None => "(reason too long to show)".to_string(),
+        Some(head) if head.len() == text.len() => escape_controls(head),
+        Some(head) => format!("{}...", escape_controls(head)),
+    };
+    without_markers(&kept)
+}
+
+/// The start of `text`, at most `max` characters, ending between two words.
+/// `None` when it is longer than that and has no space to be cut at.
+fn cut_at_word(text: &str, max: usize) -> Option<&str> {
+    let Some((end, next)) = text.char_indices().nth(max) else {
+        return Some(text);
+    };
+    let head = &text[..end];
+    if next.is_whitespace() {
+        return Some(head);
+    }
+    head.rfind(char::is_whitespace).map(|at| &head[..at])
+}
+
+/// `text` with its control characters escaped: a line break in a tracker's
+/// words would otherwise write a line of its own in a text log.
+fn escape_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Longest `tracker id` kept, in bytes. It is held per torrent and tracker and
+/// sent back in the URL of every later announce, so one that would not fit
+/// there is ignored: cut, it would be another id.
+const MAX_TRACKER_ID: usize = 1024;
 
 /// The retry hint carried by an announce error, if any.
 ///
@@ -167,6 +224,13 @@ pub fn retry_hint(err: &str) -> Option<RetryHint> {
 pub fn announce_key(peer_id: &[u8], info_hash: &[u8; 20]) -> String {
     static SALT: OnceLock<u128> = OnceLock::new();
     key_with_salt(*SALT.get_or_init(rand::random::<u128>), peer_id, info_hash)
+}
+
+/// One address family of a dual-stack announce.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Family {
+    V4,
+    V6,
 }
 
 fn key_with_salt(salt: u128, peer_id: &[u8], info_hash: &[u8; 20]) -> String {
@@ -400,10 +464,20 @@ pub(crate) const MAX_PEERS_PER_ANSWER: usize = 1000;
 /// The body of `resp`, refused past `max` bytes. Read chunk by chunk, so a
 /// server streaming gigabytes costs `max` bytes of memory and not gigabytes.
 pub async fn read_capped(resp: reqwest::Response, max: usize) -> Result<Vec<u8>, String> {
+    read_capped_noting(resp, max, |_| {}).await
+}
+
+/// `read_capped`, telling `note` how many bytes came, chunk by chunk: those of
+/// a body that then fails were received all the same.
+pub(crate) async fn read_capped_noting(
+    resp: reqwest::Response,
+    max: usize,
+    note: impl FnMut(usize),
+) -> Result<Vec<u8>, String> {
     if resp.content_length().is_some_and(|n| n > max as u64) {
         return Err(format!("larger than {max} bytes"));
     }
-    let (body, more) = read_prefix(resp, max).await?;
+    let (body, more) = read_prefix_noting(resp, max, note).await?;
     if more {
         return Err(format!("larger than {max} bytes"));
     }
@@ -412,8 +486,16 @@ pub async fn read_capped(resp: reqwest::Response, max: usize) -> Result<Vec<u8>,
 
 /// At most `max` bytes of `resp`'s body, and whether there was more.
 pub(crate) async fn read_prefix(
+    resp: reqwest::Response,
+    max: usize,
+) -> Result<(Vec<u8>, bool), String> {
+    read_prefix_noting(resp, max, |_| {}).await
+}
+
+async fn read_prefix_noting(
     mut resp: reqwest::Response,
     max: usize,
+    mut note: impl FnMut(usize),
 ) -> Result<(Vec<u8>, bool), String> {
     let mut out = Vec::new();
     while let Some(chunk) = resp
@@ -421,6 +503,7 @@ pub(crate) async fn read_prefix(
         .await
         .map_err(|e| fmt_err_chain(&e.without_url()))?
     {
+        note(chunk.len());
         let room = max - out.len();
         if chunk.len() > room {
             out.extend_from_slice(&chunk[..room]);
@@ -448,7 +531,7 @@ pub(crate) fn parse_announce_response(data: &[u8]) -> Result<AnnounceResponse, S
     // sends it as an integer or raw bytes is still refusing us.
     if let Some(reason) = dict.get("failure reason") {
         let msg = text_of(reason).unwrap_or_else(|| "(unreadable failure reason)".into());
-        let msg = without_markers(&msg);
+        let msg = refusal_words(&msg);
         // BEP 31: a refusal may say when to come back, or never to.
         let hint = match dict.get("retry in") {
             Some(v) if v.as_int().is_some() => {
@@ -486,14 +569,22 @@ pub(crate) fn parse_announce_response(data: &[u8]) -> Result<AnnounceResponse, S
     };
     let complete = count("complete");
     let incomplete = count("incomplete");
+    let swarm_known = ["complete", "incomplete"]
+        .iter()
+        .all(|k| dict.get(k).and_then(|v| v.as_int()).is_some_and(|n| n >= 0));
 
     let tracker_id = dict
         .get("tracker id")
         .and_then(text_of)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty() && s.len() <= MAX_TRACKER_ID);
     let warning = dict
         .get("warning message")
         .and_then(text_of)
+        .map(|s| {
+            cut_at_word(&s, MAX_WARNING)
+                .unwrap_or("(warning too long to show)")
+                .to_string()
+        })
         .filter(|s| !s.is_empty());
 
     // Parse compact peers (6 bytes each: 4 IP + 2 port)
@@ -558,6 +649,7 @@ pub(crate) fn parse_announce_response(data: &[u8]) -> Result<AnnounceResponse, S
         peers,
         complete,
         incomplete,
+        swarm_known,
         failure: None,
         tracker_id,
         warning,
@@ -714,10 +806,11 @@ async fn send_announce_family(
 /// Merge two answers about the same swarm.
 ///
 /// The counts come from the tracker and are identical either way, so the v4
-/// answer is the base and v6 only contributes peers the v4 list did not carry.
+/// answer is the base and v6 only contributes peers the v4 list did not carry,
+/// and the counts when only it gave them.
 /// One family failing is not a failure: an A-only tracker has no v6 to reach
 /// and a AAAA-only one has no v4, and both are normal.
-pub(crate) fn merge_announce(
+pub fn merge_announce(
     v4: Result<AnnounceResponse, String>,
     v6: Result<AnnounceResponse, String>,
 ) -> Result<AnnounceResponse, String> {
@@ -731,6 +824,10 @@ pub(crate) fn merge_announce(
                 if seen.insert(p) {
                     a.peers.push(p);
                 }
+            }
+            if !a.swarm_known && b.swarm_known {
+                (a.complete, a.incomplete) = (b.complete, b.incomplete);
+                a.swarm_known = true;
             }
             if a.tracker_id.is_none() {
                 a.tracker_id = b.tracker_id;
@@ -787,20 +884,31 @@ pub async fn send_announce_on(
     merge_announce(a, b)
 }
 
+/// The wait a `Retry-After` value asks for, in seconds: a number of seconds
+/// or an HTTP date (RFC 9110). A date already past asks for no wait.
+fn retry_after_secs(value: &str, now: std::time::SystemTime) -> Option<u64> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(seconds);
+    }
+    let until = httpdate::parse_http_date(value).ok()?;
+    Some(until.duration_since(now).map_or(0, |wait| wait.as_secs()))
+}
+
 /// The error for a non-2xx answer.
 ///
 /// Up to 200 characters of body: a tracker's own reason for a 403 or a 502 is
 /// the only thing that tells an operator whether they are banned or merely
-/// behind a broken CDN. A `Retry-After` in seconds (RFC 9110) is carried as a
-/// marker, so the runner waits as long as the tracker asked rather than as
-/// long as it guesses.
+/// behind a broken CDN. A `Retry-After` (RFC 9110, seconds or a date) is
+/// carried as a marker, so the runner waits as long as the tracker asked
+/// rather than as long as it guesses.
 async fn http_error(resp: reqwest::Response) -> String {
     let st = resp.status();
     let retry_after = resp
         .headers()
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok());
+        .and_then(|v| retry_after_secs(v, std::time::SystemTime::now()));
     // 200 characters are at most 800 bytes of UTF-8: nothing past that is read.
     let (body, _) = read_prefix(resp, 800).await.unwrap_or_default();
     let text = String::from_utf8_lossy(&body);
@@ -810,7 +918,7 @@ async fn http_error(resp: reqwest::Response) -> String {
         .chars()
         .take(200)
         .collect();
-    let snip = without_markers(&snip);
+    let snip = without_markers(&escape_controls(&snip));
     // A page that only repeats the status ("429 Too Many Requests") says
     // nothing the status does not.
     let head = match snip.trim() {
@@ -1033,6 +1141,7 @@ mod announce_wire_tests {
                 .collect(),
             complete: 0,
             incomplete: 0,
+            swarm_known: false,
             failure: None,
             tracker_id: None,
             warning: None,
@@ -1572,6 +1681,7 @@ mod announce_wire_tests {
             peers: vec![],
             complete: 0,
             incomplete: 0,
+            swarm_known: false,
             failure: None,
             tracker_id: id.map(String::from),
             warning: None,
@@ -1579,6 +1689,22 @@ mod announce_wire_tests {
         let m = merge_announce(Ok(mk(60, None)), Ok(mk(300, Some("t")))).unwrap();
         assert_eq!(m.min_interval, 300);
         assert_eq!(m.tracker_id.as_deref(), Some("t"));
+    }
+
+    /// RFC 9110 lets `Retry-After` be a date as well as a number of seconds.
+    #[test]
+    fn a_retry_after_given_as_a_date_is_read_as_the_wait_until_then() {
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_796_820_000);
+        let date = httpdate::fmt_http_date(now + std::time::Duration::from_secs(120));
+        assert_eq!(retry_after_secs(&date, now), Some(120));
+        assert_eq!(retry_after_secs("90", now), Some(90));
+        let past = httpdate::fmt_http_date(now - std::time::Duration::from_secs(5));
+        assert_eq!(
+            retry_after_secs(&past, now),
+            Some(0),
+            "a date gone by is no wait"
+        );
+        assert_eq!(retry_after_secs("soon", now), None);
     }
 }
 
@@ -1752,5 +1878,96 @@ mod forged_marker_tests {
             Some(RetryHint::After(std::time::Duration::from_secs(300))),
             "{e}"
         );
+    }
+}
+
+#[cfg(test)]
+mod refusal_text_tests {
+    use super::*;
+
+    fn refusal(reason: &str) -> String {
+        let body = format!("d14:failure reason{}:{reason}e", reason.len());
+        parse_announce_response(body.as_bytes()).unwrap_err()
+    }
+
+    /// ⭐ A tracker's refusal is kept per torrent, logged and served: it is cut,
+    /// on a word so that half a key is never left, and holds no line break.
+    #[test]
+    fn a_refusal_is_cut_and_holds_no_control_character() {
+        let err = refusal(&"spam\nforged ".repeat(20_000));
+        assert!(err.len() < 1000, "{} bytes", err.len());
+        assert!(!err.chars().any(char::is_control), "{err}");
+        assert!(err.starts_with("tracker: spam\\nforged"), "{err}");
+
+        // A key across the cut goes whole.
+        for pad in 440..520 {
+            let err = refusal(&format!("{} 0123456789abcdef tail", "x".repeat(pad)));
+            assert!(
+                err.contains("0123456789abcdef") || !err.contains("0123"),
+                "half a key at {pad}: {err}"
+            );
+        }
+        assert!(refusal(&"x".repeat(200_000)).len() < 1000);
+        assert_eq!(
+            refusal("unregistered torrent"),
+            "tracker: unregistered torrent"
+        );
+
+        let body = format!(
+            "d8:intervali1800e15:warning message200000:{}e",
+            "w ".repeat(100_000)
+        );
+        let r = parse_announce_response(body.as_bytes()).unwrap();
+        assert!(
+            r.warning.unwrap().len() < 10_000,
+            "a warning is bounded too"
+        );
+
+        // Nor is half a key left at the end of a warning.
+        for pad in 4070..4100 {
+            let text = format!("{} 0123456789abcdef tail", "x".repeat(pad));
+            let body = format!("d8:intervali1800e15:warning message{}:{text}e", text.len());
+            let r = parse_announce_response(body.as_bytes()).unwrap();
+            let kept = r.warning.unwrap();
+            assert!(
+                kept.contains("0123456789abcdef") || !kept.contains("0123"),
+                "half a key at {pad}"
+            );
+        }
+    }
+
+    /// The same words over UDP and from a scrape.
+    #[test]
+    fn a_refusal_over_udp_or_from_a_scrape_is_cleaned_too() {
+        let long = "spam\nforged ".repeat(300);
+        let mut buf = vec![0, 0, 0, 3, 0, 0, 0, 7];
+        buf.extend_from_slice(long.as_bytes());
+        let udp = crate::tracker::udp::reply_body(&buf, 7, 1).unwrap_err();
+        let body = format!("d14:failure reason{}:{long}e", long.len());
+        let scrape = crate::tracker::scrape::parse_http_scrape(body.as_bytes())
+            .map(|v| v.len())
+            .unwrap_err();
+        for err in [udp, scrape] {
+            assert!(err.starts_with("tracker: spam"), "{err}");
+            assert!(err.len() < 1000, "{} bytes", err.len());
+            assert!(!err.chars().any(char::is_control), "{err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tracker_id_tests {
+    use super::*;
+
+    /// ⭐ A `tracker id` is kept per tracker and sent back in the URL: one no
+    /// URL could carry is ignored, an ordinary one is kept whole.
+    #[test]
+    fn an_oversized_tracker_id_is_ignored() {
+        let id = |n: usize| {
+            let body = format!("d8:intervali1800e10:tracker id{n}:{}e", "i".repeat(n));
+            parse_announce_response(body.as_bytes()).unwrap().tracker_id
+        };
+        assert_eq!(id(500_000).map(|s| s.len()), None);
+        assert_eq!(id(1024).map(|s| s.len()), Some(1024));
     }
 }

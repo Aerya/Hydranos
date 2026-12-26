@@ -68,3 +68,82 @@ fn a_normal_selection_still_parses() {
     assert_eq!(req.exclude, vec!["cc"]);
     assert!(!req.all);
 }
+
+const KEY: &str = "0123456789abcdef0123456789abcdef";
+
+/// One torrent held by the race and the hoard, a row each.
+fn held_twice(tag: &str) -> (super::testing::TestState, String) {
+    let s = super::testing::state_from(tag, &format!("[daemon]\napi_key = \"{KEY}\"\n"));
+    let bytes = format!(
+        "d4:infod6:lengthi16384e4:name5:alpha12:piece lengthi16384e6:pieces20:{}ee",
+        "B".repeat(20)
+    )
+    .into_bytes();
+    let mut hash = String::new();
+    for engine in ["race", "hoard"] {
+        hash = add_torrent_bytes(&s.state, &bytes, "", "/tmp", "", true, true, engine)
+            .unwrap()
+            .0;
+    }
+    for engine in ["race", "hoard"] {
+        s.state
+            .store
+            .lock()
+            .unwrap()
+            .set_paused(&hash, engine, false)
+            .unwrap();
+    }
+    (s, hash)
+}
+
+fn is_stopped(s: &super::testing::TestState, hash: &str, engine: &str) -> bool {
+    let store = s.state.store.lock().unwrap();
+    store
+        .paused_hashes(engine)
+        .unwrap()
+        .iter()
+        .any(|h| h == hash)
+}
+
+/// A stop sent to one engine is that engine's: the copy another one holds
+/// keeps its own, and the counts are of the torrents that were named.
+#[tokio::test]
+async fn a_bulk_stop_or_start_is_for_the_engine_it_names() {
+    let (s, hash) = held_twice("bulk-one-engine");
+    let body = |action: &str| serde_json::json!({"action": action, "hashes": [&hash]}).to_string();
+
+    let v = super::testing::body_json(bulk_action(&s.state, "hoard", &body("stop")).await).await;
+    assert!(is_stopped(&s, &hash, "hoard"), "{v}");
+    assert!(!is_stopped(&s, &hash, "race"), "the other copy: {v}");
+    assert_eq!(
+        (&v["matched"], &v["applied"], &v["failed"]),
+        (&1.into(), &1.into(), &0.into()),
+        "{v}"
+    );
+
+    // The race copy stopped by hand stays stopped when the hoard's starts.
+    s.state
+        .store
+        .lock()
+        .unwrap()
+        .set_paused(&hash, "race", true)
+        .unwrap();
+    let v = super::testing::body_json(bulk_action(&s.state, "hoard", &body("start")).await).await;
+    assert!(!is_stopped(&s, &hash, "hoard"), "{v}");
+    assert!(is_stopped(&s, &hash, "race"), "restarted: {v}");
+}
+
+/// The store refuses the write: an error, and the engine is left as the store
+/// still says it is.
+#[tokio::test]
+async fn a_bulk_start_the_store_refuses_is_an_error_and_starts_nothing() {
+    let (s, hash) = held_twice("bulk-refused");
+    let t = find_copy(&s.state, "hoard", &hash).expect("held");
+    let paused = || t.is_paused.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(paused(), "added stopped");
+    s.state.store.break_connections_for_tests();
+    let body = serde_json::json!({"action": "start", "hashes": [&hash]}).to_string();
+    let r = bulk_action(&s.state, "hoard", &body).await;
+    assert!(paused(), "started although nothing was written");
+    assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}

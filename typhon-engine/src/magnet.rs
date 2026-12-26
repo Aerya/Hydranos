@@ -17,6 +17,7 @@ use librqbit_dht::Id20;
 use tracing::{debug, info, warn};
 
 use crate::config::EngineConfig;
+use crate::torrent::meta::{draw_peer_id_tail, PEER_ID_TAIL};
 
 /// How long we spend collecting peers before giving up on discovery.
 pub const DISCOVERY_BUDGET: Duration = Duration::from_secs(20);
@@ -71,6 +72,14 @@ impl Drop for Job {
     }
 }
 
+/// The random part of the peer id one magnet presents, and whether the torrent
+/// it becomes may take it over.
+struct Identity {
+    tail: [u8; PEER_ID_TAIL],
+    /// The last resolution got the dict, and so has already sent its `stopped`.
+    resolved: bool,
+}
+
 /// The magnet resolutions in flight for ONE engine.
 ///
 /// Keyed by info hash, which was unambiguous while one engine meant one
@@ -80,6 +89,11 @@ impl Drop for Job {
 #[derive(Default)]
 pub struct MagnetJobs {
     map: Mutex<HashMap<[u8; 20], Job>>,
+    /// The peer id tail of each magnet, kept from one attempt to the next and
+    /// until its torrent takes it (`take_resolved_tail`), so the trackers and
+    /// peers see one client from the first announce of the magnet on. Locked
+    /// after `map` when both are held.
+    identities: Mutex<HashMap<[u8; 20], Identity>>,
     /// The engine's peer policy, so the peers a resolution dials follow
     /// `peer_encryption` like the torrent's own dials do.
     policy: Arc<crate::peer::extension::PeerPolicy>,
@@ -98,6 +112,11 @@ impl MagnetJobs {
     fn set_state(&self, info_hash: [u8; 20], id: u64, state: JobState) {
         if let Ok(mut map) = self.map.lock() {
             if let Some(job) = map.get_mut(&info_hash).filter(|j| j.id == id) {
+                if matches!(state, JobState::Done(_)) {
+                    if let Some(i) = self.identities().get_mut(&info_hash) {
+                        i.resolved = true;
+                    }
+                }
                 job.state = state;
             }
         }
@@ -115,7 +134,42 @@ impl MagnetJobs {
         Some(job.state.clone())
     }
 
-    /// Forget a job, so its dict stops occupying memory once collected.
+    fn identities(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 20], Identity>> {
+        self.identities.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The peer id tail a new resolution of `info_hash` presents: the one its
+    /// earlier attempts did, or a new one.
+    fn tail_for(&self, info_hash: [u8; 20]) -> [u8; PEER_ID_TAIL] {
+        let mut identities = self.identities();
+        let identity = identities.entry(info_hash).or_insert_with(|| Identity {
+            tail: draw_peer_id_tail(),
+            resolved: false,
+        });
+        identity.resolved = false;
+        identity.tail
+    }
+
+    /// The peer id tail for the torrent being added under `info_hash`, if a
+    /// magnet for it has resolved. None while one is still resolving (the
+    /// .torrent was added by hand meanwhile): that job has yet to send its
+    /// `stopped`, which under a shared id would end the torrent's own session.
+    pub fn take_resolved_tail(&self, info_hash: &[u8; 20]) -> Option<[u8; PEER_ID_TAIL]> {
+        let mut identities = self.identities();
+        if !identities.get(info_hash)?.resolved {
+            return None;
+        }
+        identities.remove(info_hash).map(|i| i.tail)
+    }
+
+    /// `forget`, and the magnet's peer id with it: the request itself is gone.
+    pub fn discard(&self, info_hash: &[u8; 20]) {
+        self.forget(info_hash);
+        self.identities().remove(info_hash);
+    }
+
+    /// Forget a job, so its dict stops occupying memory once collected. The
+    /// magnet's peer id stays, for its next attempt or its torrent.
     pub fn forget(&self, info_hash: &[u8; 20]) {
         if let Ok(mut map) = self.map.lock() {
             map.remove(info_hash);
@@ -188,7 +242,7 @@ impl MagnetJobs {
                 .or_else(|| bindings.first()),
             None => bindings.first(),
         };
-        let (peer_id, egress, port) = match binding {
+        let (mut peer_id, egress, port) = match binding {
             Some(b) => (b.peer_id, b.egress.clone(), b.advertised_port),
             None => {
                 self.set_state(
@@ -199,6 +253,10 @@ impl MagnetJobs {
                 return true;
             }
         };
+
+        // The magnet's own id under the client's fingerprint, not the engine's:
+        // the torrent it becomes keeps it (`take_resolved_tail`).
+        peer_id[20 - PEER_ID_TAIL..].copy_from_slice(&self.tail_for(info_hash));
 
         // The magnet's announces go where the engine's do: through its proxy
         // when it has one. A magnet announced directly would hand the tracker
@@ -602,7 +660,48 @@ impl Drop for Departure {
 /// keeps such a torrent off the DHT. The `private` flag that says so is in the
 /// info dict, which is what we do not have yet.
 fn may_ask_dht(trackers: &[String]) -> bool {
-    !trackers.iter().any(|t| crate::tracker::carries_key(t))
+    !trackers
+        .iter()
+        .any(|t| crate::tracker::carries_key(t) || may_carry_key(t))
+}
+
+/// Whether a tracker URL may hold a key `carries_key` does not recognise: a
+/// parameter named like one, whatever its value, or a path segment or value
+/// that is 16 digits or hex letters, or 32 letters. Asked before the DHT only:
+/// there a doubt costs a public magnet one source of peers, and the other way
+/// round it publishes a private torrent's hash with our address.
+fn may_carry_key(tracker_url: &str) -> bool {
+    const NAMES: [&str; 13] = [
+        "passkey",
+        "pass_key",
+        "torrent_pass",
+        "authkey",
+        "auth_key",
+        "auth",
+        "apikey",
+        "api_key",
+        "key",
+        "secret",
+        "token",
+        "pid",
+        "uk",
+    ];
+    let shaped = |s: &str| {
+        (s.len() >= 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            || (s.len() >= 32 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+    };
+    let Some((_, rest)) = tracker_url.split_once("://") else {
+        return false;
+    };
+    let rest = rest.split('#').next().unwrap_or("");
+    let (base, query) = rest.split_once('?').unwrap_or((rest, ""));
+    base.split('/').skip(1).any(shaped)
+        || query
+            .split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .any(|(name, v)| {
+                shaped(v) || (!v.is_empty() && NAMES.iter().any(|n| name.eq_ignore_ascii_case(n)))
+            })
 }
 
 /// Ask the DHT for peers, bounded by the discovery budget.
@@ -684,6 +783,33 @@ mod tests {
         }
     }
 
+    /// A key is not always letters and digits mixed: digits alone, hex or a
+    /// long run of letters alone, or a short one under a parameter that names
+    /// it keep the hash off the DHT too. What public trackers write does not.
+    #[test]
+    fn a_magnet_key_of_any_shape_keeps_it_off_the_dht() {
+        for private in [
+            "https://t.example/announce?passkey=12345678901234567890", // leak-ok: made up
+            "https://t.example/12345678901234567890/announce",
+            "https://t.example/abcdefabcdefabcdef/announce",
+            "https://t.example/QwErTyUiOpAsDfGhJkLzXcVbNmQwErTy/announce",
+            "https://t.example/announce.php?pid=a1b2c3",
+            "udp://t.example:1337/announce?authkey=short",
+        ] {
+            assert!(!may_ask_dht(&[private.to_string()]), "{private}");
+        }
+        for public in [
+            "udp://t.example:1337/announce",
+            "http://t.example/announce.php",
+            "http://t.example:80/public-tracker-announce",
+            "http://t.example/publictrackerannounce",
+            "https://t.example/tracker2/announce?compact=1&passkey=",
+            "wss://t.example",
+        ] {
+            assert!(may_ask_dht(&[public.to_string()]), "{public}");
+        }
+    }
+
     fn ih(n: u8) -> [u8; 20] {
         [n; 20]
     }
@@ -760,6 +886,36 @@ mod tests {
     fn forgetting_a_job_that_never_existed_is_not_an_error() {
         let jobs = Arc::new(MagnetJobs::default());
         jobs.forget(&ih(7));
+    }
+
+    /// The id outlives a failed attempt, is handed over only once the dict is
+    /// in (and only once), and goes with the request.
+    #[tokio::test]
+    async fn a_magnets_peer_id_lasts_until_its_torrent_takes_it() {
+        let jobs = Arc::new(MagnetJobs::default());
+        let begin = || {
+            assert!(jobs.start(ih(4), vec![], vec![], &test_config(), None, None));
+            let id = jobs.map.lock().unwrap()[&ih(4)].id;
+            (id, jobs.identities()[&ih(4)].tail)
+        };
+        let (id, first) = begin();
+        assert_eq!(jobs.take_resolved_tail(&ih(4)), None, "still resolving");
+        jobs.set_state(ih(4), id, JobState::Failed("no peers found".into()));
+        assert_eq!(jobs.take_resolved_tail(&ih(4)), None, "it failed");
+        jobs.forget(&ih(4));
+
+        let (id, second) = begin();
+        assert_eq!(second, first, "the next attempt is the same peer");
+        jobs.set_state(ih(4), id, JobState::Done(vec![1]));
+        jobs.forget(&ih(4));
+        assert_eq!(jobs.take_resolved_tail(&ih(4)), Some(first));
+        assert_eq!(jobs.take_resolved_tail(&ih(4)), None, "taken once");
+
+        let (_, third) = begin();
+        assert_ne!(third, first, "a new request is a new peer");
+        jobs.discard(&ih(4));
+        assert!(jobs.state_of(&ih(4)).is_none());
+        assert!(jobs.identities().is_empty(), "nothing is left of it");
     }
 
     /// `set_state` addresses a job by hash; with no such job there is nothing

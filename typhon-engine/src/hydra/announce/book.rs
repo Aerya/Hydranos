@@ -14,12 +14,21 @@
 use std::time::Duration;
 
 use typhon_engine::torrent::meta::{
-    class_code, tracker_key, TrackerSlot, ANNOUNCE_EVENT_COMPLETED, ANNOUNCE_EVENT_STOPPED,
+    class_code, other_family_key, tracker_family_key, TrackerSlot, ANNOUNCE_EVENT_COMPLETED,
+    ANNOUNCE_EVENT_STOPPED,
 };
-use typhon_engine::tracker::http::{retry_hint, AnnounceResponse, RetryHint};
+use typhon_engine::tracker::http::{retry_hint, AnnounceResponse, Family, RetryHint};
 
 /// The interval of a tracker that states none: the runner's default wait.
 const DEFAULT_PACE: u32 = 30 * 60;
+
+/// How long a tracker that answered no is left alone: the wait it gets when it
+/// is the torrent's only tracker, less a minute so that a pass coming back
+/// after that very wait finds it open.
+const REFUSED_PACE: i64 = DEFAULT_PACE as i64 - 60;
+/// The same while the torrent downloads in a race: a tracker still taking the
+/// upload in is worth asking sooner.
+const REFUSED_PACE_RACING: i64 = 5 * 60;
 
 /// What to do with one tracker on this pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,9 +50,20 @@ pub enum Why {
     Quiet,
 }
 
-/// The slot for a tracker URL, created on first contact.
+/// The v4 slot for a tracker URL, created on first contact.
+#[cfg(test)]
 pub fn slot_mut<'a>(book: &'a mut Vec<TrackerSlot>, url: &str) -> &'a mut TrackerSlot {
-    let key = tracker_key(url);
+    slot_mut_family(book, url, Family::V4)
+}
+
+/// The slot of one address family for a tracker URL, created on first
+/// contact. Each family keeps its own events, floors and tracker id.
+pub fn slot_mut_family<'a>(
+    book: &'a mut Vec<TrackerSlot>,
+    url: &str,
+    family: Family,
+) -> &'a mut TrackerSlot {
+    let key = tracker_family_key(url, family);
     if let Some(i) = book.iter().position(|s| s.key == key) {
         return &mut book[i];
     }
@@ -52,6 +72,18 @@ pub fn slot_mut<'a>(book: &'a mut Vec<TrackerSlot>, url: &str) -> &'a mut Tracke
         ..Default::default()
     });
     book.last_mut().expect("just pushed")
+}
+
+/// Drop what a tracker said over a family we no longer announce to it -- the
+/// host pinned to the other one, a proxy added: nothing will update that slot
+/// again, and its last word would count in the torrent's error for good.
+pub fn forget_other_families(book: &mut Vec<TrackerSlot>, url: &str, announced: &[Family]) {
+    for family in [Family::V4, Family::V6] {
+        if !announced.contains(&family) {
+            let key = tracker_family_key(url, family);
+            book.retain(|s| s.key != key);
+        }
+    }
 }
 
 /// File the events the engine raised onto the trackers they are owed to.
@@ -76,7 +108,8 @@ pub fn file_owed(book: &mut [TrackerSlot], owed: u8, paused: bool) {
 /// Order matters and is the whole of the rule set:
 /// - events already owed go out first and are exempt from the floor and the
 ///   tier: they are one-shot, and `completed` before `stopped` so a download
-///   finished and stopped in one breath still counts as a snatch;
+///   finished and stopped in one breath still counts as a snatch. An owed
+///   `completed` still waits out `retry in` and `Retry-After`: it is kept;
 /// - a paused torrent says nothing else;
 /// - in hoard mode, a tracker behind one that already has us is left alone;
 /// - BEP 31 `retry in` and `Retry-After` are a floor nothing crosses;
@@ -91,11 +124,15 @@ pub fn step(slot: &TrackerSlot, now: i64, tier_done: bool, paused: bool, forced:
     if slot.disabled {
         return Step::Skip(Why::Disabled);
     }
-    if slot.completed_owed && slot.started {
+    let completed_owed = slot.completed_owed && slot.started;
+    if completed_owed && now >= slot.hint_until {
         return Step::Send("completed");
     }
     if slot.stopped_owed {
         return Step::Send("stopped");
+    }
+    if completed_owed {
+        return Step::Skip(Why::Floor);
     }
     if paused {
         return Step::Skip(Why::Quiet);
@@ -112,6 +149,25 @@ pub fn step(slot: &TrackerSlot, now: i64, tier_done: bool, paused: bool, forced:
         return Step::Send("started");
     }
     Step::Send("")
+}
+
+/// Whether a due family goes out while the other one of its tracker does not:
+/// `held` by a floor that will end, or `retired` by `retry in: never`.
+///
+/// One the tracker answered last time does. One that failed waits for the held
+/// one: a v6 half with no AAAA record or no route would otherwise go out alone
+/// at every pass, and charge its failures to a tracker that answers fine over
+/// v4. Beside a retired one there is no time to wait for, so only a family that
+/// never answered stays quiet.
+///
+/// Read from the two slots and never written to `not_before`: that is what the
+/// TRACKER asked for, and `all_open` makes a port change wait for it.
+pub fn goes_alone(slot: &TrackerSlot, held: bool, retired: bool) -> bool {
+    if slot.last_ok == 0 {
+        !held && !retired
+    } else {
+        !held || slot.last_class == 0
+    }
 }
 
 /// Record what one announce to this tracker achieved.
@@ -191,6 +247,34 @@ pub fn record(
             }
         }
     }
+}
+
+/// Give a tracker that answered no a pace: another tracker's short interval
+/// brings the pass back, not this one's announce with it. Never longer than
+/// the interval it stated itself. Same floor as `min interval`: a person's
+/// re-announce and a new session cross it. One that said itself when to come
+/// back (`retry in`, `Retry-After`) is taken at its word instead.
+pub fn hold_refused(slot: &mut TrackerSlot, now: i64, racing: bool) {
+    if now < slot.hint_until {
+        return;
+    }
+    let own = match slot.pace {
+        0 => REFUSED_PACE,
+        p => i64::from(p).min(REFUSED_PACE),
+    };
+    let hold = if racing {
+        own.min(REFUSED_PACE_RACING)
+    } else {
+        own
+    };
+    slot.not_before = slot.not_before.max(now + hold);
+}
+
+/// Whether the last word of this tracker is a failure, and not a request to
+/// wait (`retry in`, `Retry-After`) still running: its floor is then ours, not
+/// the sign that it has us.
+fn failed_last(slot: &TrackerSlot, now: i64) -> bool {
+    slot.last_class != 0 && now >= slot.hint_until
 }
 
 /// The breaker would not let an announce go to this tracker: it is down as far
@@ -322,19 +406,47 @@ pub fn registration_pending(book: &[TrackerSlot], max_attempts: u8) -> bool {
 ///
 /// A tracker we are registered with and that asked for quiet is up: moving
 /// to the next tier would register us twice. One that never answered is not
-/// holding us, and the next tier is exactly what it is for.
-pub fn holds_us(slot: &TrackerSlot, why: Why) -> bool {
-    why == Why::Floor && slot.started
+/// holding us, and the next tier is exactly what it is for; neither is one
+/// whose last answer was no.
+pub fn holds_us(slot: &TrackerSlot, why: Why, now: i64) -> bool {
+    why == Why::Floor && slot.started && !failed_last(slot, now)
 }
 
 /// How long before a tracker held back by a floor (`min interval`, `retry
-/// in`, its own `pace`) accepts a periodic announce again; `None` when nothing
-/// holds it.
+/// in`, its own `pace`) is sent to again; `None` when nothing holds it. An owed
+/// `completed` waits for the tracker's `retry in` alone.
 pub fn due_in(slot: &TrackerSlot, now: i64) -> Option<Duration> {
+    if slot.completed_owed && slot.started && slot.hint_until > now {
+        return Some(Duration::from_secs((slot.hint_until - now) as u64));
+    }
     let until = (slot.last_ok + i64::from(slot.pace))
         .max(slot.not_before)
         .max(slot.hint_until);
     (until > now).then(|| Duration::from_secs((until - now) as u64))
+}
+
+/// How long before the first tracker that has us, and whose own interval is
+/// still running, is due again. A tracker that refused or throttled an
+/// announce still expects the next one at the time its last accepted answer
+/// set, not after a default it never asked for.
+pub fn earliest_due(book: &[TrackerSlot], now: i64) -> Option<Duration> {
+    book.iter()
+        .filter(|s| !s.disabled && s.started && s.last_ok + i64::from(s.pace) > now)
+        .filter_map(|s| due_in(s, now))
+        .min()
+}
+
+/// Unix seconds until which a floor of the tracker holds this family, or, when
+/// it failed, the other family it waits for (`goes_alone`).
+fn floor_with_other(book: &[TrackerSlot], slot: &TrackerSlot) -> i64 {
+    let floor = |s: &TrackerSlot| s.not_before.max(s.hint_until);
+    let other = book
+        .iter()
+        .find(|s| s.key == other_family_key(slot.key) && !s.disabled);
+    match other {
+        Some(other) if slot.last_class != 0 => floor(slot).max(floor(other)),
+        _ => floor(slot),
+    }
 }
 
 /// The earliest moment any live tracker of this torrent will accept an
@@ -342,7 +454,7 @@ pub fn due_in(slot: &TrackerSlot, now: i64) -> Option<Duration> {
 pub fn earliest_open(book: &[TrackerSlot], now: i64) -> Duration {
     book.iter()
         .filter(|s| !s.disabled)
-        .map(|s| (s.not_before.max(s.hint_until) - now).max(0) as u64)
+        .map(|s| (floor_with_other(book, s) - now).max(0) as u64)
         .min()
         .map(Duration::from_secs)
         .unwrap_or(Duration::ZERO)
@@ -354,10 +466,11 @@ pub fn earliest_open(book: &[TrackerSlot], now: i64) -> Duration {
 ///
 /// The latest, not the earliest (`earliest_open`): in a hoard the tier that
 /// holds us ends the pass, so a pass sent while the first tracker's floor
-/// still holds tells nobody anything, and comes back an interval later.
+/// still holds tells nobody anything, and comes back an interval later. A
+/// tracker whose last answer was no does not hold the others back.
 pub fn all_open(book: &[TrackerSlot], now: i64) -> Duration {
     book.iter()
-        .filter(|s| !s.disabled && s.started)
+        .filter(|s| !s.disabled && s.started && !failed_last(s, now))
         .map(|s| (s.not_before.max(s.hint_until) - now).max(0) as u64)
         .max()
         .map(Duration::from_secs)
@@ -375,6 +488,7 @@ mod tests {
             peers: vec![],
             complete: 0,
             incomplete: 0,
+            swarm_known: false,
             failure: None,
             tracker_id: tracker_id.map(String::from),
             warning: None,
@@ -388,6 +502,29 @@ mod tests {
             last_ok: 1,
             ..Default::default()
         }
+    }
+
+    /// The next pass follows the soonest tracker still inside its interval,
+    /// and leaves out one that is not ours, retired, or already due.
+    #[test]
+    fn the_earliest_due_is_the_soonest_running_interval() {
+        let slot = |pace: u16| TrackerSlot {
+            started: true,
+            last_ok: 1_000,
+            pace,
+            ..Default::default()
+        };
+        let not_ours = TrackerSlot {
+            started: false,
+            ..slot(700)
+        };
+        let retired = TrackerSlot {
+            disabled: true,
+            ..slot(700)
+        };
+        let book = [slot(3_600), slot(900), slot(100), not_ours, retired];
+        assert_eq!(earliest_due(&book, 1_200), Some(Duration::from_secs(700)));
+        assert_eq!(earliest_due(&book[2..], 1_200), None);
     }
 
     // --- the sequence of one session ---------------------------------------
@@ -472,6 +609,24 @@ mod tests {
         assert_eq!(step(&s, 1820, false, false, false), Step::Send(""));
     }
 
+    /// A `completed` refused with a wait stays owed and goes out when the wait
+    /// ends, before the periodic announce is due.
+    #[test]
+    fn an_owed_completed_waits_out_a_retry_hint() {
+        let mut s = started();
+        s.last_ok = 1_000;
+        s.pace = 1_800;
+        s.completed_owed = true;
+        let refused = Err("http 429 Too Many Requests [retry-after 600s]".into());
+        record(&mut s, "completed", &refused, 1_100);
+        assert_eq!(step(&s, 1_699, false, false, true), Step::Skip(Why::Floor));
+        assert_eq!(due_in(&s, 1_100), Some(Duration::from_secs(600)));
+        assert_eq!(
+            step(&s, 1_700, false, false, false),
+            Step::Send("completed")
+        );
+    }
+
     /// A stop is owed to every tracker that heard `started`, and only to them.
     #[test]
     fn stopped_is_owed_to_the_trackers_that_had_us() {
@@ -542,6 +697,40 @@ mod tests {
 
     // --- floors ------------------------------------------------------------
 
+    /// A tracker that answered no waits, at most its own interval, less in a
+    /// race; a forced announce and a new session do not. It does not count as
+    /// holding us, unless it asked for the wait itself.
+    #[test]
+    fn a_refusal_is_paced() {
+        let no: Result<AnnounceResponse, String> = Err("tracker: closed".into());
+        let mut s = TrackerSlot::default();
+        record(&mut s, "started", &no, 1000);
+        hold_refused(&mut s, 1000, false);
+        assert_eq!(step(&s, 1060, false, false, false), Step::Skip(Why::Floor));
+        assert_eq!(step(&s, 1060, false, false, true), Step::Send("started"));
+        assert_eq!(step(&s, 2740, false, false, false), Step::Send("started"));
+
+        let mut racing = TrackerSlot::default();
+        record(&mut racing, "started", &no, 1000);
+        hold_refused(&mut racing, 1000, true);
+        assert_eq!(
+            step(&racing, 1300, false, false, false),
+            Step::Send("started")
+        );
+
+        // Its own interval, when shorter; and it no longer holds the tier, nor
+        // a bump back.
+        let mut had = started();
+        had.pace = 120;
+        record(&mut had, "", &no, 1000);
+        hold_refused(&mut had, 1000, false);
+        assert_eq!(had.not_before, 1120);
+        assert!(!holds_us(&had, Why::Floor, 1060));
+        assert_eq!(all_open(std::slice::from_ref(&had), 1060), Duration::ZERO);
+        had.hint_until = 1100;
+        assert!(holds_us(&had, Why::Floor, 1060), "it asked for the wait");
+    }
+
     /// ⭐ `min interval` is a floor nothing crosses: not the periodic announce,
     /// not a bump, not a race.
     #[test]
@@ -577,7 +766,7 @@ mod tests {
         b.completed_owed = true;
         assert_eq!(step(&b, 1060, false, false, false), Step::Send("completed"));
         // Hoard: a tracker that holds us on its pace still ends the tier.
-        assert!(holds_us(&started(), Why::Floor));
+        assert!(holds_us(&started(), Why::Floor, 100));
         // No interval stated: the default, and a `min interval` above it wins.
         let mut c = TrackerSlot::default();
         record(&mut c, "started", &answer(0), 1000);
@@ -870,8 +1059,8 @@ mod tests {
     /// does not, and failing over to the next tier is what tiers are for.
     #[test]
     fn a_quiet_tracker_holds_its_tier_and_a_dead_one_does_not() {
-        assert!(holds_us(&started(), Why::Floor));
-        assert!(!holds_us(&TrackerSlot::default(), Why::Floor));
+        assert!(holds_us(&started(), Why::Floor, 100));
+        assert!(!holds_us(&TrackerSlot::default(), Why::Floor, 100));
         assert_eq!(
             step(&started(), 0, true, false, false),
             Step::Skip(Why::TierDone)

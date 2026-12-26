@@ -27,6 +27,47 @@ const MAX_BYTES: usize = 1 << 20;
 #[allow(clippy::type_complexity)]
 static CACHE: Mutex<Option<HashMap<String, (Instant, Vec<String>)>>> = Mutex::new(None);
 
+/// How long a list that could not be fetched is left alone. The action asks
+/// per torrent, and each ask of a dead host waits for its timeout.
+const RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
+/// The same for a list with no copy to use meanwhile: the action fails until
+/// it is fetched, so one bad moment must not cost ten minutes of torrents.
+const RETRY_WITHOUT_COPY: Duration = Duration::from_secs(60);
+/// Failures remembered at most; past it all are forgotten.
+const MAX_FAILED: usize = 256;
+
+// When each list last failed, and why.
+#[allow(clippy::type_complexity)]
+static FAILED: Mutex<Option<HashMap<String, (Instant, String)>>> = Mutex::new(None);
+
+/// Why this list failed, if it did a moment ago.
+fn failed_lately(url: &str) -> Option<String> {
+    let rest = match cached(url) {
+        Some(_) => RETRY_AFTER,
+        None => RETRY_WITHOUT_COPY,
+    };
+    let failed = FAILED.lock().ok()?;
+    let (at, why) = failed.as_ref()?.get(url)?;
+    (at.elapsed() < rest).then(|| why.clone())
+}
+
+/// Whether `get` would answer an error now without asking: the list has just
+/// failed and there is no copy of it.
+pub fn resting(url: &str) -> bool {
+    cached(url).is_none() && failed_lately(url).is_some()
+}
+
+fn note_failure(url: &str, why: &str) {
+    if let Ok(mut failed) = FAILED.lock() {
+        let failed = failed.get_or_insert_with(HashMap::new);
+        failed.retain(|_, (at, _)| at.elapsed() < RETRY_AFTER);
+        if failed.len() >= MAX_FAILED {
+            failed.clear();
+        }
+        failed.insert(url.to_string(), (Instant::now(), why.to_string()));
+    }
+}
+
 /// Is this an announce URL a torrent can carry? `http(s)://` or `udp://`,
 /// with a host.
 pub fn is_announce_url(u: &str) -> bool {
@@ -148,7 +189,8 @@ pub fn cached(url: &str) -> Option<Vec<String>> {
         .map(|(_, v)| v.clone())
 }
 
-/// The list, fetched when the cached copy is missing or older than a day.
+/// The list, fetched when the cached copy is missing or older than a day,
+/// and not just after a failure (`failed_lately`).
 pub fn get(url: &str) -> Result<Vec<String>, String> {
     if let Some((at, v)) = CACHE
         .lock()
@@ -158,6 +200,9 @@ pub fn get(url: &str) -> Result<Vec<String>, String> {
         if at.elapsed() < TTL {
             return Ok(v);
         }
+    }
+    if let Some(why) = failed_lately(url) {
+        return cached(url).ok_or(why);
     }
     match fetch(url) {
         Ok(v) => {
@@ -169,7 +214,10 @@ pub fn get(url: &str) -> Result<Vec<String>, String> {
         }
         // Yesterday's list beats no list: the trackers in it did not stop
         // existing because GitHub did not answer.
-        Err(e) => cached(url).ok_or(e),
+        Err(e) => {
+            note_failure(url, &e);
+            cached(url).ok_or(e)
+        }
     }
 }
 
@@ -396,6 +444,40 @@ mod tests {
             only_inner,
         );
         assert_eq!(r.unwrap(), vec!["udp://tracker.example:1337/announce"]);
+    }
+
+    /// A list that could not be fetched is not asked for again at once: a pass
+    /// over a thousand torrents waited for the same dead host a thousand times.
+    #[test]
+    fn a_list_that_failed_is_not_asked_again_at_once() {
+        let (port, hit) = serve_raw(
+            "127.0.0.1",
+            "HTTP/1.1 500 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        );
+        let url = format!("http://127.0.0.1:{port}/best.txt");
+        let first = get(&url).unwrap_err();
+        assert!(hit.swap(false, Ordering::SeqCst), "asked once: {first}");
+        assert_eq!(get(&url).unwrap_err(), first, "the same reason is given");
+        assert!(!hit.load(Ordering::SeqCst), "asked again at once");
+    }
+
+    /// What an event waits for: a list that has just failed and that nothing
+    /// stands in for. With an older copy there is nothing to wait for.
+    #[test]
+    fn a_failed_list_is_waited_for_only_without_a_copy() {
+        let url = "http://lists.hydranos.invalid/resting.txt";
+        assert!(!resting(url), "never asked");
+        note_failure(url, "no answer");
+        assert!(resting(url));
+        CACHE
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(
+                url.to_string(),
+                (Instant::now(), vec!["udp://tracker.example:1/a".into()]),
+            );
+        assert!(!resting(url), "its copy is used");
     }
 
     #[test]

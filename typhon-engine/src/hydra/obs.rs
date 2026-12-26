@@ -610,7 +610,7 @@ fn read_cache_families(x: &mut Exposition) {
     x.family(
         "hydra_read_cache_requests_total",
         "counter",
-        "Peer requests by how the read cache answered: hit (from memory), read (its slice read from disk), joined (waited on a read already under way), bypass (across two slices, read alone).",
+        "Peer requests by how the read cache answered: hit (from memory), read (its slice read from disk), joined (waited on a read already under way), bypass (across two slices, or outside the held pieces kept of its slice, read alone).",
         &requests,
     );
     x.family(
@@ -647,6 +647,31 @@ fn read_cache_families(x: &mut Exposition) {
     );
 }
 
+/// The pieces checked before being sent (`[daemon] verify_on_upload`).
+fn proof_families(x: &mut Exposition) {
+    use typhon_engine::torrent::proof;
+    let checked: Vec<_> = [
+        ("good", &proof::GOOD),
+        ("bad", &proof::BAD),
+        ("unknown", &proof::UNKNOWN),
+    ]
+    .into_iter()
+    .map(|(r, n)| (vec![("result", r.to_string())], n.load(Relaxed) as f64))
+    .collect();
+    x.family(
+        "hydra_upload_checks_total",
+        "counter",
+        "Pieces read and hashed before their first block was sent: good, bad (not sent, no longer held), unknown (could not be judged).",
+        &checked,
+    );
+    x.family(
+        "hydra_upload_changed_files_total",
+        "counter",
+        "Files whose size or date changed since their pieces were checked.",
+        &[(vec![], proof::CHANGED_FILES.load(Relaxed) as f64)],
+    );
+}
+
 /// The whole `/metrics` page.
 pub fn metrics(state: &AppState) -> String {
     let stats = engine_stats(&state.engines);
@@ -673,6 +698,7 @@ pub fn metrics(state: &AppState) -> String {
         &[(vec![], crate::startup::uptime_secs() as f64)],
     );
     read_cache_families(&mut x);
+    proof_families(&mut x);
 
     // One family per figure, one sample per engine.
     let per = |f: &dyn Fn(&EngineStats) -> f64| -> Vec<(Vec<(&str, String)>, f64)> {

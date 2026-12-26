@@ -135,3 +135,94 @@ api_key = \"{KEY}\"
     );
     assert!(store.pinned("hoard").unwrap().is_empty(), "setForceStart");
 }
+
+/// A verb over the whole catalogue lets the store go between two packets:
+/// someone waiting for it gets in while the verb is half done.
+#[tokio::test]
+async fn a_verb_over_the_whole_catalogue_lets_others_in_on_the_way() {
+    let s = state_from("shim-packets", &format!("[daemon]\napi_key = \"{KEY}\"\n"));
+    let n = 2 * crate::selection::BULK_TX + 500;
+    s.state
+        .store
+        .lock()
+        .unwrap()
+        .execute_batch_for_tests(&format!(
+            "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c WHERE i < {n} - 1)
+             INSERT INTO torrents (info_hash, session, torrent)
+             SELECT printf('%040x', i), 'hoard', x'00' FROM c"
+        ));
+    let (first, last) = (format!("{:040x}", 0), format!("{:040x}", n - 1));
+
+    /// Takes the store over and over until it finds the first and the last
+    /// torrent in two different states, or `stop` is set.
+    fn watch(
+        state: &AppState,
+        first: &str,
+        last: &str,
+        read: fn(&crate::store::Store, &str) -> String,
+    ) -> (
+        Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<bool>,
+    ) {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (state, first, last, done) = (
+            state.clone(),
+            first.to_string(),
+            last.to_string(),
+            stop.clone(),
+        );
+        let t = std::thread::spawn(move || {
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                {
+                    let store = state.store.lock().unwrap();
+                    if read(&store, &first) != read(&store, &last) {
+                        return true;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+            false
+        });
+        (stop, t)
+    }
+    let tags = |st: &crate::store::Store, h: &str| st.tags_of(h).join(",");
+    let category =
+        |st: &crate::store::Store, h: &str| st.category_of(h, "hoard").unwrap_or_default();
+
+    let mut form = Fields::new();
+    form.insert("hashes".into(), "all".into());
+    form.insert("tags".into(), "new".into());
+    form.insert("category".into(), "films".into());
+    let args = || (State(s.state.clone()), RawQuery(None), keyed(KEY));
+
+    let (stop, seen) = watch(&s.state, &first, &last, tags);
+    let (a, b, c) = args();
+    let r = qbit_add_tags(a, b, c, Form(form.clone())).await;
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(seen.join().unwrap(), "addTags held the store throughout");
+
+    let (stop, seen) = watch(&s.state, &first, &last, category);
+    let (a, b, c) = args();
+    let r = qbit_set_category(a, b, c, Form(form.clone())).await;
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(
+        seen.join().unwrap(),
+        "setCategory held the store throughout"
+    );
+
+    let (stop, seen) = watch(&s.state, &first, &last, tags);
+    let (a, b, c) = args();
+    let r = qbit_delete_tags(a, b, c, Form(form.clone())).await;
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(seen.join().unwrap(), "deleteTags held the store throughout");
+
+    // And every torrent was reached.
+    let store = s.state.store.lock().unwrap();
+    for h in [&first, &last] {
+        assert!(store.tags_of(h).is_empty());
+        assert_eq!(store.category_of(h, "hoard").as_deref(), Some("films"));
+    }
+}

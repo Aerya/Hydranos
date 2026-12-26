@@ -218,7 +218,7 @@ fn pins() -> &'static std::sync::RwLock<std::collections::HashMap<String, String
 }
 
 /// `host:port` of a node url, lowercase, the port defaulted by the scheme.
-fn origin_of(url: &str) -> Option<String> {
+pub fn origin_of(url: &str) -> Option<String> {
     let u = reqwest::Url::parse(url).ok()?;
     let host = u.host_str()?.trim_matches(|c| c == '[' || c == ']');
     Some(format!(
@@ -256,8 +256,10 @@ pub fn pin_for(url: &str) -> Option<String> {
 /// Most bytes of a JSON answer from a node (status, engine list, a page of
 /// rows, a proof). Generous: the largest is a page of rows, far below this.
 const MAX_NODE_JSON: usize = 16 << 20;
-/// Most bytes of an answer relayed whole (a listing of a node's catalogue).
-const MAX_NODE_RELAY: usize = 1 << 30;
+/// Most bytes of a node's selection list (`fields=hash`), the one answer that
+/// grows with its catalogue: about 120 bytes a torrent, so two million of them.
+/// Read by `selection_of`, which keeps info hashes and labels only.
+const MAX_NODE_SELECTION: usize = 256 << 20;
 /// Most bytes of a .torrent fetched from a node.
 const MAX_NODE_METAINFO: usize = 128 << 20;
 
@@ -560,7 +562,8 @@ pub async fn probe_pinned(url: &str, api_key: &str, pin: Option<&str>) -> Health
 
 /// Forward one request to a node, injecting its key.
 ///
-/// Used for aggregation, where the answer is consumed by this process. It is
+/// Used for aggregation, where the answer is consumed by this process, and
+/// decoded: it is held to `MAX_NODE_JSON`, like every other JSON answer. It is
 /// NOT how the operator browses a remote UI: the front asks for absolute paths
 /// (`/static/app.js`, `/api/hoard/page`), so serving it under a `/node/<name>/`
 /// prefix would send those to the wrong Hydra. Opening a node's own origin is
@@ -572,7 +575,7 @@ pub async fn forward(
     path_and_query: &str,
     body: Vec<u8>,
 ) -> Result<(reqwest::StatusCode, Vec<u8>, String), String> {
-    forward_within(url, api_key, method, path_and_query, body, MAX_NODE_RELAY).await
+    forward_within(url, api_key, method, path_and_query, body, MAX_NODE_JSON).await
 }
 
 /// `forward`, with the answer held to `max` bytes.
@@ -621,6 +624,134 @@ async fn forward_within(
         NodeBodyError::Unreadable => "corps illisible".to_string(),
     })?;
     Ok((status, bytes, ctype))
+}
+
+/// What a node's selection list names: every copy a filter matches.
+pub struct NodeSelection {
+    pub total: i64,
+    pub filtered: i64,
+    /// The hash of each copy and the node's own label for its engine; `None`
+    /// from a node too old to say which engine.
+    pub copies: Vec<(String, Option<String>)>,
+}
+
+/// Ask a node for its selection list. `None` when it does not answer with one.
+///
+/// Decoded straight into hashes and labels, never into a JSON tree: the size
+/// allowed is that of a large catalogue, and a tree of small values takes many
+/// times the bytes it came from.
+pub async fn selection_of(url: &str, api_key: &str, path_and_query: &str) -> Option<NodeSelection> {
+    let answer = forward_within(
+        url,
+        api_key,
+        reqwest::Method::GET,
+        path_and_query,
+        Vec::new(),
+        MAX_NODE_SELECTION,
+    )
+    .await;
+    // Said in the log: a node left out of a selection is a "select all" that
+    // does not select all.
+    let left_out = |why: String| {
+        let node = origin_of(url).unwrap_or_default();
+        tracing::warn!(
+            node = %node,
+            why = %why,
+            "the node's torrents are left out of the selection"
+        );
+    };
+    match answer {
+        Ok((status, body, _)) if status.is_success() => {
+            let set = parse_selection(&body);
+            if set.is_none() {
+                left_out("its answer is not a selection".into());
+            }
+            set
+        }
+        Ok((status, ..)) => {
+            left_out(format!("HTTP {}", status.as_u16()));
+            None
+        }
+        Err(why) => {
+            left_out(why);
+            None
+        }
+    }
+}
+
+/// `None` for a body that is not a selection. An entry that is no info hash is
+/// dropped as it is read, never held: every byte read is worth about one byte
+/// kept, and one bad row does not hide the node's others.
+fn parse_selection(body: &[u8]) -> Option<NodeSelection> {
+    use serde::de::{SeqAccess, Visitor};
+    use serde::{Deserialize, Deserializer};
+
+    /// The entries of a list that `T` reads as a copy.
+    struct Kept<T>(Vec<(String, Option<String>)>, std::marker::PhantomData<T>);
+    impl<T> Default for Kept<T> {
+        fn default() -> Self {
+            Kept(Vec::new(), std::marker::PhantomData)
+        }
+    }
+    impl<'de, T: Deserialize<'de> + Into<(String, Option<String>)>> Deserialize<'de> for Kept<T> {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct List<T>(std::marker::PhantomData<T>);
+            impl<'de, T: Deserialize<'de> + Into<(String, Option<String>)>> Visitor<'de> for List<T> {
+                type Value = Kept<T>;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a list of copies")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Kept<T>, A::Error> {
+                    let mut kept = Kept::default();
+                    while let Some(entry) = seq.next_element::<T>()? {
+                        let (h, agent) = entry.into();
+                        if matches!(h.len(), 40 | 64) && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            kept.0.push((h, agent));
+                        }
+                    }
+                    Ok(kept)
+                }
+            }
+            d.deserialize_seq(List(std::marker::PhantomData))
+        }
+    }
+    #[derive(Deserialize)]
+    struct Hash(String);
+    impl From<Hash> for (String, Option<String>) {
+        fn from(h: Hash) -> Self {
+            (h.0, None)
+        }
+    }
+    #[derive(Deserialize)]
+    struct Row {
+        hash: String,
+        agent: Option<String>,
+    }
+    impl From<Row> for (String, Option<String>) {
+        fn from(r: Row) -> Self {
+            (r.hash, Some(r.agent.unwrap_or_else(|| "local".into())))
+        }
+    }
+    #[derive(Deserialize)]
+    struct Wire {
+        #[serde(default)]
+        total: i64,
+        #[serde(default)]
+        filtered: i64,
+        #[serde(default)]
+        hashes: Kept<Hash>,
+        copies: Option<Kept<Row>>,
+    }
+    let w: Wire = serde_json::from_slice(body).ok()?;
+    let copies = match w.copies {
+        Some(list) => list.0,
+        None => w.hashes.0,
+    };
+    Some(NodeSelection {
+        total: w.total,
+        filtered: w.filtered,
+        copies,
+    })
 }
 
 #[cfg(test)]
@@ -975,6 +1106,11 @@ pub async fn add_magnet(
 /// handoff and stored with the job, so a restart does not start it over.
 pub const HANDOFF_WAIT_SECS: i64 = 6 * 3600;
 
+/// How long one node may take to say how far it is with one torrent, all its
+/// engines together: each has `PROBE_TIMEOUT`, and it is the node that says
+/// how many there are.
+const PROGRESS_BUDGET: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
+
 /// Ask a node, once, how far it is with a torrent.
 ///
 /// `Ok(Some(progress))` (0.0..=1.0) when one of its engines lists the hash,
@@ -989,6 +1125,20 @@ pub const HANDOFF_WAIT_SECS: i64 = 6 * 3600;
 /// asked: the far side's category decided where the torrent went, and the
 /// hoard-only default missed every handoff it routed to race.
 pub async fn remote_progress(
+    url: &str,
+    api_key: &str,
+    info_hash: &str,
+    engine: &str,
+) -> Result<Option<f64>, String> {
+    tokio::time::timeout(
+        PROGRESS_BUDGET,
+        remote_progress_unbounded(url, api_key, info_hash, engine),
+    )
+    .await
+    .unwrap_or_else(|_| Err("the node took too long to answer for its engines".into()))
+}
+
+async fn remote_progress_unbounded(
     url: &str,
     api_key: &str,
     info_hash: &str,
@@ -1350,6 +1500,13 @@ pub async fn fetch_metainfo(
         NodeBodyError::TooLarge(m) => NodeBodyError::message(m),
         NodeBodyError::Unreadable => "the .torrent could not be read".to_string(),
     })?;
+    // The caller asked for one torrent by its hash: whatever else the node
+    // answers with is not added in its place.
+    let got = typhon_engine::torrent::metainfo::parse_torrent_bytes(&blob)
+        .map_err(|_| "the node's answer is not a .torrent".to_string())?;
+    if !typhon_engine::torrent::hex_encode(&got.info_hash).eq_ignore_ascii_case(info_hash) {
+        return Err("the node answered with another torrent than the one asked for".into());
+    }
 
     // Which port to dial. Read from the node rather than assumed: an engine on
     // its own tunnel listens where its own session says, and guessing 16372
@@ -1759,6 +1916,19 @@ mod relay_tests {
         assert!(err.contains("larger than"), "{err}");
     }
 
+    /// Every answer decoded here is held to the cap of a JSON answer.
+    #[tokio::test]
+    async fn a_forwarded_answer_is_held_to_the_json_cap() {
+        let app = Router::new().route("/api/engines", get(|| async { " ".repeat(20 << 20) }));
+        let node = fake_node(app).await;
+        let got = forward(&node.url, "k", reqwest::Method::GET, "api/engines", vec![]).await;
+        let read = got.as_ref().map(|r| r.1.len());
+        assert!(
+            read.as_ref().is_err_and(|e| e.contains("larger than")),
+            "read {read:?} bytes"
+        );
+    }
+
     /// A node over cleartext http:// to a host outside loopback and the
     /// managed WireGuard networks is reported; https, loopback and a managed
     /// network are not.
@@ -2113,7 +2283,7 @@ mod relay_tests {
             serde_json::json!([{"id":"hidden", "network":"i2p", "listen_port":1234}]),
         ))
         .await;
-        assert!(fetch_metainfo(&node.url, "k", HASH, "hidden")
+        assert!(fetch_metainfo(&node.url, "k", &metainfo().1, "hidden")
             .await
             .unwrap_err()
             .contains("I2P"));
@@ -2722,11 +2892,21 @@ mod relay_tests {
 
     // ---- fetch_metainfo ----------------------------------------------------------
 
+    /// A small .torrent and its info hash.
+    fn metainfo() -> (Vec<u8>, String) {
+        let mut b =
+            b"d4:infod6:lengthi16384e4:name4:held12:piece lengthi16384e6:pieces20:".to_vec();
+        b.extend_from_slice(&[0xCD; 20]);
+        b.extend_from_slice(b"ee");
+        let meta = typhon_engine::torrent::metainfo::parse_torrent_bytes(&b).unwrap();
+        (b, typhon_engine::torrent::hex_encode(&meta.info_hash))
+    }
+
     fn metainfo_node(engines: serde_json::Value) -> Router {
         Router::new()
             .route(
                 "/api/torrents/:hash/torrent",
-                get(|| async { (axum::http::StatusCode::OK, vec![0x64u8, 0x65, 0x00, 0xff]) }),
+                get(|| async { (axum::http::StatusCode::OK, metainfo().0) }),
             )
             .route(
                 "/api/engines",
@@ -2746,11 +2926,13 @@ mod relay_tests {
             {"id": "vpn1", "listen_port": 16380}
         ])))
         .await;
-        let (blob, port) = fetch_metainfo(&node.url, "k", HASH, "vpn1").await.unwrap();
-        assert_eq!(blob, vec![0x64, 0x65, 0x00, 0xff]);
+        let (blob, port) = fetch_metainfo(&node.url, "k", &metainfo().1, "vpn1")
+            .await
+            .unwrap();
+        assert_eq!(blob, metainfo().0);
         assert_eq!(port, 16380);
         assert_eq!(
-            fetch_metainfo(&node.url, "k", HASH, "race")
+            fetch_metainfo(&node.url, "k", &metainfo().1, "race")
                 .await
                 .unwrap()
                 .1,
@@ -2765,19 +2947,19 @@ mod relay_tests {
         ))
         .await;
         assert_eq!(
-            fetch_metainfo(&node.url, "k", HASH, "vpn9")
+            fetch_metainfo(&node.url, "k", &metainfo().1, "vpn9")
                 .await
                 .unwrap_err(),
             "the node has no engine named vpn9"
         );
         assert_eq!(
-            fetch_metainfo(&node.url, "k", HASH, "race")
+            fetch_metainfo(&node.url, "k", &metainfo().1, "race")
                 .await
                 .unwrap_err(),
             "race has no listening port on that node"
         );
         assert_eq!(
-            fetch_metainfo(&node.url, "k", HASH, "hoard")
+            fetch_metainfo(&node.url, "k", &metainfo().1, "hoard")
                 .await
                 .unwrap_err(),
             "the node has no engine named hoard",
@@ -2785,7 +2967,7 @@ mod relay_tests {
         );
         let node = fake_node(metainfo_node(serde_json::json!({"not": "a list"}))).await;
         assert_eq!(
-            fetch_metainfo(&node.url, "k", HASH, "race")
+            fetch_metainfo(&node.url, "k", &metainfo().1, "race")
                 .await
                 .unwrap_err(),
             "the node has no engine named race"
@@ -2819,11 +3001,14 @@ mod relay_tests {
     #[tokio::test]
     async fn a_fetch_whose_engine_list_is_broken_says_so() {
         let app = Router::new()
-            .route("/api/torrents/:hash/torrent", get(|| async { "bytes" }))
+            .route(
+                "/api/torrents/:hash/torrent",
+                get(|| async { metainfo().0 }),
+            )
             .route("/api/engines", get(|| async { "<html>" }));
         let node = fake_node(app).await;
         assert_eq!(
-            fetch_metainfo(&node.url, "k", HASH, "race")
+            fetch_metainfo(&node.url, "k", &metainfo().1, "race")
                 .await
                 .unwrap_err(),
             "the node's engine list did not parse"

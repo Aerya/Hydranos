@@ -14,10 +14,14 @@
 // `String`, string, number and boolean literals, `this`, `event`, a few
 // property reads (`dataset.x`, `value`, `checked`, `key`, `parentElement`),
 // `!`, `===`, `!==`, `&&`, `||`, and the four methods the page uses on an
-// element or event. A call to a function the page did not write (a built-in
-// such as `fetch` or `eval`: whatever the window held before the page's own
-// script ran) is refused, so markup that reaches the page from
-// outside cannot do more than press one of the page's own buttons.
+// element or event. The functions a handler may call are named one by one in
+// CALLABLE: what the page's own buttons call, and nothing else. `api`, which
+// sends any request it is told to, is not a button, so markup that reaches the
+// page from outside cannot do more than press one of the page's own. A new
+// handler that calls a new function adds its name there; inline_handlers.test.js
+// says so when it is missing, or when no handler calls it any more. A built-in
+// such as `fetch` or `eval` (whatever the window held before the page's own
+// script ran) is refused even under a listed name.
 (function (root) {
     "use strict";
 
@@ -27,6 +31,50 @@
     };
     const METHODS = new Set(["stopPropagation", "preventDefault", "closest", "remove"]);
     const PROPS = new Set(["dataset", "value", "checked", "key", "parentElement"]);
+
+    const CALLABLE = new Set([
+        "_catModeChanged", "_catMoveTarget", "_catRenderTargets", "_catToggleTarget",
+        "_changeCategorySelected", "_copyPasskeyChoice", "_copyToLocalEngine",
+        "_editAnnounceSelected", "_editTrackersOfOpenTorrent", "_exportSelected", "_fetchFromNode",
+        "_limitRateSelected", "_moveOnNode", "_moveToLocalEngine", "_newTagKey", "_pauseSelected",
+        "_pinSelected", "_reannounceSelected", "_recheckFile", "_recheckSelected",
+        "_removeSelected", "_rpToggleHist", "_rpVolDrain", "_rpVolSave", "_selectHoardEngine",
+        "_sendToEngineSelected", "_setFilePriority", "_setLocationSelected", "_shareLimitsSelected",
+        "_showCategoryPicker", "_showEnginePicker", "_showPasskeyPicker", "_showTagPicker",
+        "_sortColumn", "_toggleOrderSelected", "_toggleSeedOnlySelected", "_toggleTagSelected",
+        "_wfSyncTrigger", "activateTab", "addActionRow", "addBan", "addWatchRow", "adoptCategory",
+        "banPeer", "cancelJob", "cancelTrackerMove", "changePassword", "chooseLandingPage",
+        "chooseTheme", "clearTrackerAlert", "clearTrackerPasskey", "closeBulkAnnounce", "closeDetail",
+        "closeHoardDetail", "closeNetPanel", "closeTrackerEditor", "closeTrackerErrors",
+        "copyAccountApiKey", "copyEnrol", "copyField", "copyLogs", "deleteCategory",
+        "deleteWorkflow", "editCategory", "editNode", "editTracker", "editWorkflow", "enrolNode",
+        "exportLogs", "fetchPublicIp", "filterSettings", "genApiKey", "hideCategoryForm",
+        "hideEngineForm", "hideEnrolCard", "hideNodeForm", "hideSmallTrackers", "hideTracker",
+        "hideTrackerForm", "hideWorkflowForm", "importFromQbit", "loadConfigEngineNetwork",
+        "loadJobs", "loadLogs", "loadTrackerStatsChart", "loadWorkflowsTab", "logout",
+        "muteTracker", "netEgressSave", "netModeCheck", "netModeSave", "netModeSelect",
+        "netWgDeleteConfig", "netWgProviderChanged", "netWgSave", "netWgUpload", "newWorkflow",
+        "openEngineCreation", "openNetPanel", "openNode", "openSelectionActions", "pickDedupMethod",
+        "previewTrackerFormat", "previewWorkflow", "releaseStartupPause", "removeBan",
+        "removeEngine", "removeMagnet", "removeNode", "renderRaceTable", "resetHoardFilters",
+        "resetPersonalisation", "resetSettings", "restartDaemon", "restartHydra", "retryMagnet",
+        "rotateNodeKey", "rssCloseArticles", "rssDeleteFeed", "rssDeleteRule", "rssDownload",
+        "rssEditFeed", "rssEditRule", "rssHideFeedForm", "rssHideRuleForm", "rssMarkAllRead",
+        "rssNewRule", "rssOpenArticles", "rssPreviewRule", "rssRefresh", "rssRefreshAll",
+        "rssSaveFeed", "rssSaveRule", "rssShowFeedForm", "rssToggleRule", "runCompare",
+        "runVpnSpeedtest", "runWorkflow", "saveAddEngineFolder", "saveBulkAnnounce", "saveCategory",
+        "saveConfigEngineNetwork", "saveDedupMode", "saveEngine", "saveIpFilter", "saveNode",
+        "savePreallocate", "saveSettings", "saveTracker", "saveTrackerEditor", "saveWatch",
+        "saveWorkflow", "scheduleHoardPage", "scrollToSection", "setHoardCatFilter",
+        "setHoardCheckSub", "setHoardErrFilter", "setHoardStateFilter", "setHoardTagFilter",
+        "setHoardTrackerFilter", "setUiLang", "setUnitPref", "showCategoryForm", "showEngineForm",
+        "showNodeForm", "showSettingsPanel", "showTrackerErrorTorrents", "showTrackerErrors",
+        "showTrackerForm", "sortHoard", "sortRace", "sortTrackers", "switchDetailTab",
+        "switchHoardDetailTab", "syncActionRow", "syncCondOps", "testNode", "toggleAccountApiKey",
+        "toggleColumn", "toggleEngineI2P", "toggleHiddenTrackers", "toggleHoardDetailCollapsed",
+        "toggleHoardFacets", "toggleIncognito", "toggleSelectAll", "toggleStorageVolumes",
+        "toggleTabVisible", "toggleTrackerFormat", "toggleWorkflow", "unhideAllTrackers",
+    ]);
 
     function tokenize(src) {
         const out = [];
@@ -204,11 +252,11 @@
 
     // What the window held before the page's own scripts ran, and the way to
     // find a function the page declared since: an own property of the window
-    // that was not in that snapshot. `fetch`, `eval`, `setTimeout` and the rest
-    // were there already, so no handler can name them.
+    // that was not in that snapshot, and that `callable` names. `fetch`, `eval`,
+    // `setTimeout` and the rest were there already, so no handler can name them.
     function snapshot(win) { return new Set(Object.getOwnPropertyNames(win)); }
-    function resolver(win, before) {
-        return name => (Object.prototype.hasOwnProperty.call(win, name) && !before.has(name) ? win[name] : undefined);
+    function resolver(win, before, callable = CALLABLE) {
+        return name => (callable.has(name) && Object.prototype.hasOwnProperty.call(win, name) && !before.has(name) ? win[name] : undefined);
     }
 
     const SELECTOR = EVENTS.map(e => "[data-on-" + e + "]").join(",");
@@ -233,8 +281,8 @@
     }
 
     // Bind what is there, then everything the page adds later.
-    function install(doc, win) {
-        const fns = resolver(win, snapshot(win));
+    function install(doc, win, callable = CALLABLE) {
+        const fns = resolver(win, snapshot(win), callable);
         bindTree(doc.documentElement, doc, fns);
         const obs = new root.MutationObserver(list => {
             for (const m of list) m.addedNodes.forEach(n => bindTree(n, doc, fns));
@@ -243,7 +291,7 @@
         return obs;
     }
 
-    const api = { parse: parse, compile: compile, run: run, install: install, snapshot: snapshot, resolver: resolver, EVENTS: EVENTS };
+    const api = { parse: parse, compile: compile, run: run, install: install, snapshot: snapshot, resolver: resolver, EVENTS: EVENTS, CALLABLE: CALLABLE };
     if (typeof module !== "undefined" && module.exports) module.exports = api;
     else root.HydraInlineHandlers = api;
     if (root.document && root.MutationObserver && root.window === root) install(root.document, root);

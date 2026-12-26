@@ -1629,3 +1629,36 @@ async fn refuse_skips_an_http_link_that_carries_a_key() {
     }
     assert_eq!(fake.hits("/a.torrent"), 2, "warn and allow fetch");
 }
+
+/// Where a feed was read from is what judges its links: a feed read from a
+/// public address does not become internal because its name resolves
+/// differently a moment later.
+#[tokio::test]
+async fn a_feed_read_from_a_public_address_stays_public_for_its_links() {
+    let (feed, _) = serve_raw("127.0.0.1", ok_reply(b"<rss/>")).await;
+    let (inner, hit) = serve_raw("127.0.0.2", ok_reply(b"x")).await;
+    let feed_url = format!("http://flip.example:{feed}/feed");
+    let read = fetch_via(
+        &Route::default(),
+        &feed_url,
+        1024,
+        &[("flip.example", PUBLIC)],
+        only_inner,
+    )
+    .await;
+    assert_eq!(read.unwrap(), b"<rss/>");
+    let r = fetch_from_via(
+        &Route::default(),
+        &format!("http://127.0.0.2:{inner}/a.torrent"),
+        Some(&feed_url),
+        1024,
+        &[("flip.example", INNER)],
+        only_inner,
+    )
+    .await;
+    assert!(r.is_err(), "{r:?}");
+    assert!(
+        !hit.load(std::sync::atomic::Ordering::SeqCst),
+        "the internal address was asked"
+    );
+}

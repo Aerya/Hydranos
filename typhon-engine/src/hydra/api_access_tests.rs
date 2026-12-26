@@ -1521,7 +1521,7 @@ async fn host_status(s: &AppState, host: &str, path: &str) -> StatusCode {
 
 /// A request is served only under a Host the daemon knows: by default an IP
 /// literal, `localhost`, a name without a dot, `.local` `.lan` `.home.arpa`
-/// `.internal`, the host of `public_url` and `[daemon] allowed_hosts`. The
+/// `.internal` `.home` `.localdomain` `.ts.net`, the host of `public_url` and `[daemon] allowed_hosts`. The
 /// open routes and the qBittorrent shim are judged like the rest, and the
 /// refusal says what to add.
 #[tokio::test]
@@ -1546,6 +1546,11 @@ async fn a_host_nobody_listed_is_refused_by_default() {
         "box.lan:8199",
         "BOX.Home.Arpa",
         "box.internal.:8199",
+        "nas.home",
+        "NAS.Home.:8199",
+        "box.localdomain",
+        "seedbox.tail1234.ts.net",
+        "Seedbox.Tail1234.TS.NET:8199",
         "hydra.example.net:9443",
         "seed.example.net",
         "SEED.example.net.:8199",
@@ -1568,6 +1573,17 @@ async fn a_host_nobody_listed_is_refused_by_default() {
         "hydra.lan.evil.example",
         "lan.example",
         "xhome.arpa",
+        "home.example.com",
+        "evil.myhome",
+        "evil.example.home.example.com",
+        "ts.net.example.com",
+        "evilts.net",
+        "fritz.box.example.com",
+        "xfritz.box",
+        "nas.fritz.box",
+        "nas.fritz.box.:8199",
+        "evil.box",
+        "localdomain.example.com",
     ] {
         for path in ["/health", "/metrics", "/api/status", "/api/setup"] {
             assert_eq!(
@@ -1619,8 +1635,8 @@ async fn a_host_nobody_listed_is_refused_by_default() {
     let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
     let text = String::from_utf8_lossy(&body);
     assert!(
-        text.contains("allowed_hosts") && text.contains("rebind.example.com"),
-        "{text}"
+        text.contains(r#"allowed_hosts = [\"rebind.example.com\"]"#),
+        "the refusal gives the line to write, as a list: {text}"
     );
     // No Host at all: as before.
     let req = axum::http::Request::builder()
@@ -1631,6 +1647,35 @@ async fn a_host_nobody_listed_is_refused_by_default() {
         call(&s.state, "10.0.0.7", req).await.status(),
         StatusCode::OK
     );
+}
+
+/// One name written as a string, as the refusal's wording invited, is read
+/// as a list of one: the daemon starts and answers under it.
+#[tokio::test]
+async fn one_allowed_host_written_as_a_string_is_a_list_of_one() {
+    let cfg: Config = toml::from_str("[daemon]\nallowed_hosts = \"Hydra.Example.net\"\n")
+        .expect("a single string is accepted");
+    assert_eq!(
+        cfg.daemon.allowed_hosts,
+        vec!["Hydra.Example.net".to_string()]
+    );
+    let s = state_from(
+        "hosts-one-string",
+        &format!("[daemon]\napi_key = \"{KEY}\"\nallowed_hosts = \"hydra.example.net\"\n"),
+    );
+    assert_eq!(
+        host_status(&s.state, "hydra.example.net", "/health").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        host_status(&s.state, "rebind.example.com", "/health").await,
+        StatusCode::FORBIDDEN
+    );
+    let cfg: Config =
+        toml::from_str("[daemon]\nallowed_hosts = [\"a.example.net\", \"b.example.net\"]\n")
+            .unwrap();
+    assert_eq!(cfg.daemon.allowed_hosts.len(), 2);
+    assert!(toml::from_str::<Config>("[daemon]\nallowed_hosts = 3\n").is_err());
 }
 
 /// The startup screen and the rescue screen answer under the same rule.
@@ -1766,4 +1811,75 @@ fn the_tls_settings_are_read_from_the_daemon_section() {
     ))
     .unwrap();
     assert!(exposure_warning(&tls).is_none());
+}
+
+/// A session cookie does not set the key under another spelling of its name:
+/// the editor finds a key quoted or padded, so the refusal reads it the same.
+#[tokio::test]
+async fn a_cookie_does_not_set_the_key_however_its_name_is_written() {
+    for (i, name) in [
+        "\"api_key\"",
+        "'api_key'",
+        " api_key ",
+        "\" api_key \"",
+        "\"'api_key'\"",
+        "\"\"api_key\"\"",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let s = state_from(
+            &format!("cookie-key-name-{i}"),
+            &format!("[daemon]\napi_key = \"{KEY}\"\n"),
+        );
+        let cookie = cookie_of(&s.state);
+        let r = call(
+            &s.state,
+            "10.0.0.7",
+            json_post(
+                "/api/settings",
+                &[("cookie", cookie.as_str())],
+                serde_json::json!({"changes": [{
+                    "section": "daemon", "key": name,
+                    "value": "another-key-0123456789abcdef012345",
+                }]}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            s.state.cfg().daemon.api_key,
+            KEY,
+            "the key was replaced by {name:?}"
+        );
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{name:?}");
+    }
+}
+
+/// The same with the key written as a dotted name at the top of the file, and
+/// for the account: what counts is what the edited file would say.
+#[tokio::test]
+async fn a_cookie_does_not_set_a_credential_written_as_a_dotted_key() {
+    let s = state_from(
+        "cookie-key-dotted",
+        &format!("daemon.api_key = \"{KEY}\"\nauth.username = \"admin\"\n"),
+    );
+    let cookie = cookie_of(&s.state);
+    for (key, value) in [
+        ("daemon.api_key", "another-key-0123456789abcdef012345"),
+        ("auth.username", "someone"),
+    ] {
+        let r = call(
+            &s.state,
+            "10.0.0.7",
+            json_post(
+                "/api/settings",
+                &[("cookie", cookie.as_str())],
+                serde_json::json!({"changes": [{"section": "", "key": key, "value": value}]}),
+            ),
+        )
+        .await;
+        assert_eq!(s.state.cfg().daemon.api_key, KEY);
+        assert_eq!(s.state.cfg().auth.username, "admin");
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{key}");
+    }
 }
