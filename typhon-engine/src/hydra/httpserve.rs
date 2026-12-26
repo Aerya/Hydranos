@@ -897,13 +897,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A server answering `/` with "ok" and `/big` with `size` zero bytes.
+    /// A server answering `/` with "ok", `/big` with `size` zero bytes in one
+    /// piece and `/pieces` with the same in pieces of 64 KiB.
     async fn big_server(size: usize, limits: Limits) -> SocketAddr {
         let app = axum::Router::new()
             .route("/", axum::routing::get(|| async { "ok" }))
             .route(
                 "/big",
                 axum::routing::get(move || async move { vec![0u8; size] }),
+            )
+            .route(
+                "/pieces",
+                axum::routing::get(move || async move {
+                    let piece = axum::body::Bytes::from(vec![0u8; 64 << 10]);
+                    let pieces = std::iter::repeat_n(piece, size >> 16)
+                        .map(Ok::<_, std::convert::Infallible>);
+                    axum::body::Body::from_stream(futures::stream::iter(pieces))
+                }),
             )
             .route(
                 "/up",
@@ -933,9 +943,22 @@ mod tests {
     /// back once the response has been stuck for the timeout.
     #[tokio::test]
     async fn a_response_nobody_reads_frees_its_slot() {
+        assert_unread_frees_its_slot("/pieces", Limits::default().header_timeout).await;
+    }
+
+    /// The same for a response handed over in one piece. Windows takes it whole
+    /// whatever its size: nothing waits to be written, and the place comes back
+    /// when no other request follows on the connection.
+    #[tokio::test]
+    async fn a_response_in_one_piece_nobody_reads_frees_its_slot() {
+        assert_unread_frees_its_slot("/big", Duration::from_secs(1)).await;
+    }
+
+    async fn assert_unread_frees_its_slot(path: &str, header_timeout: Duration) {
         let addr = big_server(
             32 << 20,
             Limits {
+                header_timeout,
                 max_connections: 1,
                 write_stall_timeout: Duration::from_millis(500),
                 ..Limits::default()
@@ -944,13 +967,13 @@ mod tests {
         .await;
         let mut stuck = TcpStream::connect(addr).await.unwrap();
         stuck
-            .write_all(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\n")
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(
             answered(addr, Duration::from_secs(8)).await,
-            "a response that is never read kept the only place"
+            "{path}: a response that is never read kept the only place"
         );
         drop(stuck);
     }

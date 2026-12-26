@@ -535,9 +535,15 @@ async fn a_wireguard_save_keeps_a_way_out_that_cannot_be_read() {
 }
 
 /// An interface picked for the engine, or none, replaces the unreadable value.
+/// Only Linux can pin one: elsewhere the save is refused, and "none" is left.
 #[tokio::test]
 async fn picking_an_interface_corrects_the_unreadable_one() {
-    for picked in ["lo", ""] {
+    let choices: &[&str] = if typhon_engine::netpin::DEVICE_PIN_SUPPORTED {
+        &["lo", ""]
+    } else {
+        &[""]
+    };
+    for &picked in choices {
         let s = with_vpn7("cfgw-wayout-pick", "bind_interface = 5");
         let extras = serde_json::json!([{"id": "vpn7", "bind_interface": picked}]);
         let saved = save_network_tab(&s, &extras).await;
