@@ -1,1 +1,0 @@
-- The encryption of peer connections (RC4) is about twice as fast on a block, for the same bytes on the wire and the same memory per connection.

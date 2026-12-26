@@ -1,1 +1,0 @@
-- The Settings page escapes the id of each field, like the rest of the row.

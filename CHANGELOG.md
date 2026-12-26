@@ -26,6 +26,636 @@ which writes the section below this header and removes the fragments, and sets
 the fragments not yet released to the page it serves, as a `## Unreleased`
 section; this file never holds one.
 
+## v4.15.0 -- a second security pass, faster transfers with distant peers, encrypted connections on less CPU, graduate between engines of the same mode
+
+### Security
+
+- An HTTP error, or a page that is not an announce, now counts against the
+  tracker URL that was asked, not against its whole host and port: the other
+  torrents of that tracker keep announcing. A tracker whose own URL keeps
+  failing, or that does not answer at all, is still set aside.
+
+- Masking the secrets of a tracker address in an announce error is done in one
+  pass over the message, whose size no longer depends on how many parameters
+  the address has. A tracker address over 8 KiB in a torrent is ignored.
+
+- Taking the addresses out of a long tracker message now takes time in
+  proportion to its length.
+
+- A tracker answer without `complete` and `incomplete` leaves the swarm counts
+  of the torrent unknown. It read as 0 seeds and 0 leechers, which a workflow
+  could match. The same goes for a scrape answer.
+
+- A tracker that refuses a torrent, or answers with an HTTP error, is asked again
+  after half an hour (five minutes for a race still downloading), or its own
+  interval if shorter, even when another tracker of the torrent states a shorter
+  one. It was asked at every pass, up to once a minute. A forced re-announce, the
+  retries of an unregistered race and `retry in` are unchanged.
+
+- `GET /api/benchmark/range` with an infinite `end` returned every sample ever
+  taken. It is bounded like any other window.
+
+- `POST /api/settings` applies the rules on changing the API key to every
+  spelling of the key the config editor accepts, and checks them again on the
+  edited file.
+
+- `POST /api/import/check-paths` answers a path outside the folders the node may
+  name like one that does not exist.
+
+- The qBittorrent import no longer repeats the answer of a server that refuses
+  the login, only its status. It refuses an address with a `?` or a `#`, and
+  does not follow a redirect to another host.
+
+- Resetting the settings keeps `tls_cert` and `tls_key`, `trusted_proxies`,
+  `allowed_hosts`, `announce_cleartext_passkey = "refuse"`,
+  `dns_no_host_fallback = true`, `private_files = true` and
+  `exit_probe = false`. The answer names, under `reset`, every setting that went
+  back to the template.
+
+- An open event stream or log tail ends when the session or the API key that
+  opened it is revoked. It used to run on until the client left.
+
+- An API connection whose client takes nothing of its response for ten minutes
+  is closed and gives its place back. A slow reader and a quiet event stream
+  are not affected. One address (an IPv6 /64) holds at most 512 of the 1024
+  places, and a request body has to keep up the minimum rate all along.
+
+- The check for "the same torrent under the same names" reads a torrent's file
+  list exactly as the engine does.
+
+- `rand` is updated to 0.8.8 and `lru` to 0.16.3, versions that fix two upstream soundness advisories (GHSA-cq8v-f236-94qc, GHSA-rhfx-m35p-ff5j). Hydranos did not use the affected paths.
+
+- A DHT `find_node` search now sends at most 1000 requests, reads at most 32
+  nodes from one reply, and at most four routing table buckets are refreshed at
+  once. The torrents' own lookups keep their share of the traffic.
+
+- A node of the DHT routing table is now judged only by what the host at its own
+  address does.
+
+- Setting the system clock forward no longer adds the jump to the seeding time
+  of the torrents that were seeding.
+
+- One value of the wrong type in an engine's own `[engine.session]` block no
+  longer makes the whole block ignored, its `bind_interface` included. Only that
+  key is left out, and the log names it. When it is a key that decides how the
+  engine leaves (interface, proxy, tunnel, `enable_ipv6`, `allow_direct`), the
+  engine is kept off the network until the file is corrected. `POST
+  /api/settings` refuses such a value.
+
+- Bringing a torrent here from a node adds it only when the `.torrent` the node
+  sent has the info hash that was asked for.
+
+- The answers of a node to the torrent lists are read up to 16 MiB instead of
+  1 GiB, and its selection list (Ctrl+A on a filter) up to 256 MiB, about
+  two million torrents, without building a JSON tree of it.
+
+- The check that refuses a loopback address for a node reads the host exactly as
+  the HTTP client does.
+
+- A node that enrols at the address of an already declared node, with another
+  certificate or with none, is refused and its token is kept. When two stored
+  nodes share an address, the one declared first says which certificate is
+  expected there.
+
+- A node's engine whose full name would read as another declared node is shown
+  with a leading `/`, and its rows take no action.
+
+- An I2P destination is now kept under one spelling, rebuilt from its bytes, so
+  a tracker or a peer stays reachable whichever spelling it was learnt from.
+
+- On an I2P engine, tracker names are resolved before the peers' waiting ones, so
+  announces do not wait behind peers.
+
+- `packaging/install.sh` now creates `/etc/hydranos/default.toml` and sets its
+  mode as the `hydranos` account, which owns that folder, instead of as root.
+  A config that is not that account's own file is left as it is, with a
+  message.
+
+- A block list URL that answers with something that holds no address range (an
+  error page, an empty body) is a failed load: the IP filter keeps the last
+  copy. It used to take the answer as an empty list. A local list file you
+  emptied yourself is still accepted.
+
+- The download of an IP filter list from a public host no longer follows a
+  redirect to an internal address, and a list of more than 5,000,000 entries is
+  refused.
+
+- The IP filter keeps the last copy of each downloaded list in
+  `<data_dir>/ipfilter-cache` and applies it at startup, before the download. A
+  source that fails to load is tried again after a minute, then at growing
+  intervals up to an hour, instead of after `refresh_hours`.
+
+- An existing log file readable by other users is brought to mode 0600 before a first-run setup
+  code is written in it. Once the admin account exists, its mode is left alone as before.
+
+- A magnet whose tracker URL holds a key is no longer looked up in the DHT
+  whatever the shape of the key: digits only, hex letters, a long run of
+  letters, or a short one in a parameter named like a key (`passkey`, `authkey`,
+  `torrent_pass`...).
+
+- A magnet now looks for its metadata under a peer id of its own, and the
+  torrent it becomes keeps that id and its announce `key`. Until now every
+  magnet used the engine's id, which tied them together, and a tracker saw two
+  clients for one torrent. After a restart, a magnet still waiting takes a new
+  id.
+
+- The MCP tool `add_torrent` cleans the torrent name it returns, like the other
+  tools do.
+
+- The MCP tools `torrent_detail` and `torrent_files` clean the names, paths and
+  error messages they return, like the list does. Direction marks and invisible
+  tag characters are now removed too, in every tool.
+
+- The last pieces of a download no longer wait for peers that send them below
+  4 KiB/s: after 2 minutes another peer is asked too, and a piece taken back
+  from a stalled peer is offered to the others first.
+
+- The peers of one torrent can no longer fill its engine's dial queue. Once the
+  queue is half full, a torrent adds at most 200 tracker peers a minute, and the
+  last quarter is kept from DHT, LSD and PEX peers. The surplus is dropped and
+  comes back with the next announce; a queue with room takes every peer as
+  before.
+
+- The download memory is shared between peer addresses: one address (a /56 in
+  IPv6) may use up to three quarters of it when nobody else needs it, and
+  leaves the last quarter to the others. A block that does not match the
+  request no longer counts as an answer to it.
+
+- Incoming uTP and TCP connections in their handshake are counted apart, each
+  with its own places. A private address, which several peers may share behind a
+  port mapping or a relay, may hold up to half of them instead of 32.
+
+- Deciding whether a peer has something to offer no longer goes through every
+  piece of the torrent at each message it sends.
+
+- Incoming connections from IPv6 are also limited per /56 and per /48, on top
+  of the existing limit per /64.
+
+- Bad pieces and bans are held against an IPv6 /64 instead of a single address.
+
+- Under a download cap, the blocks a peer was asked for and will not send (it
+  chokes us, refuses them, stalls or leaves) are given back to the cap: the
+  other peers no longer wait for them.
+
+- A peer connection now ends once the peer has taken no byte of what is written
+  to it for 2 minutes, so removing or pausing a torrent always closes its
+  connections. Only time without progress counts: a slow peer that keeps
+  reading is not affected.
+
+- The race drain and the share limits wait for the minimum seeding time of every
+  tracker a torrent lists, not only the first. A private torrent that lists one
+  tracker with no `announce_min_seed_hours` is protected, as with a single
+  tracker; the undeclared backup trackers of a public one change nothing.
+
+- An `announce_min_seed_hours` too large to count in seconds is never served,
+  where it could read as already served.
+
+- What a feed writes in an article is kept within bounds: 4 KiB for a title, an author or a
+  category, 16 KiB for a description, 8 KiB for a page link, and at most 10,000 articles per
+  reading. An article whose torrent link is over 64 KiB is left out.
+
+- An article's link is judged by the address its feed was actually read from: a feed read from a
+  public address stays public for its links, whatever its name resolves to later. A feed whose
+  name moves from a public address to an internal one is judged anew after a restart.
+
+- The share limits and the download queue do nothing on a pass where the
+  database cannot be read in full. A torrent's exemption from the limits, or a
+  stop made by hand, was read as absent when the read failed. A torrent
+  whose own limits cannot be read is exempt; the others keep theirs.
+
+- Reading a torrent or a magnet's metadata no longer copies a folder's name
+  without bound for every file below it. A name longer than any filesystem
+  holds (over 1023 bytes), or a file list whose paths pass 128 MiB in all, is
+  refused when the torrent is added. A torrent already held keeps loading.
+
+- A torrent that gives the same key twice inside an entry of its file list is
+  refused when it is added, as one that repeats a key of its info dict already
+  was. A torrent already held keeps loading.
+
+- A `tracker id` over 1 KiB is ignored instead of being kept and sent back in
+  every later announce.
+
+- A tracker's refusal is kept to its first 500 characters, cut between two
+  words, and its control characters are escaped, over HTTP, UDP and in a scrape.
+
+- A tracker scrape, over HTTP or UDP, leaves from the same address family as the
+  announces: IPv4 only when the engine has `enable_ipv6 = false`, and whatever
+  `announce_ip_modes` says for that tracker.
+
+- The `data-on-*` attributes that stand for the page's buttons call only the
+  functions listed by name in `inline-handlers.js`, those the page's own buttons
+  use.
+
+- Incognito left the tracker's host readable in an error that names it outside
+  a URL, such as a failed DNS lookup: in a torrent's trackers, the Trackers
+  tab, its error samples and the lists. It is masked to the name its row shows.
+
+- A torrent row from another node of the fleet is now held to its types (a
+  known state, text only in the text fields), and the State cell, a peer's
+  port, the race timeline, the tunnel figures and two error messages are drawn
+  as text.
+
+- The Settings page escapes the id of each field, like the rest of the row.
+
+- The web seed address of each file is built when its request goes out, instead
+  of all of a piece's addresses at once, and a `url-list` entry over 4 KiB is
+  ignored.
+
+- Windows: the uTP and DHT sockets skip a datagram longer than their read
+  buffer and go on.
+
+- A WireGuard `Address` wider than /16 (/48 in IPv6) is added without the route to its network, so
+  it no longer changes the host's main routing table. Ordinary addresses are added as before.
+
+- A `for` condition under a `not` ("none of: seeding for 7 days") no longer
+  matches while the condition is true and its duration is only not known yet.
+  It matches when the condition is false, or when the age of the torrent or of
+  the tag proves the duration has not been reached.
+
+- A workflow that deletes torrents whose files are missing keeps them when the
+  disk the files were on is not mounted, was never recorded, or is part of a
+  FUSE pool (mergerfs): the files must be proven deleted.
+  The link scan records the disk of the files it finds when nothing else has.
+- `data_missing` of a torrent the link scan has not measured yet is unknown, as
+  documented, and no longer reads as `false`.
+
+- A workflow no longer acts on a torrent whose tags, category or pause state
+  could not be read from the database: the torrent is left out, or the whole
+  pass is refused and says so in the activity. The check made just before a
+  delete refuses it too when it cannot read the torrent.
+
+### Added
+
+- A piece is checked against its hash before it is sent, when nothing says it
+  is good: the torrent was added without a check, or the file's size or date
+  changed since. Each piece is read once, the result is kept across restarts.
+  A piece that does not match is not sent: the torrent goes in error, with the
+  piece's number, until a recheck. `[daemon] verify_on_upload = false` turns it
+  off. After the update, pieces already on disk are checked as peers ask for
+  them; a full recheck does it in one go.
+
+- A piece that is lost (a recheck finds it bad, a file is gone or unreadable) is
+  now announced to the peers that speak BEP 54 `lt_donthave`, instead of leaving
+  them to ask for it and be refused. They are told again when it is back. The
+  same message from a peer is read: the piece is asked of somebody else. Public
+  torrents only, as a private one offers no extension.
+
+- A private torrent set to seed only, and still incomplete, now tells its peers
+  it is a partial seed (BEP 21 `upload_only`), as public ones already did.
+
+- The "graduate" action of a workflow can name the engine it moves the torrent
+  to, including one of the same mode: from a hoard engine to a second one, or
+  from a race engine to another. Without an engine, it goes to the engine of
+  the other mode, as before.
+
+### Changed
+
+- The API also answers, with nothing to configure, under names ending in `.home`,
+  `.localdomain` and `.ts.net` (Tailscale), as it already did for `.local`, `.lan`,
+  `.home.arpa` and `.internal`. Any other domain name, a router's `*.fritz.box`
+  included, still goes in `[daemon] allowed_hosts`.
+
+- `/api/v2/sync/maindata` of the qBittorrent-compatible API costs much less
+  CPU: the torrents are written straight to the answer instead of being
+  gathered in one JSON object first. The answer is the same.
+
+- The qBittorrent listing (`/api/v2/torrents/info`) costs much less CPU: each
+  torrent is read straight into its row instead of through two intermediate
+  JSON objects, and only the page asked for is written out. The answer is the
+  same.
+
+- A move to another disk keeps the files' dates.
+
+- **An encrypted peer connection costs less than half the CPU it did to
+  open.** The padding of the handshake is read in a few reads instead of one
+  per byte, and its two key calculations run where they are needed, on
+  arithmetic written for the one size they use.
+
+- The limit on simultaneous key calculations for incoming encrypted
+  connections is gone: each one now takes a fraction of a millisecond.
+
+- Downloading from a peer that is far away is faster. At most 32 blocks were
+  asked of a peer at a time, which held one 50 ms away to about 10 MB/s
+  whatever its line. The number now follows what the peer delivers, up to what
+  it says it accepts and 2000 blocks at most (500 when the engine has less than
+  2 GB of download memory). A torrent with pieces under 1 MiB stops earlier, as
+  one peer is still asked for at most 32 pieces at a time. A slow peer, or one
+  that does not say, is still asked for 32 blocks.
+
+- Uploading to a peer that is far away is faster. On a public torrent it was
+  told it could keep 250 requests waiting with us, which bounds what one 50 ms
+  away can take. It is now told 2000, as other clients do, and that many are
+  kept when an upload limit makes them wait.
+
+- On a private torrent, peers are now sent the extension handshake, as
+  qBittorrent and Transmission send theirs: the client's name and port, and how
+  many requests it takes. It offers no peer exchange, hole punching or metadata,
+  so peers still come from the tracker only. Between two Hydranos 50 ms apart, a
+  private torrent with 4 MiB pieces downloads at about 175 MB/s instead of 10.
+
+- The encryption of peer connections (RC4) is about twice as fast on a block, for the same bytes on the wire and the same memory per connection.
+
+- On Linux, a block served by zero-copy (sendfile) now leaves with its 13-byte header instead of after it, in a packet of its own: less CPU and fewer packets per block.
+
+- Data read from disk for a peer goes straight into the buffer it is served from, instead of into a zeroed one that was then copied. Serving peers that cannot use zero-copy (encrypted, uTP, ZFS) costs less CPU.
+
+- "Remove + delete files" in the torrent menu now always asks for confirmation
+  and says how many torrents it is about. It used to ask above 500 torrents
+  only. Removing a torrent and keeping its files works as before.
+
+### Fixed
+
+- Each address family of a dual-stack announce keeps its own schedule: its own
+  events, interval, `min interval`, `retry in` and `Retry-After`. Both families
+  used to share one, so the IPv6 half came back at the IPv4 pace. A family the
+  tracker has not registered (no AAAA record, no IPv6 route) is never sent
+  alone: it goes with the other one, at its time, even when that one was told
+  to wait before it could register.
+- A 429 on one address family is kept on that family when the other answered,
+  instead of being dropped with no wait, and the scheduler slows down for that
+  tracker.
+- A `completed` a tracker refused is no longer sent again before the wait it asked
+  for (`retry in`, `Retry-After`) has passed.
+
+- After a refusal, a 429 or a timeout inside a tracker's interval, a torrent is
+  announced again when that tracker expects it (the interval of its last
+  accepted answer) instead of 30 minutes later.
+
+- A tracker that gives each torrent its own announce URL is set aside again when
+  its server is down (502, 503, 504, or 520 to 524): five torrents told so, on five URLs with
+  no success in between, pause it for ten minutes. Each URL was counted alone, so
+  every torrent kept announcing. One URL, or one torrent, that fails this way
+  does not pause the tracker for the others.
+
+- A torrent reads `dead` in `tracker_error_class` only when no address family of
+  a tracker says otherwise: IPv4 unreachable and IPv6 "unregistered" reads
+  `unreachable`, so a workflow that deletes on `dead` leaves it alone. An IPv6
+  half that never connected does not count, and neither does a family that is
+  no longer announced.
+- A `udp://` tracker whose name does not resolve is classed `unreachable`, not
+  `other`.
+
+- A `Retry-After` given as an HTTP date is honoured; only a number of seconds
+  was.
+
+- An announce a tracker holds back for coming too soon (a warning, no peers and
+  both counts at zero) no longer shows the torrent with no seeder and no
+  leecher until the next answer: the counts of the last real answer stay.
+
+- `[daemon] allowed_hosts` written as a single string (`allowed_hosts = "hydra.example.net"`)
+  stopped the daemon at startup with a TOML type error. One name is now read as a
+  list of one, and the 403 for an unknown host gives the exact line to write:
+  `allowed_hosts = ["hydra.example.net"]`.
+
+- A bulk start or stop sent to one engine no longer changes the saved state of
+  the copies other engines hold, and its `failed` count is right for a torrent
+  held twice. When the store refuses the write the answer is a 500 and nothing
+  is started or stopped.
+
+- A category field that was `null` or of the wrong type (`save_path`,
+  `graduate_to`, `transit`, `min_free_bytes`...), or a category made without a
+  `save_path`, reset the whole category and answered success. A wrong type is
+  now a 400, `null` clears an optional field alone, and editing one category no
+  longer resets another whose stored entry lacks a field.
+
+- `POST /api/network/mode` refuses a body that is not a JSON object. An empty or
+  cut one counted as a save, and confirmed the network mode.
+
+- Resetting the settings when the config file does not parse keeps the API key,
+  the login, the data folder and the folder lists, taken from the running
+  configuration.
+
+- `POST /api/{hoard,race}/torrents/:hash/tags` with a body that names no list of
+  tags cleared every tag and answered success. It is now a 400; an empty list
+  still clears them.
+
+- Adding or removing a tag through the qBittorrent API or a workflow, on a
+  torrent held by several engines, wrote the tags of one copy over the others. A
+  tag set on one copy only, such as one a rule spares it for, is now kept.
+
+- A setting the daemon refuses at startup (a negative `memory_alert_mb`, an
+  unreadable `node_trusted_networks`, `trusted_proxies` or
+  `[network.interface_dns]` entry) is refused when it is saved, instead of
+  stopping the next start.
+
+- A peer's request for a small piece of an incomplete torrent could put the
+  whole torrent in error, when the 128 KiB read around it reached a file not
+  created yet. Only held pieces are read around a request now, and only the
+  bytes a request asks for can put a torrent in error.
+
+- A torrent added with `skip_checking` that a recheck then found incomplete
+  became a complete seed again after a stop and a start, or once its disk was
+  back. It stays the download the recheck made it, web seeds, DHT searches and
+  quick saves included, and its start is checked against other torrents' files
+  like any download's.
+
+- Saving another setting of the Network tab no longer replaces, in the config
+  file, an engine's network key that could not be read. The file keeps what its
+  owner wrote, the engine stays off the network until the key is corrected, and
+  the tab names the engine and the key. Picking an interface for the engine
+  still corrects its `bind_interface`.
+
+- Moving a torrent to a node: a piece the node could not prove it holds is now
+  asked for again, on every pass and across restarts, until the node proves
+  it. The local copy was dropped as soon as one later random sample happened
+  to miss the damaged pieces.
+
+- Moving a torrent to a node waits for a move or a graduation of its files on
+  this node to end before it drops the local copy. It could end as failed, or as
+  done with the local copy still seeding.
+
+- Moves to several nodes are followed side by side: a node that is slow to
+  answer, or lists very many engines, no longer holds up the moves to the
+  others or the 6-hour limit of its own.
+
+- An import from qBittorrent or Transmission keeps the date each torrent was
+  added there, and the date it completed when its data is trusted complete.
+  Every imported torrent used to carry the date of the import. Workflow
+  conditions on a torrent's age now see its real age: check such rules before
+  importing an old library. Torrents already imported keep the date they have.
+
+- A move or a graduation is refused when a file the torrent had data in is not
+  there, for instance because its disk is not mounted, instead of ending as
+  done with nothing moved. One picked up after a restart puts the torrent back
+  and names the file.
+
+- A graduation or tracker move cancelled just before a restart stays cancelled: it used to start
+  again as if nobody had stopped it.
+
+- A torrent added on the same files while a move or a graduation is under way
+  keeps them: every copy is made before any original goes, and the originals
+  only go if no other torrent reads them by then. A graduation to another disk
+  now frees the source at its end, not file by file.
+
+- A move or a graduation is given up, originals kept, when another torrent
+  names the same files at the destination with other content, even one added
+  while the files are copied. A graduation cancelled across a restart removes
+  what it had copied before it.
+
+- The race drain counts the graduations still queued or being copied as space
+  on its way out: it no longer picks, or deletes, more torrents at each check
+  until the first copy ends. A torrent with a file missing from the disk is
+  reported instead of being queued again at each check.
+
+- The files of a torrent being moved still count as its own while it is in no
+  engine: a torrent of the same names and other content is set apart. A move
+  that is given up never replaces a file that appeared at the source since; the
+  torrent then comes back stopped, to be checked.
+
+- Moving one copy of a torrent held by several engines no longer rewrites the
+  folder recorded for the other copies.
+
+- A move or a graduation is also refused when the destination holds a file
+  under the name of one the torrent has not downloaded yet.
+
+- Removing a torrent whose files are being moved is refused until the move
+  ends, instead of being acknowledged and leaving it seeding without a row.
+
+- A move to another disk is given up, with the source intact, when the torrent
+  received data while its files were being copied.
+
+- A move to another name of the same folder (a symbolic link, a second mount),
+  picked up after a crash, no longer removes the files.
+
+- A move given up after a restart no longer removes copies that a cross-seed
+  added at the destination reads.
+
+- Magnets already given up are no longer read again every two seconds; they stay listed until they
+  are retried or removed.
+
+- With an upload or download limit set, a connection could go quiet with
+  requests still waiting, until the other side sent something. The waiting
+  blocks now go out when their turn comes.
+
+- The messages a peer packed behind its handshake when opening an encrypted
+  connection (extended handshake, bitfield...) were dropped without a word.
+  They are now read like any other.
+
+- An encrypted connection no longer pauses in the middle of a block when the
+  peer reads slowly and sends nothing meanwhile.
+
+- A peer we dialled over an encrypted connection could announce up to 65,535
+  bytes of handshake padding and have us set that much aside and read it all.
+  More than the 512 bytes the protocol allows is now refused on its length, as
+  it already was on incoming connections.
+
+- The qBittorrent routes that change every torrent (`addTags`, `removeTags`, `deleteTags`,
+  `setCategory`, pause, resume, `setForceStart` with `hashes=all`) write 10,000 torrents at a
+  time and let other requests through in between; each packet is applied whole or not at all.
+  Deleting many tags reads the catalogue once instead of once per tag.
+
+- `sync/maindata`, and `torrents/info` without a category or hashes, take one of the two places the
+  native lists without a `limit` already share, and wait for one when both are taken.
+  `torrents/count` counts without building the list.
+
+- The race drain no longer removes a torrent whose files cannot be reached (its
+  disk is not mounted). It stays, is counted as stuck, and the log names its
+  category. Files deleted from a disk that is mounted are treated as before
+  when Hydranos had recorded the disk they were on.
+
+- The race drain leaves a torrent whose graduation failed in the last six
+  hours for last: the other torrents go first, and it no longer keeps the
+  volume full on its own by being copied again at each check.
+
+- The race drain deletes nothing when its low watermark is only in reach if
+  graduations that have just failed succeed.
+
+- `POST /api/drain/now` without a volume skips the volumes whose drain is turned
+  off. Naming the volume still drains it.
+
+- The race drain and the transit sweep no longer remove, or graduate, a download
+  that is not finished or a torrent being checked. If only unfinished downloads
+  keep a volume over its low watermark, it stays there: the Race tab, the
+  drain history and the log say so.
+
+- The race drain skips a volume whose own policy or quota cannot be read, and
+  says so in the log, instead of following the global default. It also skips
+  the pass when it cannot read which graduations are under way. Editing one
+  mark of a volume whose saved policy cannot be read is refused: send all three.
+
+- `POST /api/announce/min-seed` refuses a body with neither `hours` nor `clear`.
+  It was saved as 0 hours, which lets the torrents of that tracker be removed.
+
+- A torrent far behind its own rate cap no longer delays the other torrents of
+  a capped engine or client: its bytes are booked there at once, not at the end
+  of its own queue.
+
+- The inactivity share limit is measured on time that went by: a system clock set forward no longer stops or removes a seed that was active a moment ago.
+
+- Two torrents saved in one folder by two different paths (a symbolic link, a
+  second mount, another case on a volume that ignores it) are now known to
+  read the same files: removing one with its files keeps those the other reads,
+  and an add or a move takes the other into account.
+
+- A request that fails while reading the store no longer makes every later read fail until the
+  restart.
+
+- Removing a torrent with its files no longer deletes a file that holds data
+  when the .torrent lists it with a length of zero. The engine never writes
+  such a file, so it was not the torrent's; an empty one still goes.
+
+- After a file of a torrent was renamed, a new torrent using the old name could
+  write its data into the renamed file until the next restart. It now gets a
+  file of its own.
+
+- Torrents saved in a folder typed with a slash at the end (`/downloads/tv/`,
+  as a category folder may be) are now seen as being in that folder when
+  another torrent is added, moved or removed there: removing one with its files
+  keeps the files the others read. Torrents already stored that way are covered.
+
+- Deleting tags looks for the torrents wearing them in an index, not in the
+  table that holds every .torrent file.
+
+- A torrent that lists two files with data under the same path is refused when
+  it is added: it used to read as complete with the wrong content on disk. A
+  torrent already held keeps loading.
+
+- A v2 torrent already held whose piece layers are missing or false no longer has
+  its whole metainfo read again, and an error logged, for every piece of a check.
+
+- A v2 torrent whose piece layers are missing or do not match its files is
+  refused when it is added, instead of being taken and never passing a check.
+
+- The RSS feed and tracker editor requests encode the id they put in their
+  address, as the others do.
+
+- The folder list under a path field (Add Torrent, category form) could
+  reappear after you left the field and stay over every other tab until a
+  reload. A listing that arrives after the list was closed is now dropped.
+
+- An action on a Ctrl+A with rows taken out sent the count of the whole filter
+  as the count confirmed, so as many torrents that had joined the filter since
+  went through without the "the filter now matches" question. It sends the
+  count shown.
+
+- A Ctrl+A in the hoard list whose count came back after another row was
+  picked, or after the actions menu was opened, replaced that selection with
+  the whole filter: "Remove + delete files" under a menu that said "1 torrent
+  selected" could then apply to every torrent of the filter. A later gesture
+  now wins over a Ctrl+A still waiting for its count, and an open menu closes
+  when Ctrl+A changes the selection.
+- Remove, Stop, Start, Set location, Limit rate, Share limits and the .torrent
+  export act on what was selected when they opened their question, not on what
+  is selected when it is answered.
+
+- Under a low download cap, a web seed no longer makes peers wait minutes for
+  their next block, long enough to lose the pieces they had started. A piece is
+  paid for before it is asked of the mirror, half a second's worth at a time.
+
+- Web seeds obey the download caps (client, engine and torrent). They ignored
+  them: with a cap set, a torrent fed by a mirror downloads more slowly than
+  before, at the rate asked for.
+
+- Under a download cap, a web seed that failed midway was charged for all it had
+  been asked, and the torrent went on paying after it was paused or removed. The
+  bytes received are what counts, and a stopped torrent pays no more.
+
+- A tracker list that cannot be fetched is not asked for again for 10 minutes when there is a copy
+  to use, for a minute otherwise, and a webhook receiver that failed three tries is left alone for
+  a minute: a workflow pass no longer waits for the same dead host once per torrent. A torrent
+  added or finished meanwhile waits up to 10 minutes for the receiver or the list; a scheduled
+  workflow reports the action as failed and tries again at its next pass.
+
 ## v4.14.0 -- a wide security pass, HTTPS for the web interface, swarm sizes from the DHT, experimental I2P engines
 
 ### Security
