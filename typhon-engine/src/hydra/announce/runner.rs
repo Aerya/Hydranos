@@ -709,6 +709,29 @@ fn record_families(
     }
 }
 
+/// The families of this send that the tracker itself answered no to, each
+/// judged on its own answer: one that never got through was told nothing, and
+/// a departure asks for nothing.
+fn families_refusing(
+    tracker_url: &str,
+    requests: &[(Family, &'static str, policy::Request)],
+    answers: &[Result<typhon_engine::tracker::http::AnnounceResponse, String>],
+) -> Vec<u64> {
+    requests
+        .iter()
+        .zip(answers)
+        .filter(|((_, event, req), answer)| {
+            let Err(e) = answer else { return false };
+            let e = scrub_url_secrets(e, &req.url);
+            *event != "stopped"
+                && (proves_alive(classify(&redact(&e)))
+                    || book::is_refusal(&e)
+                    || (req.udp.is_none() && server_answered(&e)))
+        })
+        .map(|((family, _, _), _)| tracker_family_key(tracker_url, *family))
+        .collect()
+}
+
 /// Whether a family of this tracker that was not in `requests` holds our
 /// session, its last announce answered.
 fn has_us_over_another_family(
@@ -1120,6 +1143,7 @@ pub(super) async fn announce_one(
                     .min();
                 let only_departures = requests.iter().all(|(_, ev, _)| *ev == "stopped");
                 let req = &requests[0].2;
+                let said_no = families_refusing(tracker_url, &requests, &answers);
                 let result = merge_family_answers(answers);
                 let took = sent_at.elapsed();
                 // One family failing while the tracker has us over the other is
@@ -1295,18 +1319,9 @@ pub(super) async fn announce_one(
                             &job.info_hash,
                             Some((kind, e.as_str())),
                         );
-                        if event != "stopped"
-                            && (proves_alive(kind)
-                                || book::is_refusal(&e)
-                                || (req.udp.is_none() && server_answered(&e)))
-                        {
-                            // No family of this send was accepted: each waits.
-                            refused.extend(
-                                requests
-                                    .iter()
-                                    .map(|(family, _, _)| tracker_family_key(tracker_url, *family)),
-                            );
-                        }
+                        // No family of this send was accepted: each that was
+                        // told no waits.
+                        refused.extend(said_no);
                         if kind == "rate_limited" {
                             throttled = true;
                             tier_rate_limited = true;
@@ -4965,6 +4980,69 @@ mod announce_one_tests {
         run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
         assert_eq!(asked(), 2, "asked again half an hour on");
         server.abort();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// ⭐ A tracker reached over IPv4 alone keeps its own time after a refusal:
+    /// the IPv6 half, which never got through, was refused nothing and holds
+    /// nothing back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refusal_over_v4_alone_keeps_the_trackers_own_interval() {
+        const OPEN: &[u8] = b"d8:intervali300e5:peers0:e";
+        const CLOSED: &[u8] = b"d14:failure reason6:closede";
+        let (policy, breaker, cache) = parts();
+
+        let t = scripted_tracker(&[OPEN, CLOSED]).await;
+        let (mgr, root) = manager("refuse-v4-interval");
+        let hash = add(&mgr, "refusev4a", &t.url);
+        run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        // A person's re-announce, ahead of time, is told no.
+        let job = Job {
+            info_hash: hash.clone(),
+            first: false,
+            forced: true,
+        };
+        let out = announce_one(&mgr, &policy, &breaker, &cache, 16371, Mode::Hoard, job).await;
+        assert!(
+            out.hosts.len() == 1 && !out.timed_out,
+            "the tracker was asked"
+        );
+        let back = out.next_in.as_secs();
+        assert!((290..=300).contains(&back), "back in {back} s, not 300");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// ⭐ And the wait it asked for: a `completed` still owed goes out then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_completed_throttled_over_v4_alone_goes_out_when_the_tracker_said() {
+        let (policy, breaker, cache) = parts();
+        let t = status_tracker(429, Some("60")).await;
+        let (mgr, root) = manager("refuse-v4-completed");
+        let hash = add(&mgr, "refusev4b", &t.url);
+        let st = state(&mgr, &hash);
+        {
+            // Accepted a moment ago, for half an hour.
+            let mut book = st.announce_book.lock().unwrap();
+            let slot = book::slot_mut(&mut book, &t.url);
+            slot.started = true;
+            slot.last_ok = typhon_engine::torrent::meta::now_secs();
+            slot.pace = 1800;
+        }
+        st.pending_announce_event.fetch_or(
+            typhon_engine::torrent::meta::ANNOUNCE_EVENT_COMPLETED,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let out = run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        assert_eq!(param(&t.last(), "event").as_deref(), Some("completed"));
+        let back = out.next_in.as_secs();
+        assert!((50..=60).contains(&back), "back in {back} s, not 60");
+        for slot in st.announce_book.lock().unwrap().iter_mut() {
+            slot.hint_until -= 60;
+            slot.not_before -= 60;
+        }
+        run(&mgr, &policy, &breaker, &cache, Mode::Hoard, &hash).await;
+        assert_eq!(t.queries().len(), 2, "completed goes out a minute later");
+        assert_eq!(param(&t.last(), "event").as_deref(), Some("completed"));
         let _ = std::fs::remove_dir_all(root);
     }
 
