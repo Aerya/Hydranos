@@ -260,6 +260,38 @@ fn a_graduation_to_an_engine_that_holds_the_torrent_is_refused() {
     assert!(queued(&s).is_empty());
 }
 
+/// A torrent whose file another one reads stays where it is, even when the
+/// folder would not change: refused with the reason, and both keep serving.
+#[test]
+fn a_graduation_in_place_of_a_shared_file_is_refused() {
+    let s = st("grad-eng-shared");
+    let one = put(&s, "hoard", "sa", "films", "films");
+    let dir = s.dir.join("films");
+    let mut other = torrent_bytes("sa");
+    let end = other.len() - 2;
+    other.splice(end..end, b"6:source1:x".iter().copied());
+    let two = crate::api::add_torrent_bytes(
+        &s.state,
+        &other,
+        "films",
+        dir.to_str().unwrap(),
+        "",
+        false,
+        true,
+        "hoard",
+    )
+    .expect("added")
+    .0;
+    assert_ne!(one, two);
+
+    let w = graduating("w", "hoard", to_engine("films", "hoard2"));
+    let out = run_one(&s.state, &w, false);
+    assert_eq!((&out["applied"], &out["failed"]), (&0.into(), &2.into()));
+    let act = s.store.lock().unwrap().workflow_activity(10).unwrap();
+    assert!(act.iter().all(|a| a.detail.contains("(shared)")), "{act:?}");
+    assert!(queued(&s).is_empty() && dir.join("sa").exists());
+}
+
 /// Two rules that send the torrents back to each other are bounded like any
 /// other: twenty per pass each, and a torrent on its way is not asked twice.
 #[test]

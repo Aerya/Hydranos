@@ -14365,7 +14365,7 @@ function _wfArgControl(type, value, act) {
     if (type === "set_category") return _wfCategorySelect(value);
     if (type === "graduate") {
         const allow = !!(act && act.allow_breaking_hardlinks);
-        return `<span class="wf-a-arg-wrap" style="display:flex;flex-direction:column;gap:4px;flex:1">`
+        return `<span class="wf-a-arg-wrap" style="display:flex;flex-direction:column;gap:4px;flex:1 1 170px">`
             + _wfCategorySelect(value)
             + _wfEngineSelect((act && act.engine) || "")
             + `<label class="sr-desc"><input type="checkbox" class="wf-a-allow" ${allow ? "checked" : ""}> ${esc(t("copy hardlinked files across disks anyway (breaks the link, uses the space twice)"))}</label>`

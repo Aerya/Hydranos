@@ -90,6 +90,9 @@ const picked = lib._wfArgControl("graduate", "films", { to: "films", engine: "ho
 assert.ok(/<option value="hoard2" selected>/.test(picked) && /<option value="" >/.test(picked), picked);
 assert.ok(/<option value="vpn9" selected>/.test(lib._wfArgControl("graduate", "films", { to: "films", engine: "vpn9" })));
 
+// On a phone the two lists take a line of their own instead of being squeezed.
+assert.ok(/flex:1 1 170px/.test(fresh), fresh);
+
 // It explains itself, and says it is not the label.
 const note = lib._wfActionNote("graduate");
 assert.ok(/other mode/.test(note) && /20 graduations are queued/.test(note) && /refused/.test(note) && /takes no place/.test(note), note);
