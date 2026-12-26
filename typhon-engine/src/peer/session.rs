@@ -121,10 +121,22 @@ const DEADLINE_GRANULARITY: Duration = Duration::from_secs(1);
 /// Cadence at which a downloading session wakes to flush choking decisions.
 const CHOKE_TICK: Duration = Duration::from_secs(10);
 /// Most block requests a session holds back while an upload cap makes them
-/// wait. Clients pipeline a few hundred at most (libtorrent's default ceiling
-/// is 500); beyond this one is refused rather than queued, so a peer that
-/// floods requests cannot make us buffer an unbounded list on its behalf.
-const MAX_DEFERRED_REQUESTS: usize = 512;
+/// wait: as many as our handshake says we take, so a peer that keeps to the
+/// number is never refused for asking too much. Beyond it one is refused
+/// rather than queued, so a peer that floods requests cannot make us buffer an
+/// unbounded list on its behalf.
+const MAX_DEFERRED_REQUESTS: usize = crate::peer::extension::REQUESTS_TAKEN as usize;
+/// Room an empty queue keeps, so that a peer asking a few blocks at a time
+/// does not allocate for each.
+const UL_QUEUE_KEPT: usize = 64;
+
+/// A queue that was long and is empty gives its memory back: it grows to what
+/// the peer asked once, and a session can last for days.
+fn give_back_if_empty(queue: &mut std::collections::VecDeque<(u32, u32, u32)>) {
+    if queue.is_empty() && queue.capacity() > UL_QUEUE_KEPT {
+        *queue = std::collections::VecDeque::new();
+    }
+}
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -185,6 +197,68 @@ fn record_ext_handshake(stats: &PeerStats, parsed: &extension::ExtHandshake) {
         .store(parsed.upload_only, Ordering::Relaxed);
 }
 
+/// What one session has told its peer about pieces we lost (BEP 54).
+#[derive(Default)]
+struct ToldLost {
+    /// The last loss this session has dealt with (`PiecePicker::lost_seq`).
+    seen: u64,
+    /// Pieces the peer was told we no longer hold.
+    missing: std::collections::HashSet<u32>,
+}
+
+impl ToldLost {
+    /// Taken BEFORE the bitfield is read: a loss in between is then told twice
+    /// (in the bitfield and by message) rather than never.
+    fn now(torrent: &TorrentState) -> Self {
+        Self {
+            seen: torrent
+                .picker
+                .get()
+                .map_or(0, |p| p.lock().unwrap().lost_seq()),
+            missing: Default::default(),
+        }
+    }
+
+    /// What the peer has to hear now: the pieces lost since the last look, and
+    /// those it was told were lost that we hold again.
+    fn news(&mut self, torrent: &TorrentState) -> (Vec<u32>, Vec<u32>) {
+        let Some(picker) = torrent.picker.get() else {
+            return Default::default();
+        };
+        let p = picker.lock().unwrap();
+        let lost = p.lost_since(self.seen);
+        self.seen = p.lost_seq();
+        let back: Vec<u32> = self
+            .missing
+            .iter()
+            .copied()
+            .filter(|&i| p.has_piece(i))
+            .collect();
+        drop(p);
+        for i in &back {
+            self.missing.remove(i);
+        }
+        self.missing.extend(&lost);
+        (lost, back)
+    }
+
+    /// Whether a Have from the torrent's broadcast is out of date: the piece
+    /// was lost after it was sent, and the peer already knows.
+    fn overtaken(&mut self, torrent: &TorrentState, piece: u32) -> bool {
+        if !self.missing.contains(&piece) {
+            return false;
+        }
+        let held = torrent
+            .picker
+            .get()
+            .is_none_or(|p| p.lock().unwrap().has_piece(piece));
+        if held {
+            self.missing.remove(&piece);
+        }
+        !held
+    }
+}
+
 /// Whether a session that has sent `served` metadata blocks may be sent one more.
 ///
 /// A peer resolving a magnet asks for each block once; a few retries are
@@ -211,14 +285,28 @@ struct ServedDicts {
 }
 
 /// Our BEP 10 extension handshake payload, or `None` when we send none
-/// (extensions off, a private torrent per BEP 27, or no listen port).
+/// (extensions off, or no listen port). A private torrent's names no extension
+/// (BEP 27); without a listen port it still says BEP 21's `upload_only`, which
+/// names no port and so needs none.
 fn our_ext_handshake(
     torrent: &TorrentState,
     lt_ext: bool,
     listen_port: u16,
     is_seeding: bool,
 ) -> Option<Vec<u8>> {
-    if !(lt_ext && torrent.meta.allows_peer_discovery() && listen_port != 0) {
+    if !lt_ext {
+        return None;
+    }
+    // BEP 21: a seed-only torrent that is not yet complete tells the swarm
+    // it will not fetch the rest.
+    let upload_only = torrent.is_seed_only() && !is_seeding;
+    if !torrent.meta.allows_peer_discovery() {
+        return match listen_port {
+            0 => upload_only.then(extension::build_upload_only_handshake),
+            port => Some(extension::build_private_handshake(port, upload_only)),
+        };
+    }
+    if listen_port == 0 {
         return None;
     }
     // Advertise the info dict size so peers know they can fetch it from us.
@@ -227,10 +315,6 @@ fn our_ext_handshake(
     } else {
         None
     };
-    // BEP 21: a seed-only torrent that is not yet complete tells the swarm
-    // it will not fetch the rest. Public torrents only: private ones return
-    // above, so they never send a handshake at all.
-    let upload_only = torrent.is_seed_only() && !is_seeding;
     Some(extension::build_extension_handshake_with(
         listen_port,
         meta_size,
@@ -351,6 +435,13 @@ fn write_window(len: u32, idle: Duration) -> Duration {
         .min(idle)
 }
 
+/// Longest any write of a session may wait on a peer that takes nothing at
+/// all, blocks aside (`write_window` is shorter). The loop sees a removal, a
+/// pause, an eviction or the idle deadline only between two writes, so a write
+/// without an end is a session without one. Four times what a whole block is
+/// given at least: a peer slow enough to meet this has met that before.
+const WRITE_STALL: Duration = Duration::from_secs(120);
+
 /// Time a session may spend writing blocks before its service rate is judged.
 const METER_WINDOW: Duration = Duration::from_secs(60);
 /// Least average rate, bytes per second of time spent writing, a session must
@@ -415,6 +506,21 @@ async fn serve_block(
     // at no less than `MIN_SERVE_RATE` (floor `MIN_WRITE_WINDOW`, cap the idle
     // timeout), so a trickling reader loses its slot as a silent one does.
     let write_deadline = write_window(length, peer_idle_timeout(torrent));
+    // Before either path below: a piece never checked since it was added, or
+    // since its file changed, is checked before its first byte goes out.
+    if !crate::torrent::proof::may_send(torrent, index).await {
+        if fast_ext {
+            framed
+                .send(Message::Reject {
+                    index,
+                    begin,
+                    length,
+                })
+                .await
+                .ok();
+        }
+        return true;
+    }
     let in_order = walk.step(index, begin, length);
     // Zero-copy sendfile fast-path: plaintext TCP peer whose
     // block lives in a single file. Splices from the page cache
@@ -588,6 +694,8 @@ pub async fn run_noting_seed(
     remote_seed: Option<Arc<AtomicBool>>,
 ) {
     let listen_port = framed.get_ref().advertised_port(listen_port);
+    let write_stall = WRITE_STALL.min(peer_idle_timeout(&torrent));
+    framed.get_mut().set_write_stall(write_stall);
     let client = choking::client_from_peer_id(&remote_peer_id);
     tracing::debug!("[peer-debug] {} SESSION-START remote_peer_id={:02x?} client={:?} encrypted={} fast_ext={} lt_ext={}", addr, remote_peer_id, client, is_encrypted, fast_ext, lt_ext);
     // Cut off on this torrent for sending pieces that failed their hash.
@@ -622,6 +730,8 @@ pub async fn run_noting_seed(
     // What we are about to say we hold must be backed by the files.
     torrent.verify_files_once().await;
 
+    let mut told_lost = ToldLost::now(&torrent);
+    let mut look_for_lost = false;
     let is_seeding = torrent.status.load(Ordering::Relaxed) == TorrentStatus::Seeding as u8;
     let num_pieces = torrent.meta.num_pieces();
 
@@ -646,7 +756,8 @@ pub async fn run_noting_seed(
         return;
     }
 
-    // BEP 10 extension handshake (skip on private trackers — BEP 27).
+    // BEP 10 extension handshake. On a private torrent nothing is kept of what
+    // the peer offers, so no extended message ever goes out after it (BEP 27).
     let mut peer_ext =
         if let Some(payload) = our_ext_handshake(&torrent, lt_ext, listen_port, is_seeding) {
             let payload = Bytes::from(payload);
@@ -654,7 +765,7 @@ pub async fn run_noting_seed(
                 .send(Message::Extended { ext_id: 0, payload })
                 .await
                 .ok();
-            Some(PeerExt::new())
+            torrent.meta.allows_peer_discovery().then(PeerExt::new)
         } else {
             None
         };
@@ -783,6 +894,34 @@ pub async fn run_noting_seed(
             }
         }
 
+        // BEP 54: tell a peer that speaks it which of our pieces are gone, and
+        // which came back. Looked at when woken for it, not on every turn: a
+        // look takes the torrent's picker lock.
+        if look_for_lost {
+            if let Some(ext_id) = peer_ext.as_ref().and_then(|e| e.lt_donthave_id) {
+                look_for_lost = false;
+                let (lost, back) = told_lost.news(&torrent);
+                let mut broken = false;
+                for piece in &lost {
+                    let payload = Bytes::from(extension::build_dont_have(*piece));
+                    broken |= framed
+                        .feed(Message::Extended { ext_id, payload })
+                        .await
+                        .is_err();
+                }
+                for piece in &back {
+                    broken |= framed.feed(Message::Have { piece: *piece }).await.is_err();
+                }
+                if !(lost.is_empty() && back.is_empty()) {
+                    broken |= framed.flush().await.is_err();
+                }
+                if broken {
+                    tracing::debug!("[peer-debug] {} BREAK send-donthave failed", addr);
+                    break;
+                }
+            }
+        }
+
         // BEP 11: tell the peer who else is in the swarm, once a minute at
         // most. Asked on every turn but answered by an `Option` and a clock
         // read until the minute is up; no timer of its own, so an idle seeding
@@ -804,6 +943,8 @@ pub async fn run_noting_seed(
                 }
             }
         }
+
+        give_back_if_empty(&mut ul_queue);
 
         // Deferred uploads whose slot has come.
         if !ul_queue.is_empty() && ul_wait.is_none_or(|t| tokio::time::Instant::now() >= t) {
@@ -934,11 +1075,24 @@ pub async fn run_noting_seed(
             }
         }
 
+        // A slot that came while this turn was under way (a short wait, a busy
+        // machine): the top of the loop serves it now. Left to the timer below,
+        // which arms for the future only, nothing would wake this session but
+        // the peer's next message, and a peer that waits for its blocks sends
+        // none. Each condition is the one the top of the loop acts on, so a
+        // turn taken here always spends or moves the wait.
+        let now = tokio::time::Instant::now();
+        let came = |t: &Option<tokio::time::Instant>| t.is_some_and(|t| t <= now);
+        if (!ul_queue.is_empty() && came(&ul_wait))
+            || (dl.is_downloading() && !dl.peer_choking && came(&dl_wait))
+        {
+            continue;
+        }
+
         // One timer for both caps, armed only while one of them makes us wait,
         // and moved only when the instant changes: resetting a Sleep is a
         // timer-wheel operation (see DEADLINE_GRANULARITY). A wait already in
         // the past is not re-armed -- it would fire at once, every turn.
-        let now = tokio::time::Instant::now();
         let next = [if ul_queue.is_empty() { None } else { ul_wait }, dl_wait]
             .into_iter()
             .flatten()
@@ -994,6 +1148,7 @@ pub async fn run_noting_seed(
             // than polled: an idle seeding session registers no timer, and a
             // hole left unmentioned for a minute has closed long before.
             _ = stats.punch_wake.notified() => {
+                look_for_lost = true;
                 let waiting: Vec<std::net::SocketAddr> = match stats.punch_outbox.lock() {
                     Ok(mut q) => std::mem::take(&mut *q),
                     Err(_) => Vec::new(),
@@ -1189,12 +1344,35 @@ pub async fn run_noting_seed(
                                         torrent.policy(),
                                     ) {
                                         record_ext_handshake(&stats, &parsed);
+                                        if let Some(reqq) = parsed.reqq {
+                                            dl.on_reqq(reqq);
+                                        }
                                         if let Some(ext) = peer_ext.as_mut() {
                                             ext.ut_pex_id = parsed.ut_pex_id;
                                             ext.ut_metadata_id = parsed.ut_metadata_id;
                                             ext.ut_holepunch_id = parsed.ut_holepunch_id;
+                                            ext.lt_donthave_id = parsed.lt_donthave_id;
+                                            // A piece may have gone before the
+                                            // peer said it speaks this.
+                                            look_for_lost = true;
                                             ext.metadata_size = parsed.metadata_size;
                                         }
+                                    }
+                                } else if ext_id == extension::OUR_LT_DONTHAVE_ID
+                                    && peer_ext.is_some()
+                                {
+                                    // BEP 54. Only where we offered it, which a
+                                    // private torrent never does.
+                                    let gone = extension::parse_dont_have(&payload)
+                                        .is_some_and(|piece| dl.on_dont_have(piece));
+                                    if gone {
+                                        stats
+                                            .num_pieces_have
+                                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                                                n.checked_sub(1)
+                                            })
+                                            .ok();
+                                        stats.is_seed.store(false, Ordering::Relaxed);
                                     }
                                 } else if ext_id == extension::OUR_UT_METADATA_ID {
                                     // BEP 9 request from a peer resolving a
@@ -1351,7 +1529,9 @@ pub async fn run_noting_seed(
             } => {
                 match piece {
                     Some(Ok(piece)) => {
-                        framed.send(Message::Have { piece }).await.ok();
+                        if !told_lost.overtaken(&torrent, piece) {
+                            framed.send(Message::Have { piece }).await.ok();
+                        }
                         // Endgame: the piece may be asked of this peer too.
                         // It is in; withdraw what is still on the wire for it.
                         let cancels = dl.on_piece_complete(piece);
@@ -1410,6 +1590,8 @@ pub async fn run_noting_seed(
         ul_total
     );
     dl.on_disconnect();
+    dl_gate.close(&torrent.rate_chain(Dir::Down));
+    ul_gate.close(&torrent.rate_chain(Dir::Up));
     // guard drops here -> peers.remove + peers_connected/interested decrement
     drop(guard);
 }
@@ -1571,13 +1753,113 @@ mod metadata_serve_tests {
         public.seed_only.store(false, Ordering::Relaxed);
         let p = our_ext_handshake(&public, true, 6881, false).unwrap();
         assert!(!has_upload_only(&p), "not seed-only: not advertised");
+    }
 
+    /// ⭐ A private torrent says it is a partial seed only while it is one, with
+    /// a listen port or without, and offers no extension with it.
+    #[test]
+    fn bep21_a_private_torrent_says_upload_only_while_it_is_a_partial_seed() {
         let (private, _) = served("q.bin", true);
-        private.seed_only.store(true, Ordering::Relaxed);
+        let said = |port, seeding| our_ext_handshake(&private, true, port, seeding);
         assert!(
-            our_ext_handshake(&private, true, 6881, false).is_none(),
-            "private torrents send no extension handshake"
+            !has_upload_only(&said(6881, false).unwrap()),
+            "it downloads"
         );
+        assert!(said(0, false).is_none(), "no port and nothing to say");
+
+        private.seed_only.store(true, Ordering::Relaxed);
+        assert!(has_upload_only(&said(6881, false).unwrap()));
+        assert_eq!(
+            said(0, false).as_deref(),
+            Some(&b"d1:mde11:upload_onlyi1ee"[..]),
+            "it names no port, so it needs none"
+        );
+        assert!(!has_upload_only(&said(6881, true).unwrap()), "complete");
+        assert!(said(0, true).is_none(), "complete, no port");
+        assert!(
+            our_ext_handshake(&private, false, 6881, false).is_none(),
+            "the peer does not speak BEP 10"
+        );
+    }
+
+    /// ⭐ A private torrent tells its peers how much they may ask, and nothing
+    /// that finds peers or hands out the torrent: every key it sends is here.
+    #[test]
+    fn a_private_torrents_handshake_names_no_extension() {
+        let (private, _) = served("said.bin", true);
+        let p = our_ext_handshake(&private, true, 6881, true).expect("a handshake is sent");
+        let agent = crate::config::user_agent();
+        assert_eq!(
+            String::from_utf8(p).unwrap(),
+            format!("d1:mde1:pi6881e4:reqqi2000e1:v{}:{agent}e", agent.len())
+        );
+        assert!(our_ext_handshake(&private, false, 6881, true).is_none());
+        assert!(our_ext_handshake(&private, true, 0, true).is_none());
+    }
+
+    /// Whatever a peer offers or asks on a private torrent, our handshake is
+    /// the only extended message it ever gets.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_private_session_sends_its_handshake_and_no_other_extended_message() {
+        let (private, _) = served("quiet.bin", true);
+        private
+            .status
+            .store(TorrentStatus::Downloading as u8, Ordering::Relaxed);
+        let framed = |s| {
+            Framed::new(
+                CryptoStream::plain(crate::peer::PeerTransport::Tcp(s)),
+                BtCodec::new(),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let session = tokio::spawn(async move {
+            let (s, addr) = listener.accept().await.unwrap();
+            let disk = Arc::new(DiskManager::new(4));
+            run(
+                framed(s),
+                addr,
+                private,
+                disk,
+                [7u8; 20],
+                [9u8; 20],
+                false,
+                true,
+                true,
+                None,
+                6881,
+                false,
+            )
+            .await;
+        });
+        let mut c = framed(tokio::net::TcpStream::connect(at).await.unwrap());
+        for (ext_id, payload) in [
+            (
+                0,
+                &b"d1:md12:ut_holepunchi4e11:ut_metadatai3e6:ut_pexi1eee"[..],
+            ),
+            (
+                extension::OUR_UT_METADATA_ID,
+                &b"d8:msg_typei0e5:piecei0ee"[..],
+            ),
+        ] {
+            c.send(Message::Extended {
+                ext_id,
+                payload: Bytes::from_static(payload),
+            })
+            .await
+            .unwrap();
+        }
+        let mut ids = Vec::new();
+        let end = tokio::time::Instant::now() + Duration::from_secs(2);
+        while let Ok(m) = tokio::time::timeout_at(end, c.next()).await {
+            if let Message::Extended { ext_id, .. } = m.expect("the session ended").unwrap() {
+                ids.push(ext_id);
+            }
+        }
+        assert_eq!(ids, [0], "our handshake, once, and nothing else");
+        drop(c);
+        let _ = tokio::time::timeout(Duration::from_secs(5), session).await;
     }
 
     #[test]
@@ -1859,5 +2141,685 @@ mod outgoing_pex_tests {
             told("192.168.50.2:5000", crowd()),
             ["1.1.1.1:6881", "192.168.50.7:7777", "8.8.8.8:25"]
         );
+    }
+}
+
+#[cfg(test)]
+mod checked_before_upload_tests {
+    use super::*;
+    use crate::torrent::TorrentManager;
+    use futures::{SinkExt, StreamExt};
+    use sha1::{Digest, Sha1};
+
+    const PIECE: usize = 32 * 1024;
+
+    fn plain(s: tokio::net::TcpStream) -> Framed<CryptoStream, BtCodec> {
+        Framed::new(
+            CryptoStream::plain(crate::peer::PeerTransport::Tcp(s)),
+            BtCodec::new(),
+        )
+    }
+
+    /// The bytes of a `.torrent` naming one file, `p.bin`, holding `content`.
+    fn torrent_of(content: &[u8]) -> Vec<u8> {
+        let hashes: Vec<u8> = content
+            .chunks(PIECE)
+            .flat_map(|c| Sha1::digest(c).to_vec())
+            .collect();
+        let mut bytes = format!(
+            "d4:infod6:lengthi{}e4:name5:p.bin12:piece lengthi{PIECE}e6:pieces{}:",
+            content.len(),
+            hashes.len()
+        )
+        .into_bytes();
+        bytes.extend_from_slice(&hashes);
+        bytes.extend_from_slice(b"ee");
+        bytes
+    }
+
+    /// Torrents of one manager, all saved in the same folder.
+    struct Shelf {
+        root: std::path::PathBuf,
+        disk: Arc<DiskManager>,
+        mgr: Arc<TorrentManager>,
+        blobs: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+        /// Serve as to an encrypted peer: never by sendfile, so through the
+        /// read cache.
+        buffered: bool,
+    }
+
+    impl Shelf {
+        fn new(tag: &str) -> Shelf {
+            let root =
+                std::env::temp_dir().join(format!("typhon-upcheck-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("data")).unwrap();
+            let disk = Arc::new(DiskManager::new(16));
+            let mgr = Arc::new(TorrentManager::new(
+                root.join("data").to_string_lossy().into_owned(),
+                root.join("resume").to_string_lossy().into_owned(),
+                disk.clone(),
+            ));
+            let blobs: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>> =
+                Default::default();
+            let from = blobs.clone();
+            mgr.set_blob_source(Arc::new(move |ih: &str| {
+                from.lock().unwrap().get(&ih.to_lowercase()).cloned()
+            }));
+            Shelf {
+                root,
+                disk,
+                mgr,
+                blobs,
+                buffered: false,
+            }
+        }
+
+        fn file(&self) -> std::path::PathBuf {
+            self.root.join("data").join("p.bin")
+        }
+
+        /// Add the torrent of `content` without a check, seeding.
+        fn trust(&self, content: &[u8]) -> Arc<TorrentState> {
+            let bytes = torrent_of(content);
+            let hex: String = Sha1::digest(&bytes[7..bytes.len() - 1])
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            self.blobs.lock().unwrap().insert(hex, bytes.clone());
+            let data = self.root.join("data");
+            let (ih, _) = self
+                .mgr
+                .add_torrent_bytes(&bytes, data.to_str().unwrap(), false, true)
+                .unwrap();
+            let t = self.mgr.get(&ih).unwrap();
+            t.status
+                .store(TorrentStatus::Seeding as u8, Ordering::Relaxed);
+            t
+        }
+
+        /// Ask a real session, over a real socket, for the first block of each
+        /// of `pieces` of `t`. True for a piece that came, with the bytes of
+        /// `content`; false for one refused.
+        async fn ask(&self, t: &Arc<TorrentState>, content: &[u8], pieces: &[u32]) -> Vec<bool> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = listener.local_addr().unwrap();
+            let served = t.clone();
+            let disk = self.disk.clone();
+            let buffered = self.buffered;
+            let server = tokio::spawn(async move {
+                let (s, addr) = listener.accept().await.unwrap();
+                run(
+                    plain(s),
+                    addr,
+                    served,
+                    disk,
+                    [7u8; 20],
+                    [9u8; 20],
+                    buffered,
+                    true,
+                    false,
+                    None,
+                    0,
+                    false,
+                )
+                .await;
+            });
+            let mut c = plain(tokio::net::TcpStream::connect(at).await.unwrap());
+            c.send(Message::Interested).await.unwrap();
+            let mut out = Vec::new();
+            for index in pieces {
+                c.send(Message::Request {
+                    index: *index,
+                    begin: 0,
+                    length: 16384,
+                })
+                .await
+                .unwrap();
+                let came = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        match c.next().await.expect("the session ended").unwrap() {
+                            Message::Piece { index: i, data, .. } if i == *index => {
+                                let from = i as usize * PIECE;
+                                assert!(
+                                    data[..] == content[from..from + 16384],
+                                    "piece {i} was sent with bytes that are not the torrent's"
+                                );
+                                return true;
+                            }
+                            Message::Reject { index: i, .. } if i == *index => return false,
+                            _ => {}
+                        }
+                    }
+                })
+                .await
+                .expect("no answer to a request");
+                out.push(came);
+            }
+            drop(c);
+            let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+            out
+        }
+    }
+
+    impl Drop for Shelf {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// ⭐ A block held back by an upload cap goes out when its slot comes,
+    /// however short the wait. A slot that came before the timer was armed
+    /// used to be forgotten, and the session slept with the peer's requests in
+    /// hand until that peer said something.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_capped_session_never_sleeps_over_requests_it_holds() {
+        const ROUND: u32 = 400;
+        let shelf = Shelf::new("capped");
+        let bytes = content();
+        std::fs::write(shelf.file(), &bytes).unwrap();
+        let t = shelf.trust(&bytes);
+        // A block every quarter of a millisecond.
+        t.set_rate_limits(Some(4 << 20), None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let disk = shelf.disk.clone();
+        let server = tokio::spawn(async move {
+            let (s, addr) = listener.accept().await.unwrap();
+            run(
+                plain(s),
+                addr,
+                t,
+                disk,
+                [7u8; 20],
+                [9u8; 20],
+                false,
+                true,
+                false,
+                None,
+                0,
+                false,
+            )
+            .await;
+        });
+        let mut c = plain(tokio::net::TcpStream::connect(at).await.unwrap());
+        c.send(Message::Interested).await.unwrap();
+        for round in 0..20 {
+            for i in 0..ROUND {
+                c.feed(Message::Request {
+                    index: i % 3,
+                    begin: i * 8,
+                    length: 1024,
+                })
+                .await
+                .unwrap();
+            }
+            c.flush().await.unwrap();
+            let mut served = 0;
+            while served < ROUND {
+                match tokio::time::timeout(Duration::from_secs(5), c.next()).await {
+                    Ok(Some(Ok(Message::Piece { .. }))) => served += 1,
+                    Ok(Some(Ok(Message::Reject { .. }))) => panic!("a request was refused"),
+                    Ok(Some(Ok(_))) => {}
+                    Ok(end) => panic!("the session ended: {end:?}"),
+                    Err(_) => panic!("round {round}: silent after {served} blocks of {ROUND}"),
+                }
+            }
+        }
+        drop(c);
+        let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+    }
+
+    /// Under an upload cap, send as many requests as the session's own
+    /// handshake says it takes, all at once. `(announced, served, refused)`.
+    /// `beyond`: how many more than it says. `cap` in bytes/s.
+    async fn ask_all_it_takes(tag: &str, fast_ext: bool, beyond: u32, cap: u64) -> (u32, u32, u32) {
+        let shelf = Shelf::new(tag);
+        let bytes = content();
+        std::fs::write(shelf.file(), &bytes).unwrap();
+        let t = shelf.trust(&bytes);
+        t.set_rate_limits(Some(cap), None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let disk = shelf.disk.clone();
+        let server = tokio::spawn(async move {
+            let (s, addr) = listener.accept().await.unwrap();
+            run(
+                plain(s),
+                addr,
+                t,
+                disk,
+                [7u8; 20],
+                [9u8; 20],
+                false,
+                fast_ext,
+                true,
+                None,
+                6881,
+                false,
+            )
+            .await;
+        });
+        let mut c = plain(tokio::net::TcpStream::connect(at).await.unwrap());
+        c.send(Message::Interested).await.unwrap();
+        let mut announced = None;
+        while announced.is_none() {
+            let message = tokio::time::timeout(Duration::from_secs(10), c.next())
+                .await
+                .expect("no handshake")
+                .expect("the session ended")
+                .unwrap();
+            if let Message::Extended { ext_id: 0, payload } = message {
+                let hs = crate::peer::extension::parse_extension_handshake_full(
+                    &payload,
+                    &crate::peer::extension::DEFAULT_POLICY,
+                )
+                .unwrap();
+                announced = Some(hs.reqq.expect("we say how many we take"));
+            }
+        }
+        let announced = announced.unwrap();
+        // 1 KiB each, no two alike.
+        for i in 0..announced + beyond {
+            c.feed(Message::Request {
+                index: i % 3,
+                begin: i / 3 * 8,
+                length: 1024,
+            })
+            .await
+            .unwrap();
+        }
+        c.flush().await.unwrap();
+        let (mut served, mut refused) = (0, 0);
+        while served + refused < announced + beyond {
+            match tokio::time::timeout(Duration::from_secs(3), c.next()).await {
+                Ok(Some(Ok(Message::Piece { .. }))) => served += 1,
+                Ok(Some(Ok(Message::Reject { .. }))) => refused += 1,
+                Ok(Some(Ok(_))) => {}
+                // Nothing more comes: without the fast extension a refusal
+                // is a silence.
+                Err(_) => break,
+                Ok(end) => panic!("the session ended after {served} blocks: {end:?}"),
+            }
+        }
+        drop(c);
+        let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+        (announced, served, refused)
+    }
+
+    /// ⭐ A peer far away needs many requests waiting to keep its line full:
+    /// we say 2000, as other clients do, and serve every one of them even
+    /// when a cap makes them wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_request_we_say_we_take_is_served_under_a_cap() {
+        assert_eq!(
+            ask_all_it_takes("reqq-fast", true, 0, 512 * 1024).await,
+            (2000, 2000, 0)
+        );
+    }
+
+    /// The same for a peer we could not even tell.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_request_we_say_we_take_is_served_without_the_fast_extension() {
+        assert_eq!(
+            ask_all_it_takes("reqq-plain", false, 0, 512 * 1024).await,
+            (2000, 2000, 0)
+        );
+    }
+
+    /// The memory of a long queue goes once it is empty, not before.
+    #[test]
+    fn an_emptied_request_queue_gives_its_memory_back() {
+        let mut q: std::collections::VecDeque<_> = (0..MAX_DEFERRED_REQUESTS as u32)
+            .map(|i| (0, i, 1024))
+            .collect();
+        q.truncate(1);
+        give_back_if_empty(&mut q);
+        assert_eq!(q.len(), 1, "a request still waiting is kept");
+        q.clear();
+        give_back_if_empty(&mut q);
+        assert_eq!(q.capacity(), 0);
+    }
+
+    /// Past the number, a request is refused and not kept: the list stays
+    /// bounded whatever a peer sends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_past_what_we_say_we_take_is_refused() {
+        // At 100 bytes/s a burst of 33 blocks leaves at once, then one every
+        // ten seconds: none while the refusals are counted.
+        let (announced, served, refused) = ask_all_it_takes("reqq-past", true, 100, 100).await;
+        assert_eq!((announced, served, refused), (2000, 33, 67));
+    }
+
+    fn content() -> Vec<u8> {
+        (0..3 * PIECE).map(|i| (i % 249) as u8).collect()
+    }
+
+    /// What a torrent added without a check over `on_disk` answers.
+    async fn answers(tag: &str, on_disk: impl Fn(&mut Vec<u8>), pieces: &[u32]) -> Vec<bool> {
+        let shelf = Shelf::new(tag);
+        let mut disk_bytes = content();
+        on_disk(&mut disk_bytes);
+        std::fs::write(shelf.file(), &disk_bytes).unwrap();
+        let t = shelf.trust(&content());
+        shelf.ask(&t, &content(), pieces).await
+    }
+
+    #[tokio::test]
+    async fn a_whole_file_is_served() {
+        let got = answers("good", |_| {}, &[0, 1, 2, 0]).await;
+        assert_eq!(got, [true, true, true, true]);
+    }
+
+    /// The false byte is past the block asked for: the block alone looks
+    /// right, the piece is not.
+    #[tokio::test]
+    async fn a_piece_that_does_not_match_is_refused_and_the_others_served() {
+        let got = answers("bad", |d| d[2 * PIECE - 1] ^= 1, &[0, 1, 2]).await;
+        assert_eq!(got, [true, false, true]);
+    }
+
+    /// Two torrents of the same file name and size, one byte apart, the second
+    /// added without a check over the first one's file. It sends nothing
+    /// false, a recheck then finds what it lacks, and what it fetches is not
+    /// written over the first one's file, which is still served whole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_torrent_of_the_same_file_sends_nothing_false_and_leaves_the_first_whole() {
+        let shelf = Shelf::new("twins");
+        let first = content();
+        let mut second = first.clone();
+        second[2 * PIECE - 1] ^= 1;
+        std::fs::write(shelf.file(), &first).unwrap();
+        shelf
+            .disk
+            .set_claim_probe(Arc::new(|_| ["p.bin".into()].into_iter().collect()));
+        let a = shelf.trust(&first);
+        let b = shelf.trust(&second);
+        assert_ne!(a.info_hash, b.info_hash);
+
+        assert_eq!(
+            shelf.ask(&b, &second, &[0, 1, 2]).await,
+            [true, false, true]
+        );
+
+        shelf.mgr.recheck(&b.info_hash).unwrap();
+        for _ in 0..1000 {
+            if !b.rechecking.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !b.rechecking.load(Ordering::SeqCst),
+            "the check never ended"
+        );
+        {
+            let p = b.picker.get().unwrap().lock().unwrap();
+            assert_eq!(p.num_have(), 2, "the recheck saw the false piece");
+        }
+
+        let piece = second[PIECE..2 * PIECE].to_vec();
+        let why = shelf.disk.write_piece(&b, 1, piece).await.unwrap_err();
+        assert!(why.starts_with("refused to overwrite"), "{why}");
+        assert!(
+            std::fs::read(shelf.file()).unwrap() == first,
+            "the first torrent's file was written to"
+        );
+        assert_eq!(shelf.ask(&a, &first, &[0, 1, 2]).await, [true; 3]);
+        assert_eq!(shelf.ask(&b, &second, &[0, 2]).await, [true; 2]);
+    }
+
+    /// Three pieces of one read-cache slice, the middle one false on disk.
+    /// Reading around the first request brings the false bytes in memory: they
+    /// are not sent, the pieces on both sides are, and once the piece is
+    /// written right the new bytes go out, not the ones read before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_false_piece_read_around_a_request_is_not_sent_before_or_after_its_repair() {
+        let mut shelf = Shelf::new("around");
+        shelf.buffered = true;
+        let good = content();
+        let mut on_disk = good.clone();
+        on_disk[PIECE] ^= 1;
+        std::fs::write(shelf.file(), &on_disk).unwrap();
+        // Written long ago: a file just written is not judged yet.
+        std::fs::File::options()
+            .write(true)
+            .open(shelf.file())
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        let t = shelf.trust(&good);
+
+        assert_eq!(shelf.ask(&t, &good, &[0, 1, 2]).await, [true, false, true]);
+        assert!(!t.picker.get().unwrap().lock().unwrap().has_piece(1));
+        assert_eq!(shelf.ask(&t, &good, &[2, 0]).await, [true, true]);
+
+        let piece = good[PIECE..2 * PIECE].to_vec();
+        assert!(shelf.disk.write_piece(&t, 1, piece).await.unwrap());
+        t.picker.get().unwrap().lock().unwrap().set_have(1);
+        assert_eq!(shelf.ask(&t, &good, &[0, 1, 2]).await, [true; 3]);
+    }
+}
+
+#[cfg(test)]
+mod stalled_write_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpSocket;
+
+    fn seeding() -> Arc<TorrentState> {
+        let bytes = b"d4:infod6:lengthi16384e4:name1:x12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaaee";
+        let meta = crate::torrent::metainfo::parse_torrent_bytes(bytes).unwrap();
+        let t = TorrentState::new(meta, std::path::PathBuf::from("/tmp"), true);
+        t.status
+            .store(TorrentStatus::Seeding as u8, Ordering::Relaxed);
+        t.files_checked.store(2, Ordering::SeqCst);
+        Arc::new(t)
+    }
+
+    /// A session whose peer asks for refused blocks without ever reading the
+    /// answers, until it is blocked on writing one. Returns its task and the
+    /// peer's end, still open.
+    async fn blocked(
+        t: &Arc<TorrentState>,
+    ) -> (tokio::task::JoinHandle<()>, tokio::net::TcpStream) {
+        let l = TcpSocket::new_v4().unwrap();
+        l.set_send_buffer_size(4096).unwrap();
+        l.set_recv_buffer_size(4096).unwrap();
+        l.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let l = l.listen(1).unwrap();
+        let c = TcpSocket::new_v4().unwrap();
+        c.set_recv_buffer_size(4096).unwrap();
+        c.set_send_buffer_size(4096).unwrap();
+        let (c, s) = tokio::join!(c.connect(l.local_addr().unwrap()), l.accept());
+        let (mut c, (s, addr)) = (c.unwrap(), s.unwrap());
+        let framed = Framed::new(
+            CryptoStream::plain(crate::peer::transport::PeerTransport::Tcp(s)),
+            BtCodec::new(),
+        );
+        let task = tokio::spawn(run(
+            framed,
+            addr,
+            t.clone(),
+            Arc::new(DiskManager::new(4)),
+            [7u8; 20],
+            [9u8; 20],
+            false,
+            true,
+            false,
+            None,
+            0,
+            false,
+        ));
+        // Request { 0, 0, 0 }: an empty block, always refused.
+        let mut ask = [0u8; 17];
+        (ask[3], ask[4]) = (13, 6);
+        // What went out of the current one: a write given up on is resumed.
+        let (mut quiet, mut out) = (0, 0);
+        while quiet < 5 {
+            match tokio::time::timeout(Duration::from_secs(1), c.write(&ask[out..])).await {
+                Ok(n) => {
+                    out = (out + n.unwrap()) % ask.len();
+                    quiet = 0;
+                }
+                Err(_) => {
+                    quiet += 1;
+                    // The kernel runs on real time, the test does not.
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+        assert!(!task.is_finished());
+        (task, c)
+    }
+
+    /// ⭐ A peer that stops reading cannot keep its session: blocked on any
+    /// answer, it still ends when the torrent is removed or paused, when it is
+    /// evicted, and when nothing happens at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_blocked_on_a_write_still_ends() {
+        type Act = fn(&Arc<TorrentState>);
+        let cases: [(&str, Act); 4] = [
+            ("removed", |t| t.is_removed.store(true, Ordering::Relaxed)),
+            ("paused", |t| t.is_paused.store(true, Ordering::Relaxed)),
+            ("evicted", |t| {
+                t.peers.for_each(|p| assert!(p.evict(t)));
+            }),
+            ("left alone", |_| {}),
+        ];
+        let mut kept = Vec::new();
+        for (name, act) in cases {
+            let t = seeding();
+            let (task, _open) = blocked(&t).await;
+            act(&t);
+            let end = tokio::time::timeout(Duration::from_secs(900), task).await;
+            if end.is_err() || !t.peers.is_empty() {
+                kept.push(name);
+            }
+        }
+        assert!(
+            kept.is_empty(),
+            "sessions still there after 15 min: {kept:?}"
+        );
+    }
+}
+
+/// How many blocks a real session asks of a peer that is far away.
+#[cfg(test)]
+mod far_peer_tests {
+    use super::*;
+    use crate::torrent::meta::TorrentMeta;
+
+    const BLOCK: u32 = 16384;
+
+    /// A session downloading from a peer that holds everything, says it keeps
+    /// `reqq` requests, and answers what it was asked 50 ms later. The most
+    /// requests it had waiting at once, over a second and a half.
+    async fn most_waiting(reqq: Option<u32>) -> usize {
+        // Pieces of 64 MiB: none completes here, so no hash is asked for.
+        let meta = TorrentMeta {
+            info_hash: [7u8; 20],
+            name: "far".into(),
+            num_pieces: 2,
+            piece_length: 64 << 20,
+            total_size: 128 << 20,
+            files: Vec::new(),
+            trackers: Vec::new(),
+            url_list: Vec::new(),
+            private: true,
+            multi_file: false,
+            info_dict_len: 0,
+            v2: false,
+            renames: Default::default(),
+        };
+        let t = Arc::new(TorrentState::new(meta, std::env::temp_dir(), false));
+        t.status
+            .store(TorrentStatus::Downloading as u8, Ordering::Relaxed);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let framed = |s| {
+            Framed::new(
+                CryptoStream::plain(crate::peer::PeerTransport::Tcp(s)),
+                BtCodec::new(),
+            )
+        };
+        let session = tokio::spawn(async move {
+            let (s, addr) = listener.accept().await.unwrap();
+            let disk = Arc::new(DiskManager::new(4));
+            run(
+                framed(s),
+                addr,
+                t,
+                disk,
+                [7u8; 20],
+                [9u8; 20],
+                false,
+                true,
+                true,
+                None,
+                0,
+                false,
+            )
+            .await;
+        });
+        let mut c = framed(tokio::net::TcpStream::connect(at).await.unwrap());
+        c.send(Message::Bitfield {
+            data: vec![0b1100_0000].into(),
+        })
+        .await
+        .unwrap();
+        if let Some(n) = reqq {
+            c.send(Message::Extended {
+                ext_id: 0,
+                payload: format!("d1:mde4:reqqi{n}ee").into_bytes().into(),
+            })
+            .await
+            .unwrap();
+        }
+        c.send(Message::Unchoke).await.unwrap();
+        let end = tokio::time::Instant::now() + Duration::from_millis(1500);
+        let mut most = 0;
+        while tokio::time::Instant::now() < end {
+            let mut asked = Vec::new();
+            let answer_at = tokio::time::Instant::now() + Duration::from_millis(50);
+            while let Ok(m) = tokio::time::timeout_at(answer_at, c.next()).await {
+                if let Message::Request {
+                    index,
+                    begin,
+                    length,
+                } = m.expect("the session ended").unwrap()
+                {
+                    assert_eq!(length, BLOCK);
+                    asked.push((index, begin));
+                }
+            }
+            most = most.max(asked.len());
+            for (index, begin) in asked {
+                c.feed(Message::Piece {
+                    index,
+                    begin,
+                    data: vec![0u8; BLOCK as usize].into(),
+                })
+                .await
+                .unwrap();
+            }
+            c.flush().await.unwrap();
+        }
+        drop(c);
+        let _ = tokio::time::timeout(Duration::from_secs(5), session).await;
+        most
+    }
+
+    /// ⭐ 32 requests at a time held a peer 50 ms away to 10 MB/s, whatever its
+    /// line. One that keeps up is asked for as many as it says it takes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_far_peer_that_keeps_up_is_asked_for_all_it_takes() {
+        assert_eq!(most_waiting(Some(120)).await, 120);
+    }
+
+    /// A peer that says nothing may drop what it did not expect.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_that_does_not_say_is_asked_as_before() {
+        assert_eq!(most_waiting(None).await, 32);
     }
 }

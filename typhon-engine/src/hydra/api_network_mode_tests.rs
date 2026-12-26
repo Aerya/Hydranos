@@ -761,3 +761,27 @@ async fn an_explicit_empty_trusted_proxies_survives_a_save_that_omits_it() {
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(s.cfg().hoard.trusted_proxies, Some(vec![]));
 }
+
+/// Saving the tab confirms the network mode; a body that cannot be read saves
+/// nothing and confirms nothing.
+#[tokio::test]
+async fn an_unreadable_body_does_not_confirm_the_network_mode() {
+    let s = state_from("netconfirm-badbody", MARKED_FILE);
+    let before = std::fs::read_to_string(&s.config_path).unwrap();
+    for body in ["", "{\"mode\":", "null", "[]", "\"direct\""] {
+        let r = post_network_mode(
+            State(s.state.clone()),
+            RawQuery(None),
+            keyed(KEY),
+            body.to_string(),
+        )
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(&s.config_path).unwrap(),
+            before,
+            "{body:?} was written"
+        );
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{body:?}");
+    }
+    assert!(s.cfg().network.mode_unconfirmed);
+}

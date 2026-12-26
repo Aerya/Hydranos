@@ -35,7 +35,7 @@ use crate::config::Config;
 /// It must stay in lockstep with internal/version/version.go for as long as the
 /// two binaries coexist: /api/update-check publishes it, and the release
 /// pipeline compares it against the changelog.
-pub const HYDRANOS_VERSION: &str = "4.13.0";
+pub const HYDRANOS_VERSION: &str = "4.15.0";
 
 type UpdateCheckCache = Option<(std::time::Instant, String, String)>;
 
@@ -760,15 +760,9 @@ async fn post_node(
             .into_response();
     }
 
-    let kept = state
-        .store
-        .lock()
-        .unwrap()
-        .node(&name)
-        .ok()
-        .flatten()
-        .map(|n| n.fingerprint)
-        .unwrap_or_default();
+    let known = state.store.lock().unwrap().node(&name).ok().flatten();
+    let is_new = known.is_none();
+    let kept = known.map(|n| n.fingerprint).unwrap_or_default();
     let fingerprint =
         match node_pin_decision(&url, v.get("fingerprint").and_then(|x| x.as_str()), &kept) {
             Ok(f) => f,
@@ -780,6 +774,13 @@ async fn post_node(
                     .into_response()
             }
         };
+    // A new name only: a node already declared is given its new certificate
+    // through here, shared address or not.
+    if is_new {
+        if let Some(owner) = address_taken(&state, &url, &fingerprint) {
+            return address_taken_refusal(&owner);
+        }
+    }
     let pin = (!fingerprint.is_empty()).then_some(fingerprint.as_str());
     let health = crate::nodes::probe_pinned(&url, &api_key, pin).await;
     if !health.online {
@@ -868,7 +869,17 @@ fn node_pin_decision(url: &str, given: Option<&str>, kept: &str) -> Result<Strin
 }
 
 /// The host part of a URL, however it was written.
+///
+/// Read by the parser of the HTTP client, so that the host judged is the one
+/// called: credentials before it, or a missing slash, are not part of it. Only
+/// what that parser takes for no URL with a host (`nas:8199`) is cut by hand.
 fn url_host(url: &str) -> String {
+    if let Some(host) = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+    {
+        return host.trim_matches(|c| c == '[' || c == ']').to_string();
+    }
     let authority = url
         .split("//")
         .nth(1)
@@ -996,6 +1007,35 @@ async fn post_node_enrol(
     .into_response()
 }
 
+/// The declared node that already answers at the host and port of `url` with
+/// another certificate than `fingerprint` (or with one, when it is empty).
+///
+/// A certificate is pinned to an address, so a second node there is a second
+/// say on which one the first is called with. Nodes behind one proxy share its
+/// address and its certificate, and are not concerned. Two registrations at
+/// once are settled by the store: the node declared first keeps its pin.
+fn address_taken(state: &AppState, url: &str, fingerprint: &str) -> Option<String> {
+    let origin = crate::nodes::origin_of(url)?;
+    let nodes = state.store.lock().unwrap().nodes().unwrap_or_default();
+    nodes
+        .into_iter()
+        .find(|n| {
+            n.fingerprint != fingerprint
+                && crate::nodes::origin_of(&n.url).as_deref() == Some(origin.as_str())
+        })
+        .map(|n| n.name)
+}
+
+fn address_taken_refusal(owner: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({"error": format!(
+            "the node {owner} is already declared at this address with another certificate: remove it, or give it the new fingerprint, then run this again"
+        )})),
+    )
+        .into_response()
+}
+
 /// A node registering itself, at the end of its own install.
 ///
 /// Authenticated by the enrolment token ALONE, which is deliberate: the new
@@ -1115,6 +1155,9 @@ async fn post_node_register(
             Json(serde_json::json!({"error": format!("a node named {name} already exists; the token is still valid, try --name")})),
         )
             .into_response();
+    }
+    if let Some(owner) = address_taken(&state, &url, &fingerprint) {
+        return address_taken_refusal(&owner);
     }
 
     let spent = {
@@ -1412,16 +1455,47 @@ pub fn spawn_handoff_watcher(state: AppState) {
 /// ends the job as failed with the local copy kept. A duplicate to clean up is
 /// recoverable, a deletion is not -- and the deletion happens only after the
 /// row was settled from `waiting`, so a cancel that landed meanwhile wins.
+///
+/// Each node's moves are looked at one after the other, the nodes side by
+/// side: one that is slow to answer holds up its own moves only.
 pub(crate) async fn handoff_watch_once(state: &AppState) -> usize {
     let jobs = state.store.lock().unwrap().waiting_jobs("handoff");
-    let mut dropped = 0;
+    let mut by_node: std::collections::BTreeMap<String, Vec<HandoffJob>> = Default::default();
     for job in jobs {
         let p: serde_json::Value = serde_json::from_str(&job.params).unwrap_or_default();
-        let node_name = p
+        let node = p
             .get("node")
             .and_then(|x| x.as_str())
             .unwrap_or_default()
             .to_string();
+        by_node.entry(node).or_default().push((job, p));
+    }
+    let passes = by_node
+        .into_iter()
+        .map(|(node, jobs)| handoff_watch_node(state, node, jobs));
+    futures::future::join_all(passes).await.into_iter().sum()
+}
+
+/// A waiting handoff and its params, parsed.
+type HandoffJob = (crate::store::Job, serde_json::Value);
+
+/// How long one pass goes on asking one node, before its other moves are left
+/// to the next pass.
+const HANDOFF_NODE_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `handoff_watch_once` for the moves to one node.
+async fn handoff_watch_node(
+    state: &AppState,
+    node_name: String,
+    mut jobs: Vec<HandoffJob>,
+) -> usize {
+    let started = std::time::Instant::now();
+    // Not always the same ones first: those a pass has no time for come up on
+    // a later one.
+    let first = rand::Rng::gen_range(&mut rand::thread_rng(), 0..jobs.len().max(1));
+    jobs.rotate_left(first);
+    let mut dropped = 0;
+    for (job, p) in jobs {
         let engine = p
             .get("engine")
             .and_then(|x| x.as_str())
@@ -1442,14 +1516,45 @@ pub(crate) async fn handoff_watch_once(state: &AppState) -> usize {
             );
             continue;
         };
+        if started.elapsed() > HANDOFF_NODE_BUDGET {
+            fail_if_past_deadline(state, &job, &node_name, deadline);
+            continue;
+        }
+        // Its files are on their way to another folder: no engine may hold it to
+        // check the node's proof against, and the store refuses to let go of
+        // it. Asked again once that has ended.
+        if local_move_pending(&state.store.lock().unwrap(), &job.info_hash) {
+            fail_if_past_deadline(state, &job, &node_name, deadline);
+            continue;
+        }
         match crate::nodes::remote_progress(&node.url, &node.api_key, &job.info_hash, &engine).await
         {
             Ok(Some(progress)) if progress >= 1.0 => {
                 // A report of 100 % is the node's word. The local copy goes
                 // only once the node has PROVEN it reads the same bytes.
-                match prove_remote_copy(state, &node, &job.info_hash).await {
+                // Pieces it could not prove on an earlier pass come first: a
+                // fresh sample alone would miss them sooner or later, and the
+                // only good copy would go.
+                let owed: Vec<u32> = p
+                    .get("unproven")
+                    .and_then(|x| x.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|i| i.as_u64().and_then(|i| u32::try_from(i).ok()))
+                    .collect();
+                let mut proof = HandoffProof::Proven;
+                if !owed.is_empty() {
+                    proof = prove_remote_pieces(state, &node, &job.info_hash, &owed).await;
+                }
+                if matches!(proof, HandoffProof::Proven) {
+                    proof = prove_remote_copy(state, &node, &job.info_hash).await;
+                }
+                match proof {
                     HandoffProof::Proven => {}
-                    HandoffProof::Retry(why) => {
+                    HandoffProof::Retry(why, unproven) => {
+                        if unproven != owed {
+                            remember_unproven(state, &job.id, &unproven);
+                        }
                         tracing::warn!(hash = %job.info_hash, node = %node_name, why = %why, "handoff: the node reports a full copy but has not proven it; the local copy is kept, asked again next pass");
                         let _ = state
                             .store
@@ -1471,11 +1576,12 @@ pub(crate) async fn handoff_watch_once(state: &AppState) -> usize {
                         continue;
                     }
                 }
-                let settled = state
-                    .store
-                    .lock()
-                    .unwrap()
-                    .settle_waiting_job(&job.id, "done", "");
+                let settled = {
+                    let store = state.store.lock().unwrap();
+                    // One queued while the node was answering.
+                    !local_move_pending(&store, &job.info_hash)
+                        && store.settle_waiting_job(&job.id, "done", "")
+                };
                 if settled {
                     tracing::info!(hash = %job.info_hash, node = %node_name, "handoff complete, dropping the local copy");
                     crate::store::log_store(
@@ -1503,6 +1609,32 @@ pub(crate) async fn handoff_watch_once(state: &AppState) -> usize {
         fail_if_past_deadline(state, &job, &node_name, deadline);
     }
     dropped
+}
+
+/// Whether a move or a graduation of this torrent's files on this node is
+/// queued, running or being cancelled.
+fn local_move_pending(store: &crate::store::Store, info_hash: &str) -> bool {
+    let hash = info_hash.to_lowercase();
+    store.job_pending_for("graduate", &hash) || store.job_pending_for("move_data", &hash)
+}
+
+/// Keep with a waiting handoff the pieces its node has yet to prove, so that a
+/// restart asks for them too. The params are read again under the lock: a
+/// rename of the node may have changed them during the pass.
+fn remember_unproven(state: &AppState, job: &str, pieces: &[u32]) {
+    let store = state.store.lock().unwrap();
+    let Some(mut p) = store
+        .job(job)
+        .and_then(|j| serde_json::from_str::<serde_json::Value>(&j.params).ok())
+        .filter(|p| p.is_object())
+    else {
+        return;
+    };
+    p["unproven"] = serde_json::json!(pieces);
+    crate::store::log_store(
+        "handoff: pieces to prove",
+        store.set_job_params(job, &p.to_string()),
+    );
 }
 
 /// A waiting handoff with no verdict this pass: past its deadline, it ends as
@@ -1535,8 +1667,9 @@ enum HandoffProof {
     /// Every piece asked for matched the local copy.
     Proven,
     /// No verdict (unreachable, a node without the route, a piece it does
-    /// not hold yet, a local read that failed): asked again next pass.
-    Retry(String),
+    /// not hold yet, a local read that failed): asked again next pass, these
+    /// pieces first.
+    Retry(String, Vec<u32>),
     /// A verdict against: a digest that does not match, or a local copy that
     /// cannot serve as the reference. The move ends.
     Refuted(String),
@@ -1555,43 +1688,61 @@ async fn prove_remote_copy(
             "the local copy is no longer here to check the node's against".into(),
         );
     };
-    let (pieces, nonce) = {
-        let mut rng = rand::thread_rng();
-        let pieces = crate::nodes::pick_proof_pieces(
-            local.meta.num_pieces(),
-            local.meta.piece_length as u64,
-            &mut rng,
-        );
-        let nonce: [u8; crate::nodes::PROOF_NONCE_MIN] = rand::Rng::gen(&mut rng);
-        (pieces, nonce)
-    };
+    let pieces = crate::nodes::pick_proof_pieces(
+        local.meta.num_pieces(),
+        local.meta.piece_length as u64,
+        &mut rand::thread_rng(),
+    );
     if pieces.is_empty() {
         return HandoffProof::Refuted("the local copy has no pieces to check".into());
     }
-    let answer = match crate::nodes::prove_pieces(
-        &node.url,
-        &node.api_key,
-        info_hash,
-        &pieces,
-        &nonce,
-    )
-    .await
-    {
-        Ok(a) => a,
-        Err(why) => return HandoffProof::Retry(why),
+    prove_remote_pieces(state, node, info_hash, &pieces).await
+}
+
+/// `prove_remote_copy` for the pieces named, at most a sample of them.
+async fn prove_remote_pieces(
+    state: &AppState,
+    node: &crate::store::Node,
+    info_hash: &str,
+    pieces: &[u32],
+) -> HandoffProof {
+    let Some((_, local)) = find_torrent(state, info_hash) else {
+        return HandoffProof::Refuted(
+            "the local copy is no longer here to check the node's against".into(),
+        );
     };
-    for &i in &pieces {
+    let nonce: [u8; crate::nodes::PROOF_NONCE_MIN] = rand::random();
+    let answer =
+        match crate::nodes::prove_pieces(&node.url, &node.api_key, info_hash, pieces, &nonce).await
+        {
+            Ok(a) => a,
+            Err(why) => return HandoffProof::Retry(why, pieces.to_vec()),
+        };
+    // Every piece is looked at, not only up to the first gap: all those not
+    // proven are asked for again.
+    let mut unproven = Vec::new();
+    let mut first_why = None;
+    for &i in pieces {
+        let mut retry = |why: String| {
+            unproven.push(i);
+            first_why.get_or_insert(why);
+        };
         let theirs = match answer.get(&i) {
             Some(Ok(d)) => d,
             Some(Err(why)) => {
-                return HandoffProof::Retry(format!("the node does not hold piece {i} ({why})"))
+                retry(format!("the node does not hold piece {i} ({why})"));
+                continue;
             }
-            None => return HandoffProof::Retry(format!("the node's proof left out piece {i}")),
+            None => {
+                retry(format!("the node's proof left out piece {i}"));
+                continue;
+            }
         };
         let ours = match typhon_engine::disk::read_verified_piece(&local, i).await {
             Ok(data) => crate::nodes::proof_digest(&nonce, &data),
             Err(typhon_engine::disk::PieceRead::Unreadable(_)) => {
-                return HandoffProof::Retry(format!("piece {i} of the local copy could not be read"))
+                retry(format!("piece {i} of the local copy could not be read"));
+                continue;
             }
             Err(_) => {
                 return HandoffProof::Refuted(format!(
@@ -1605,7 +1756,10 @@ async fn prove_remote_copy(
             ));
         }
     }
-    HandoffProof::Proven
+    match first_why {
+        Some(why) => HandoffProof::Retry(why, unproven),
+        None => HandoffProof::Proven,
+    }
 }
 
 /// Prove this node holds a torrent's data: `POST /api/torrents/:info_hash/proof`
@@ -2199,7 +2353,10 @@ async fn get_node_open(
 /// coming back should not have to decide it again every morning.
 /// Declare how long a tracker requires a torrent to be seeded.
 ///
-/// Body: `{"host": "...", "hours": 48}`. Zero or a missing value clears it.
+/// Body: `{"host": "...", "hours": 48}`, or `{"host": "...", "clear": true}` to
+/// remove the declaration. Zero hours is a declaration (the tracker asks for
+/// nothing, its torrents may be removed), so hours left out are refused rather
+/// than read as zero.
 async fn set_announce_min_seed(
     State(state): State<AppState>,
     RawQuery(query): RawQuery,
@@ -2212,7 +2369,7 @@ async fn set_announce_min_seed(
     struct Req {
         host: String,
         #[serde(default)]
-        hours: i64,
+        hours: Option<i64>,
         /// Remove the declaration entirely. NOT the same as zero.
         #[serde(default)]
         clear: bool,
@@ -2232,13 +2389,12 @@ async fn set_announce_min_seed(
         )
             .into_response();
     }
-    if req.hours < 0 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "hours cannot be negative"})),
-        )
-            .into_response();
-    }
+    let hours = match req.hours {
+        Some(h) if h < 0 => return bad_request("hours cannot be negative"),
+        Some(h) => h,
+        None if req.clear => 0,
+        None => return bad_request("hours is required, or clear: true to remove the declaration"),
+    };
     // ⚠ "0" is STORED, not turned into a blank. Blank means "nothing declared"
     // and the drain treats that as protected; 0 means "this tracker asks for
     // nothing" and releases the torrent. Writing 0 as an empty value made the
@@ -2247,12 +2403,12 @@ async fn set_announce_min_seed(
     let value = if req.clear {
         String::new()
     } else {
-        req.hours.to_string()
+        hours.to_string()
     };
     let persisted = set_host_entry(&state, "announce_min_seed_hours", &host, &value);
     Json(serde_json::json!({
         "host": host,
-        "min_seed_hours": if req.clear { serde_json::Value::Null } else { req.hours.into() },
+        "min_seed_hours": if req.clear { serde_json::Value::Null } else { hours.into() },
         "cleared": req.clear,
         "persisted": persisted,
     }))
@@ -3357,6 +3513,7 @@ pub(crate) fn add_torrent_bytes_flagged(
         engine_override,
         false,
         seed_only,
+        Default::default(),
     )
     .map(|p| (p.hash, p.name))?;
     // The "on add" workflows: after the engine holds it, so the facts they
@@ -3395,7 +3552,8 @@ pub(crate) fn born_seed_only(state: &AppState, category: &str, asked: bool) -> b
 /// its proof is done, whatever `paused` asked: the import's, where a torrent the source called complete
 /// must not start downloading again in a folder nobody chose. `seed_only`:
 /// the torrent is born barred from downloading; also true when the category
-/// says so, whatever the caller passes (OR, never an override).
+/// says so, whatever the caller passes (OR, never an override). `dates`: the
+/// ones the torrent had in the client it comes from; empty for a new torrent.
 // Every argument is a distinct input the caller already holds; a parameter struct would only move the list.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn place_torrent_bytes(
@@ -3409,6 +3567,7 @@ pub(crate) fn place_torrent_bytes(
     engine_override: &str,
     stop_if_isolated: bool,
     seed_only: bool,
+    dates: typhon_engine::torrent::AddDates,
 ) -> Result<Placed, String> {
     // Born seed-only: asked by this add or by the category it lands in. The
     // single funnel every add goes through, so no add path can miss it.
@@ -3496,10 +3655,13 @@ pub(crate) fn place_torrent_bytes(
     // order is not cosmetic: the engine reads its piece hashes from the store,
     // and adding a torrent triggers a recheck. Told first, it would verify
     // against a row that does not exist yet and refuse every piece.
-    let added_time = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0);
+    let added_time = match dates.added {
+        Some(at) => at as f64,
+        None => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0),
+    };
     // Whether THIS call created the row, which decides whether this call may
     // delete it again further down. See the cleanup on the engine's refusal.
     let row_is_ours = {
@@ -3538,7 +3700,11 @@ pub(crate) fn place_torrent_bytes(
     // between the two it would read as stopped, and a client verifying it
     // then checks a folder that is not in place.
     // Born seed-only: the engine sets the flag before it registers the torrent.
-    let added = if seed_only {
+    let added = if dates != Default::default() {
+        engine.manager.add_torrent_bytes_dated(
+            bytes, &save_path, paused, seed_mode, claim.hold, seed_only, dates,
+        )
+    } else if seed_only {
         engine
             .manager
             .add_torrent_bytes_seed_only(bytes, &save_path, paused, seed_mode, claim.hold)
@@ -4996,26 +5162,62 @@ fn enforce_error_class(
     }
 }
 
-/// Row fields the UI prints as numbers.
-const NUMERIC_ROW_FIELDS: &[&str] = &[
-    "swarm_seeds",
-    "swarm_leechers",
-    "dht_swarm_seeds",
-    "dht_swarm_leechers",
-    "progress",
-    "total_download",
-    "total_upload",
-    "ratio",
+/// The row fields that hold free text. The UI escapes each of them.
+const TEXT_ROW_FIELDS: &[&str] = &[
+    "agent",
+    "category",
+    "engine_save_path",
+    "info_hash",
+    "name",
+    "save_path",
+    "torrent_error_msg",
+    "tracker_error_class",
+    "tracker_error_msg",
+    "tracker_host",
+    "uploader",
 ];
 
-/// A row from another node is untrusted JSON: a numeric field that is not a
-/// number (or null) is dropped to null, so text cannot ride through to the page.
-fn numeric_fields_only(mut row: serde_json::Value) -> serde_json::Value {
+/// Every `state` a row can carry (`row::derive_state` over
+/// `dispatch::state_of`).
+const ROW_STATES: &[&str] = &[
+    "checking_files",
+    "downloading",
+    "error",
+    "queued",
+    "seed_only",
+    "seeding",
+    "stopped",
+    "unknown",
+];
+
+/// A row from another node is untrusted JSON, so each field is held to its
+/// type: text only where text is expected, a `state` only from the known ones
+/// (else "unknown"), `tags` a list of strings. Any other field, one this build
+/// does not know included, is a number, a boolean or null: a new field cannot
+/// carry text to the page until it is listed above.
+fn typed_row(mut row: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
     if let Some(o) = row.as_object_mut() {
-        for k in NUMERIC_ROW_FIELDS {
-            if let Some(v) = o.get_mut(*k) {
-                if !(v.is_number() || v.is_null()) {
-                    *v = serde_json::Value::Null;
+        for (key, v) in o.iter_mut() {
+            match key.as_str() {
+                "state" => {
+                    if !v.as_str().is_some_and(|s| ROW_STATES.contains(&s)) {
+                        *v = "unknown".into();
+                    }
+                }
+                "tags" => match v {
+                    Value::Array(tags) => tags.retain(Value::is_string),
+                    _ => *v = Value::Null,
+                },
+                k if TEXT_ROW_FIELDS.contains(&k) => {
+                    if !v.is_string() {
+                        *v = Value::Null;
+                    }
+                }
+                _ => {
+                    if !(v.is_number() || v.is_boolean()) {
+                        *v = Value::Null;
+                    }
                 }
             }
         }
@@ -5045,7 +5247,7 @@ fn merge_pages(
         filtered += p.get("filtered").and_then(|v| v.as_i64()).unwrap_or(0);
         facets.add(p.get("facets"));
         if let Some(rows) = p.get("rows").and_then(|v| v.as_array()) {
-            all.extend(rows.iter().cloned().map(numeric_fields_only));
+            all.extend(rows.iter().cloned().map(typed_row));
         }
     }
 
@@ -5194,13 +5396,13 @@ pub(crate) async fn fleet_page(
         }
         return serde_json::json!({"total":0,"filtered":0,"rows":[],"hashes":[],"copies":[],"facets":{}});
     }
-    let nodes: Vec<crate::store::Node> = {
+    // Every declared node, for the labels (an action is resolved against all of
+    // them); only the enabled ones are asked.
+    let declared: Vec<crate::store::Node> = {
         let store = state.store.lock().unwrap();
         store.nodes().unwrap_or_default()
-    }
-    .into_iter()
-    .filter(|n| n.enabled)
-    .collect();
+    };
+    let nodes: Vec<&crate::store::Node> = declared.iter().filter(|n| n.enabled).collect();
 
     // `fields=hash` answers the SELECTION universe, not a page, and merging it
     // would mean pulling every matching hash off every node just to hand the
@@ -5272,48 +5474,24 @@ pub(crate) async fn fleet_page(
             let (url, key, name) = (n.url.clone(), n.api_key.clone(), n.name.clone());
             let path = format!("api/{engine_id}/page?{query}");
             async move {
-                match crate::nodes::forward(&url, &key, reqwest::Method::GET, &path, Vec::new())
-                    .await
-                {
-                    Ok((status, body, _)) if status.is_success() => {
-                        serde_json::from_slice::<serde_json::Value>(&body)
-                            .ok()
-                            .map(|v| (name, v))
-                    }
-                    _ => None,
-                }
+                let set = crate::nodes::selection_of(&url, &key, &path).await?;
+                Some((name, set))
             }
         }))
         .await;
-        for (name, page) in remote_sets.into_iter().flatten() {
-            total += page.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
-            filtered += page.get("filtered").and_then(|v| v.as_i64()).unwrap_or(0);
-            match page.get("copies").and_then(|v| v.as_array()) {
-                Some(cs) => {
-                    for c in cs {
-                        let h = c.get("hash").and_then(|v| v.as_str()).unwrap_or_default();
-                        let a = c.get("agent").and_then(|v| v.as_str()).unwrap_or("local");
-                        let engine = a.strip_prefix("local-").unwrap_or(a);
-                        copies.push(serde_json::json!({
-                            "hash": h, "agent": format!("{}-{engine}", crate::selection::node_label(&name))
-                        }));
-                        hashes.push(serde_json::Value::String(h.to_string()));
-                    }
-                }
+        for (name, set) in remote_sets.into_iter().flatten() {
+            total += set.total;
+            filtered += set.filtered;
+            for (hash, agent) in set.copies {
                 // An older node answers the flat shape only; its engine is the
                 // one we asked for.
-                None => {
-                    if let Some(hs) = page.get("hashes").and_then(|v| v.as_array()) {
-                        for h in hs {
-                            if let Some(hs) = h.as_str() {
-                                copies.push(serde_json::json!({
-                                    "hash": hs, "agent": format!("{}-{engine_id}", crate::selection::node_label(&name))
-                                }));
-                            }
-                            hashes.push(h.clone());
-                        }
-                    }
-                }
+                let engine = match agent.as_deref() {
+                    Some(a) => a.strip_prefix("local-").unwrap_or(a),
+                    None => engine_id,
+                };
+                let label = crate::selection::remote_label(&declared, &name, Some(engine));
+                copies.push(serde_json::json!({"hash": hash, "agent": label}));
+                hashes.push(serde_json::Value::String(hash));
             }
         }
 
@@ -5342,6 +5520,7 @@ pub(crate) async fn fleet_page(
     let remote = futures::future::join_all(nodes.iter().map(|n| {
         let (url, key, name) = (n.url.clone(), n.api_key.clone(), n.name.clone());
         let path = format!("api/{engine_id}/page?{windowed}");
+        let declared = &declared;
         async move {
             match crate::nodes::forward(&url, &key, reqwest::Method::GET, &path, Vec::new()).await {
                 Ok((status, body, _)) if status.is_success() => {
@@ -5362,12 +5541,9 @@ pub(crate) async fn fleet_page(
                                 let here =
                                     o.get("agent").and_then(|a| a.as_str()).unwrap_or("local");
                                 let engine = here.strip_prefix("local-").unwrap_or(here);
-                                let node = crate::selection::node_label(&name);
-                                let label = if engine == "local" || engine.is_empty() {
-                                    node
-                                } else {
-                                    format!("{node}-{engine}")
-                                };
+                                let engine =
+                                    (engine != "local" && !engine.is_empty()).then_some(engine);
+                                let label = crate::selection::remote_label(declared, &name, engine);
                                 o.insert("agent".into(), serde_json::Value::String(label));
                             }
                         }
@@ -5500,7 +5676,8 @@ async fn list_rows_of(state: &AppState, ids: &[String], query: &str) -> Vec<serd
     rows
 }
 
-/// How many list requests without a `limit` build their whole list at once.
+/// How many requests build a whole engine's list at once: the native lists
+/// without a `limit`, and the shim's `torrents/info` and `sync/maindata`.
 static UNPAGED_LISTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 /// A list route's rows: the page filters applied when the query has any.
@@ -6213,7 +6390,22 @@ async fn set_volume_policy(
         }
         return Json(serde_json::json!({"status": "ok", "inherited": true, "quota": quota, "trim_after_drain": trim})).into_response();
     }
-    let mut p = crate::volumes::policy_for(&state, &body.volume, &cfg.race_drain);
+    let mut p = match crate::volumes::policy_checked(&state, &body.volume, &cfg.race_drain) {
+        Ok(p) => p,
+        // All of it is replaced: what could not be read does not matter.
+        Err(_)
+            if body.enabled.is_some()
+                && body.high_watermark.is_some()
+                && body.low_watermark.is_some() =>
+        {
+            crate::volumes::Policy::global(&cfg.race_drain)
+        }
+        Err(e) => {
+            return bad_request(&format!(
+                "the policy saved for this volume cannot be read ({e}): send enabled, high_watermark and low_watermark together"
+            ))
+        }
+    };
     if let Some(v) = body.enabled {
         p.enabled = v;
     }
@@ -6429,12 +6621,16 @@ fn checked_category(mut incoming: serde_json::Value) -> Result<serde_json::Value
     let obj = incoming
         .as_object_mut()
         .ok_or("the body must be a JSON object")?;
-    let mode = obj
-        .get("mode")
-        .and_then(|m| m.as_str())
-        .unwrap_or("race")
-        .trim()
-        .to_ascii_lowercase();
+    // `null` is a field that is not set, whichever it is.
+    obj.retain(|_, v| !v.is_null());
+    let mode = match obj.get("mode") {
+        None => "race".to_string(),
+        Some(m) => m
+            .as_str()
+            .ok_or("mode must be race or hoard")?
+            .trim()
+            .to_ascii_lowercase(),
+    };
     if mode != "race" && mode != "hoard" {
         return Err(format!("mode must be race or hoard, not {mode:?}"));
     }
@@ -6509,7 +6705,39 @@ fn checked_category(mut incoming: serde_json::Value) -> Result<serde_json::Value
         Some(serde_json::Value::Bool(true)) => {}
         Some(_) => return Err("seed_only must be true or false".into()),
     }
+    // Every other field, by the type it is stored as: one that does not read
+    // is refused here, not found out when the entry is written.
+    if let Some(why) = obj.iter().find_map(|(k, v)| category_field_problem(k, v)) {
+        return Err(why);
+    }
     Ok(incoming)
+}
+
+/// Why `value` cannot be stored as the field `key` of a category, if it cannot.
+/// A key that is not a field of the entry has no problem.
+fn category_field_problem(key: &str, value: &serde_json::Value) -> Option<String> {
+    let mut one = serde_json::Map::new();
+    one.insert(key.to_string(), value.clone());
+    serde_json::from_value::<StoredCategory>(serde_json::Value::Object(one))
+        .err()
+        .map(|e| format!("{key}: {e}"))
+}
+
+/// A category as it is written back. Every category is rewritten when one is
+/// edited, so an entry with a field that does not read (an old or hand-edited
+/// document) loses that field alone, not its folder and its mode with it.
+fn stored_from(name: &str, body: serde_json::Value) -> StoredCategory {
+    let serde_json::Value::Object(mut fields) = body else {
+        return StoredCategory::default();
+    };
+    fields.retain(|k, v| match category_field_problem(k, v) {
+        None => true,
+        Some(why) => {
+            tracing::warn!(category = name, "category field dropped, unreadable: {why}");
+            false
+        }
+    });
+    serde_json::from_value(serde_json::Value::Object(fields)).unwrap_or_default()
 }
 
 /// The targets a checked category document names.
@@ -7473,7 +7701,12 @@ fn range_params(query: &str) -> (f64, f64) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
-    let f = |k: &str| query_param(query, k).and_then(|v| v.parse::<f64>().ok());
+    // "inf" and "nan" parse as numbers and are no instant.
+    let f = |k: &str| {
+        query_param(query, k)
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+    };
     let end = f("end").filter(|v| *v > 0.0).unwrap_or(now);
     let start = f("start").filter(|v| *v > 0.0).unwrap_or(end - 86_400.0);
     (start, end)
@@ -7681,6 +7914,9 @@ async fn get_qbit_import_events(
     };
     let stream = async_stream::stream! {
         loop {
+            if !stream_stands(&state, &headers, &query) {
+                break;
+            }
             // Read `finished` BEFORE the snapshot: the last frame sent must
             // carry the final counts, never a "finished" over stale ones.
             let finished = !progress.running();
@@ -7940,6 +8176,14 @@ async fn get_logs(
     .into_response()
 }
 
+/// Whether a stream may go on: the daemon is not stopping, and the session or
+/// the key that opened it still stands. A new password, a new key or a logout
+/// closes the streams already open, not only the requests that follow. An open
+/// stream counts as a use of its session, like the requests of a page do.
+fn stream_stands(state: &AppState, headers: &HeaderMap, query: &str) -> bool {
+    !crate::shutdown::stopping() && authorised(state, headers, query)
+}
+
 /// The Logs tab's live feed, and the generic event stream.
 ///
 /// 3.x opens with a `: connected` comment and then pushes the same payload
@@ -8038,6 +8282,9 @@ async fn stream_events(
                 continue;
             }
             for (i, slice) in torrents.chunks(CHUNK).enumerate() {
+                if !stream_stands(&state, &headers, &query) {
+                    return;
+                }
                 let batch: Vec<serde_json::Value> = slice
                     .iter()
                     .map(typhon_engine::rpc::dispatch::torrent_to_json)
@@ -8256,6 +8503,10 @@ async fn stream_events(
                 Some(update) = rx.recv() => update,
                 else => break,
             };
+            // After the wait: the credentials may have changed during it.
+            if !stream_stands(&state, &headers, &query) {
+                break;
+            }
             let is_status =
                 payload.get("event").and_then(|v| v.as_str()) == Some("status_snapshot");
             yield Ok::<_, std::convert::Infallible>(
@@ -8359,7 +8610,7 @@ async fn stream_logs(
         loop {
             // Ends on its own when the daemon stops, so the bounded drain in
             // main is not spent waiting for a tab that is still open.
-            if crate::shutdown::stopping() {
+            if !stream_stands(&state, &headers, &query) {
                 break;
             }
             // Read BEFORE the query: lines that do not match still move the
@@ -9117,6 +9368,11 @@ async fn post_wireguard_engines(
             }
             _ => vec!["wireguard_enabled", "allow_direct"],
         };
+        // Shown as "none" because its way out cannot be read: sent back, that
+        // is not a choice, and its block stays as it is.
+        if assignment == "none" && !cfg.unreadable_way_out(&id).is_empty() {
+            continue;
+        }
         if assignment == "none" {
             warnings.push(format!("{id}: no tunnel and not direct. The kill switch keeps this engine off the network until it is given one."));
         }
@@ -9161,9 +9417,7 @@ async fn post_wireguard_engines(
                     out = crate::tomledit::delete_toml_key(&out, section, key);
                 }
                 for id in &extra_ids {
-                    if let Some(next) = crate::tomledit::delete_agent_session_key(&out, id, key) {
-                        out = next;
-                    }
+                    out = crate::config::drop_engine_key(&out, id, key);
                 }
             }
             out = crate::tomledit::set_toml_table(
@@ -9183,6 +9437,7 @@ async fn post_wireguard_engines(
         );
     }
     let now = state.cfg();
+    warnings.extend(crate::netmode::unreadable_ways_out(&now));
     let running: Vec<(String, crate::config::Session)> = state
         .engines
         .engines()
@@ -9283,7 +9538,10 @@ where
     // the entire reason that bench compares the store.
     let typed: std::collections::BTreeMap<String, StoredCategory> = doc
         .into_iter()
-        .map(|(name, body)| (name, serde_json::from_value(body).unwrap_or_default()))
+        .map(|(name, body)| {
+            let stored = stored_from(&name, body);
+            (name, stored)
+        })
         .collect();
     store.put_meta("categories", &indent_two(&typed))?;
     Ok(())
@@ -9302,7 +9560,10 @@ fn indent_two<T: serde::Serialize>(value: &T) -> String {
 /// looked right while the order was not.
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct StoredCategory {
+    // Defaults, or an entry that lacks one of the two would not read at all.
+    #[serde(default)]
     save_path: String,
+    #[serde(default)]
     mode: String,
     /// Where this category's torrents go when they have to leave the race disk
     /// but still owe their tracker seeding time. Empty means there is nowhere
@@ -9342,30 +9603,64 @@ struct StoredCategory {
     seed_only: bool,
 }
 
+/// How long the store is let go between two packets of a bulk verb: enough for
+/// whoever waits for it to be served.
+const PACKET_PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// `writes` over all of `hashes`, a packet at a time: one commit each, all of
+/// a packet or none of it, and the store let go between two. One hold for the
+/// whole catalogue (`hashes=all`) kept every other request waiting for it.
+fn in_packets(
+    state: &AppState,
+    hashes: &[String],
+    writes: impl Fn(&crate::store::Store, &[String]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    for (i, packet) in hashes.chunks(crate::selection::BULK_TX).enumerate() {
+        if i > 0 {
+            std::thread::sleep(PACKET_PAUSE);
+        }
+        let store = state.store.lock().unwrap();
+        store.in_one_commit(|store| writes(store, packet))?;
+    }
+    Ok(())
+}
+
+/// Run a bulk verb of the shim away from the threads that serve requests: it
+/// waits for the store and sleeps between its packets.
+async fn bulk_verb(
+    state: &AppState,
+    form: Fields,
+    verb: impl FnOnce(&AppState, &Fields) -> anyhow::Result<()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || verb(&state, &form))
+        .await
+        .map_err(|e| anyhow::anyhow!("the bulk write stopped: {e}"))?
+}
+
 /// Apply a tag change to every torrent named in `hashes`.
 fn retag(state: &AppState, form: &Fields, add: bool) -> anyhow::Result<()> {
     let tags = split_list(form.get("tags").map(String::as_str).unwrap_or(""));
     let hashes = qbit_hashes(state, form);
-    let store = state.store.lock().unwrap();
+    if add {
+        state.store.lock().unwrap().register_tags(&tags)?;
+    }
 
-    store.in_one_commit(|store| {
-        if add {
-            store.register_tags(&tags)?;
-        }
-        for prefix in hashes {
-            let Some(hash) = store.resolve_hash(&prefix) else {
+    in_packets(state, &hashes, |store, packet| {
+        for prefix in packet {
+            let Some(hash) = store.resolve_hash(prefix) else {
                 continue;
             };
-            let mut current = store.tags_of(&hash);
-            for tag in &tags {
-                current.retain(|t| t != tag);
-                if add {
-                    current.push(tag.clone());
+            store.edit_tags_each(&hash, |current| {
+                for tag in &tags {
+                    current.retain(|t| t != tag);
+                    if add {
+                        current.push(tag.clone());
+                    }
                 }
-            }
-            current.sort();
-            current.dedup();
-            store.set_tags(&hash, &current)?;
+                current.sort();
+                current.dedup();
+            })?;
         }
         Ok(())
     })
@@ -9448,21 +9743,28 @@ fn apply_pause_everywhere(state: &AppState, hash: &str, paused: bool) {
 
 fn set_paused(state: &AppState, form: &Fields, paused: bool) -> anyhow::Result<()> {
     let hashes = qbit_hashes(state, form);
-    let resolved: Vec<String> = {
-        let store = state.store.lock().unwrap();
-        let resolved: Vec<String> = hashes
-            .iter()
-            .filter_map(|prefix| store.resolve_hash(prefix))
-            .collect();
-        // One transaction: `hashes=all` is every torrent.
-        store.set_paused_everywhere_batch(&resolved, paused)?;
-        resolved
-    };
-    // Outside the store lock: stopping a torrent touches the engine and the
-    // DHT, and holding the database while doing it would serialise every other
-    // request behind a bulk pause.
-    for hash in resolved {
-        apply_pause_everywhere(state, &hash, paused);
+    // `hashes=all` is every torrent: a packet at a time, one transaction each,
+    // and the engine follows each packet, so what the store says and what the
+    // engine does never part for long.
+    for (i, packet) in hashes.chunks(crate::selection::BULK_TX).enumerate() {
+        if i > 0 {
+            std::thread::sleep(PACKET_PAUSE);
+        }
+        let resolved: Vec<String> = {
+            let store = state.store.lock().unwrap();
+            let resolved: Vec<String> = packet
+                .iter()
+                .filter_map(|prefix| store.resolve_hash(prefix))
+                .collect();
+            store.set_paused_everywhere_batch(&resolved, paused)?;
+            resolved
+        };
+        // Outside the store lock: stopping a torrent touches the engine and
+        // the DHT, and holding the database while doing it would serialise
+        // every other request behind a bulk pause.
+        for hash in resolved {
+            apply_pause_everywhere(state, &hash, paused);
+        }
     }
     Ok(())
 }
@@ -10109,40 +10411,103 @@ pub(crate) fn check_category_label(
     ))
 }
 
+/// The graduation of one copy into `category`, in the engine `to` a workflow
+/// names: engine, plan, name and size.
+///
+/// What the job would refuse is refused here: it runs later and one at a time,
+/// and a torrent whose job fails still matches, so it would be queued again at
+/// every pass and take one of its places.
+fn named_engine_graduation(
+    state: &AppState,
+    engine: &str,
+    hash: &str,
+    category: &str,
+    to: &str,
+) -> Result<(String, crate::jobsrun::MovePlan, String, i64), String> {
+    let cat =
+        category_entry(state, category).ok_or_else(|| format!("unknown category {category:?}"))?;
+    if cat.save_path.is_empty() {
+        return Err(format!(
+            "category {category:?} has no save path to move the data to"
+        ));
+    }
+    let Some(target) = state.engines.get(to) else {
+        return Err(format!("this node runs no engine named {to:?}"));
+    };
+    if to == engine {
+        return Err(format!(
+            "the torrent is already in engine {to}: a graduation moves it to another engine"
+        ));
+    }
+    let role = role_of_engine(state, to).unwrap_or_default();
+    if !category_fits_role(&cat, &role) {
+        return Err(format!(
+            "category {category:?} is not of the mode of engine {to}, which holds {role} torrents"
+        ));
+    }
+    let torrent = find_copy(state, engine, hash).ok_or("torrent not found")?;
+    if state
+        .engines
+        .get(engine)
+        .is_some_and(|source| !crate::engines::same_swarm_network(source, target))
+    {
+        return Err("I2P and standard engines cannot share a torrent".into());
+    }
+    if target.manager.get(&torrent.info_hash).is_some() {
+        return Err(format!("engine {to} already holds this torrent"));
+    }
+    let dest = crate::jobsrun::category_destination(&torrent, std::path::Path::new(&cat.save_path));
+    let plan = crate::jobsrun::plan_move_checked(state, &torrent, &dest);
+    Ok((
+        to.to_string(),
+        plan,
+        torrent.meta.name.clone(),
+        torrent.meta.total_size as i64,
+    ))
+}
+
 /// Queue the graduation of one copy into `category`, as the graduate route
-/// does: the engine is the one the category's mode names, and the same plan
-/// and the same refusals apply (unsafe path, files another torrent reads,
-/// hardlinks, free space). For a workflow action.
+/// does, with the same plan and the same refusals (unsafe path, files another
+/// torrent reads, hardlinks, free space). For a workflow action.
+///
+/// `to` names the engine it goes to, of the category's mode: another engine of
+/// the mode the copy is already in will do. Empty, the engine is the one the
+/// category's mode names, and it is of the other mode.
 ///
 /// Refused, with the reason, when the category does not exist, has no folder,
-/// is of the same mode as the engine that holds the copy (that is a label or
-/// a move inside the engine, not a graduation), or names an engine this node
-/// does not run. Already being moved is not an error: the next pass sees the
-/// job settle.
+/// or when the engine is not one the copy can go to. Already being moved is
+/// not an error: the next pass sees the job settle.
 pub(crate) fn queue_category_graduation(
     state: &AppState,
     engine: &str,
     hash: &str,
     category: &str,
+    to: &str,
     allow: bool,
 ) -> Result<(), String> {
-    let change = category_change_checked(state, engine, hash, category).map_err(|(_, why)| why)?;
-    let CategoryChange::Graduate {
-        to,
-        plan,
-        name,
-        total,
-    } = change
-    else {
-        return Err(format!(
-            "category {category:?} is of the same mode as engine {engine}: there is nothing to graduate (a graduation moves a torrent to the engine of the other mode)"
-        ));
+    let (to, plan, name, total) = if to.is_empty() {
+        let change =
+            category_change_checked(state, engine, hash, category).map_err(|(_, why)| why)?;
+        let CategoryChange::Graduate {
+            to,
+            plan,
+            name,
+            total,
+        } = change
+        else {
+            return Err(format!(
+                "category {category:?} is of the same mode as engine {engine}: name the engine to graduate to (without one, a graduation moves a torrent to the engine of the other mode)"
+            ));
+        };
+        if state.engines.get(&to).is_none() {
+            return Err(format!(
+                "category {category:?} files torrents in engine {to}, which this node does not run"
+            ));
+        }
+        (to, plan, name, total)
+    } else {
+        named_engine_graduation(state, engine, hash, category, to)?
     };
-    if state.engines.get(&to).is_none() {
-        return Err(format!(
-            "category {category:?} files torrents in engine {to}, which this node does not run"
-        ));
-    }
     match queue_data_move_core(
         state,
         hash,
@@ -10196,46 +10561,74 @@ async fn set_race_torrent_location(
     post_location(&state, &info_hash, &query, &body, "race").await
 }
 
-torrent_write!(
-    set_torrent_tags,
-    "hoard",
-    "torrent not found",
-    |_ih: &str| serde_json::json!({"status": "ok"}),
-    |state: &AppState, hash: &str, body: &str, _engine: &str| {
-        // {"tags": ["a","b"]} replaces the whole set, which is what "set" means
-        // here: the caller sends the state it wants, not a delta.
-        let tags: Vec<String> = serde_json::from_str::<serde_json::Value>(body)
-            .ok()
-            .and_then(|v| v.get("tags").cloned())
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        let store = state.store.lock().unwrap();
-        store.register_tags(&tags)?;
-        store.set_tags(hash, &tags)
+/// Replace a torrent's tags with the list the body names.
+///
+/// {"tags": ["a","b"]} replaces the whole set, which is what "set" means here:
+/// the caller sends the state it wants, not a delta. So a body that names no
+/// list is refused: read as an empty one, it took every tag off, those a rule
+/// spares the torrent for included, and answered "ok".
+fn replace_tags(
+    state: &AppState,
+    info_hash: &str,
+    query: &str,
+    body: &str,
+    fallback: &str,
+) -> Response {
+    #[derive(serde::Deserialize)]
+    struct TagsBody {
+        tags: Vec<String>,
     }
-);
+    let engine = engine_param(query, fallback);
+    let hash = match resolve_in_hoard(state, &engine, info_hash, "torrent not found") {
+        Ok(h) => h,
+        Err(response) => return response,
+    };
+    let Ok(TagsBody { tags }) = serde_json::from_str(body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "the body must be {\"tags\": [...]}, a list of strings (an empty list clears them)"
+            })),
+        )
+            .into_response();
+    };
+    let written = {
+        let store = state.store.lock().unwrap();
+        store
+            .register_tags(&tags)
+            .and_then(|()| store.set_tags(&hash, &tags))
+    };
+    match written {
+        Ok(()) => Json(serde_json::json!({"status": "ok"})).into_response(),
+        Err(e) => store_refused(state, "set tags", e),
+    }
+}
 
-// The race-side twins of the two label writers. Identical bodies; what
-// differs is the engine they resolve in when the caller names none, which is
-// the engine their route spells.
-torrent_write!(
-    set_race_torrent_tags,
-    "race",
-    "torrent not found",
-    |_ih: &str| serde_json::json!({"status": "ok"}),
-    |state: &AppState, hash: &str, body: &str, _engine: &str| {
-        // {"tags": ["a","b"]} replaces the whole set, which is what "set" means
-        // here: the caller sends the state it wants, not a delta.
-        let tags: Vec<String> = serde_json::from_str::<serde_json::Value>(body)
-            .ok()
-            .and_then(|v| v.get("tags").cloned())
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        let store = state.store.lock().unwrap();
-        store.register_tags(&tags)?;
-        store.set_tags(hash, &tags)
-    }
-);
+async fn set_torrent_tags(
+    State(state): State<AppState>,
+    Path(info_hash): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let query = query.unwrap_or_default();
+    guard!(state, headers, query);
+    replace_tags(&state, &info_hash, &query, &body, "hoard")
+}
+
+// The race-side twin. What differs is the engine it resolves in when the caller
+// names none, which is the engine its route spells.
+async fn set_race_torrent_tags(
+    State(state): State<AppState>,
+    Path(info_hash): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let query = query.unwrap_or_default();
+    guard!(state, headers, query);
+    replace_tags(&state, &info_hash, &query, &body, "race")
+}
 
 /// Create a category from the native API.
 async fn category_create(
@@ -10319,11 +10712,31 @@ async fn category_update(
     let query = query.unwrap_or_default();
     guard!(state, headers, query);
     let sent: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    // `null` clears an optional field. These two are what a category is: with
+    // neither, it would go to race and to the default folder.
+    if let Some(k) = ["save_path", "mode"]
+        .into_iter()
+        .find(|k| sent.get(k).is_some_and(|v| v.is_null()))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": format!("{k} cannot be null")})),
+        )
+            .into_response();
+    }
     // What is not sent keeps its current value. The body used to replace the
     // whole entry, and a missing `mode` read as race: a PUT naming only a new
     // save path turned a hoard category into one the drain purges.
     let stored = stored_category(&state, &name);
     let mut incoming = stored.clone().unwrap_or_else(|| serde_json::json!({}));
+    // A field stored long ago that no longer reads is not this request's fault:
+    // it is left out, as a write of any other category would. Not the folder
+    // nor the mode: without them the category would go to race.
+    if let Some(cur) = incoming.as_object_mut() {
+        cur.retain(|k, v| {
+            k == "save_path" || k == "mode" || category_field_problem(k, v).is_none()
+        });
+    }
     if let (Some(cur), Some(new)) = (incoming.as_object_mut(), sent.as_object()) {
         for (k, v) in new {
             cur.insert(k.clone(), v.clone());
@@ -12300,23 +12713,27 @@ async fn bulk_action(state: &AppState, engine: &str, body: &str) -> Response {
     let applied = {
         let state = state.clone();
         let hashes = selected.clone();
+        let engine = engine.to_string();
         match tokio::task::spawn_blocking(move || {
             let store = state.store.lock().unwrap();
-            store.set_paused_everywhere_batch(&hashes, stop)
+            // This engine's copy alone, the one started or stopped below.
+            store.set_paused_batch(&hashes, &engine, stop)
         })
         .await
         {
             Ok(Ok(n)) => n,
             // The store row may not exist -- see the count gap above. A failed
             // write is reported, not swallowed: `let _ =` on this path is what
-            // let a half-applied bulk look like a clean one.
+            // let a half-applied bulk look like a clean one. The engine is
+            // left alone then: it would do one thing and the store say
+            // another until the next restart.
             Ok(Err(e)) => {
                 tracing::error!("[api] bulk {} failed to write: {e}", req.action);
-                0
+                return bulk_not_written();
             }
             Err(e) => {
                 tracing::error!("[api] bulk {} panicked: {e}", req.action);
-                0
+                return bulk_not_written();
             }
         }
     };
@@ -12333,9 +12750,18 @@ async fn bulk_action(state: &AppState, engine: &str, body: &str) -> Response {
         "action": req.action,
         "matched": matched,
         "applied": applied,
-        "failed": matched - applied,
+        "failed": matched.saturating_sub(applied),
     }))
     .into_response()
+}
+
+/// A bulk start or stop the store refused: nothing was changed.
+fn bulk_not_written() -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({"error": "the store refused the change: nothing was started or stopped"})),
+    )
+        .into_response()
 }
 
 async fn hoard_bulk(
@@ -12601,6 +13027,14 @@ struct SettingsBody {
     changes: Vec<SettingChange>,
 }
 
+/// What the text of a config sets as credentials: the API key, and the account.
+/// `None` when it is not TOML.
+fn credentials_in(doc: &str) -> Option<(Option<toml::Value>, Option<toml::Value>)> {
+    let t = toml::from_str::<toml::Value>(doc).ok()?;
+    let key = t.get("daemon").and_then(|d| d.get("api_key")).cloned();
+    Some((key, t.get("auth").cloned()))
+}
+
 /// Apply a batch of edits to default.toml.
 ///
 /// Every change goes through set_toml_value, which REFUSES a key that is not
@@ -12617,7 +13051,7 @@ async fn post_settings(
     let cfg = state.cfg();
     let _ = cfg;
 
-    let Ok(req) = serde_json::from_str::<SettingsBody>(&body) else {
+    let Ok(mut req) = serde_json::from_str::<SettingsBody>(&body) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "invalid body"})),
@@ -12632,10 +13066,24 @@ async fn post_settings(
             .into_response();
     }
 
+    // One spelling of a key from here on: the editor finds a key whether it is
+    // quoted or not, so every check by name below has to see the bare one.
+    for c in &mut req.changes {
+        c.key = crate::tomledit::bare_key(&c.key);
+    }
+
     // The credentials are the key's to change. A session cookie reads the
     // settings and edits the rest of them, but sets neither the control-plane
     // key nor the login: that takes the key, or the password route.
-    if !key_authorised(&state, &headers, &query)
+    let by_key = key_authorised(&state, &headers, &query);
+    let credentials_refused = || {
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "credentials are changed with the API key"})),
+        )
+            .into_response()
+    };
+    if !by_key
         && req.changes.iter().any(|c| {
             !is_kept_secret(&c.key, &c.value)
                 && ((c.section == "daemon" && c.key == "api_key")
@@ -12643,11 +13091,7 @@ async fn post_settings(
                     || c.section.starts_with("auth."))
         })
     {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error": "credentials are changed with the API key"})),
-        )
-            .into_response();
+        return credentials_refused();
     }
 
     let writer = crate::cfgfile::lock();
@@ -12658,6 +13102,11 @@ async fn post_settings(
         )
             .into_response();
     };
+    // Already in the file: said in the log, and no reason to refuse the rest.
+    let unreadable_before = toml::from_str::<Config>(&doc)
+        .map(|c| c.unreadable_engine_keys())
+        .unwrap_or_default();
+    let before = credentials_in(&doc);
 
     for change in &req.changes {
         if is_kept_secret(&change.key, &change.value)
@@ -12741,6 +13190,12 @@ async fn post_settings(
         }
     }
 
+    // The same refusal on the result: a file may spell a key in ways the names
+    // above do not (`daemon.api_key = ...` at its top).
+    if !by_key && credentials_in(&doc).is_some_and(|after| Some(after) != before) {
+        return credentials_refused();
+    }
+
     // Never commit a config that no longer parses: the next restart would fail
     // and the UI that wrote it would have no idea. "Parses" is the Config type,
     // not just TOML: a string for a port is valid TOML and a daemon that will
@@ -12755,16 +13210,22 @@ async fn post_settings(
         }
         // Refused at startup, so refused here: the next start would fail.
         Ok(c) => {
-            for value in c.client_identities.values() {
-                if let Err(e) = typhon_engine::client_identity::parse(value) {
-                    return bad_request(e);
-                }
-            }
-            if let Some(e) = c
-                .daemon
-                .recheck_limits_error()
-                .or_else(|| c.daemon.read_cache_error())
+            // An engine's own block is not typed by `Config`: a value of the
+            // wrong type there would be ignored at the next start.
+            if let Some(key) = c
+                .unreadable_engine_keys()
+                .into_iter()
+                .find(|k| !unreadable_before.contains(k))
             {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("{key} has a value of the wrong type")
+                    })),
+                )
+                    .into_response();
+            }
+            if let Err(e) = c.check() {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({"error": e})),
@@ -12972,6 +13433,7 @@ const LIVE_DAEMON_KEYS: &[&str] = &[
     "recheck_per_disk",
     "recheck_pieces",
     "read_cache_mb",
+    "verify_on_upload",
 ];
 
 /// Put the stored client-wide caps back on the engines. Called once at boot.
@@ -13937,7 +14399,9 @@ async fn race_dial_limits(
 ///
 /// Scoped to one volume through `?volume=`, because that is the whole point of
 /// the panel: pressing the button on the full SSD must not touch the other one.
-/// Without the parameter it passes over every volume that is over its mark.
+/// Without the parameter it passes over every volume that is over its mark,
+/// except those whose drain is turned off. A volume whose saved settings
+/// cannot be read is not drained, named or not.
 async fn drain_now(
     State(state): State<AppState>,
     RawQuery(query): RawQuery,
@@ -13957,6 +14421,7 @@ async fn drain_now(
     let out = tokio::task::spawn_blocking(move || {
         let mut total = crate::workers::DrainOutcome::default();
         let mut touched: Vec<String> = Vec::new();
+        let mut unread: Vec<String> = Vec::new();
         for engine in st.engines.engines().iter() {
             if engine.role != "race" {
                 continue;
@@ -13965,23 +14430,39 @@ async fn drain_now(
                 if !want.is_empty() && volume.id != want {
                     continue;
                 }
-                if want.is_empty() && volume.alloc_pct() < volume.policy.high as f64 {
+                if volume.unread.is_some() {
+                    unread.push(volume.id.clone());
+                    continue;
+                }
+                if want.is_empty()
+                    && (!volume.policy.enabled || volume.alloc_pct() < volume.policy.high as f64)
+                {
                     continue;
                 }
                 let o = crate::workers::drain_once(&st, &engine.manager, &volume, &cfg, &engine.id);
                 total.deleted += o.deleted;
                 total.graduated += o.graduated;
                 total.stuck += o.stuck;
+                total.unfinished += o.unfinished;
                 total.freed_bytes += o.freed_bytes;
                 touched.push(volume.id.clone());
             }
         }
-        (total, touched)
+        (total, touched, unread)
     })
     .await;
-    let Ok((total, touched)) = out else {
+    let Ok((total, touched, unread)) = out else {
         return bad_request("drain panicked");
     };
+    if touched.is_empty() && !unread.is_empty() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": format!("the drain settings saved for {} cannot be read: nothing was drained", unread.join(", ")),
+            })),
+        )
+            .into_response();
+    }
     if touched.is_empty() {
         return Json(serde_json::json!({"status": "no_volume", "volumes": touched}))
             .into_response();
@@ -13993,6 +14474,7 @@ async fn drain_now(
         "deleted": total.deleted,
         "graduated": total.graduated,
         "stuck": total.stuck,
+        "unfinished": total.unfinished,
         "freed_bytes": total.freed_bytes,
     }))
     .into_response()
@@ -14158,6 +14640,9 @@ struct PathsBody {
 
 /// Does each path exist, and is it a directory?
 ///
+/// Only under the folders this node may name (`pathroots`), where an import
+/// could use it: any other path is answered like one that does not exist.
+///
 /// Used by the import wizard before it offers to move anything: a path that
 /// does not exist is the difference between an import and a pile of errors.
 async fn import_check_paths(
@@ -14168,23 +14653,42 @@ async fn import_check_paths(
 ) -> Response {
     let query = query.unwrap_or_default();
     guard!(state, headers, query);
-    let cfg = state.cfg();
-    let _ = cfg;
 
     let req: PathsBody = serde_json::from_str(&body).unwrap_or(PathsBody { paths: vec![] });
-    let results: Vec<serde_json::Value> = req
-        .paths
-        .iter()
-        .map(|p| {
-            let meta = std::fs::metadata(p);
-            serde_json::json!({
-                "path": p,
-                "exists": meta.is_ok(),
-                "is_dir": meta.map(|m| m.is_dir()).unwrap_or(false),
+    // It reads the disk, which a dead network mount can hold up: off the async
+    // workers, in one of the places of the folder listings.
+    let Some(slot) = crate::fslist::slot(&state).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": crate::fslist::BUSY})),
+        )
+            .into_response();
+    };
+    let st = state.clone();
+    let checked = crate::fslist::holding(slot, move || {
+        req.paths
+            .iter()
+            .map(|p| {
+                let meta = crate::pathroots::within_roots(&st, p)
+                    .ok()
+                    .and_then(|real| std::fs::metadata(real).ok());
+                serde_json::json!({
+                    "path": p,
+                    "exists": meta.is_some(),
+                    "is_dir": meta.is_some_and(|m| m.is_dir()),
+                })
             })
-        })
-        .collect();
-    Json(serde_json::json!({"results": results})).into_response()
+            .collect::<Vec<serde_json::Value>>()
+    })
+    .await;
+    match checked {
+        Ok(results) => Json(serde_json::json!({"results": results})).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
 }
 
 /// Measure the tunnel. Refuses when no server is configured rather than
@@ -16702,6 +17206,58 @@ const RESET_PRESERVED: &[(&str, &str)] = &[
     ("daemon", "data_dir"),
 ];
 
+/// A setting that protects the operator, carried across a reset when it is
+/// set to the value that protects: losing it opens something, and only at the
+/// next start. A value the start would refuse is not carried.
+type Protects = fn(&toml::Value) -> bool;
+const RESET_PROTECTIONS: &[(&str, &str, Protects)] = &[
+    ("", "announce_cleartext_passkey", |v| {
+        v.as_str() == Some("refuse")
+    }),
+    ("daemon", "dns_no_host_fallback", |v| {
+        v.as_bool() == Some(true)
+    }),
+    ("daemon", "private_files", |v| v.as_bool() == Some(true)),
+    ("daemon", "exit_probe", |v| v.as_bool() == Some(false)),
+    ("daemon", "allowed_hosts", |_| true),
+    ("race", "trusted_proxies", |_| true),
+    ("hoard", "trusted_proxies", |_| true),
+];
+
+/// `doc` with these keys of `section` set ("" is the top of the file), if the
+/// daemon would start on the result.
+fn with_kept_keys(doc: &str, section: &str, kv: &[(String, String)]) -> Option<String> {
+    let next = if section.is_empty() {
+        let lines: String = kv.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
+        format!("{lines}\n{doc}")
+    } else {
+        crate::tomledit::set_toml_table(doc, section, kv).ok()?
+    };
+    let cfg = toml::from_str::<Config>(&next).ok()?;
+    cfg.check().ok().map(|()| next)
+}
+
+/// What `before` sets that `after` does not say the same of, by name: the keys
+/// of a section the template has too, any other table by its own name (its
+/// keys are tracker hosts). Never a value.
+fn settings_not_kept(before: &toml::Value, after: &toml::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, value) in before.as_table().into_iter().flatten() {
+        let now = after.get(name);
+        match (value.as_table(), now.and_then(|n| n.as_table())) {
+            (Some(was), Some(now)) => out.extend(
+                was.iter()
+                    .filter(|(k, v)| now.get(*k) != Some(*v))
+                    .map(|(k, _)| format!("{name}.{k}")),
+            ),
+            _ if now != Some(value) => out.push(name.clone()),
+            _ => {}
+        }
+    }
+    out.sort();
+    out
+}
+
 /// Reset the configuration to the shipped template.
 ///
 /// The current file is backed up first, under a name carrying the instant, so
@@ -16726,8 +17282,26 @@ async fn post_settings_reset(
         )
             .into_response();
     };
-    let live: toml::Value =
-        toml::from_str(&current).unwrap_or(toml::Value::Table(Default::default()));
+    let empty = || toml::Value::Table(Default::default());
+    let parsed: Option<toml::Value> = toml::from_str(&current).ok();
+    // What is carried over is read from the file, or, when it does not parse,
+    // from the configuration that is running: taken from nothing, the reset
+    // would drop the key, the login and the folders of the operator it is
+    // meant to help.
+    let live = match &parsed {
+        Some(v) => v.clone(),
+        None => match toml::Value::try_from(&*state.cfg()) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!("[api] settings reset: cannot read the running configuration: {e}");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": "cannot read what the reset must keep: nothing was changed"})),
+                )
+                    .into_response();
+            }
+        },
+    };
 
     // Marked like the file written at first start: the template chooses no
     // network mode (`config::Network::mode_unconfirmed`).
@@ -16797,6 +17371,36 @@ async fn post_settings_reset(
         }
     }
 
+    let tls: Vec<(String, String)> = ["tls_cert", "tls_key"]
+        .iter()
+        .filter_map(|k| {
+            let v = live.get("daemon")?.get(k)?.as_str()?;
+            (!v.trim().is_empty()).then(|| (k.to_string(), crate::tomledit::quote_toml_key(v)))
+        })
+        .collect();
+    // Both or neither: one alone stops the start.
+    if tls.len() == 2 {
+        if let Some(next) = with_kept_keys(&doc, "daemon", &tls) {
+            doc = next;
+            kept.extend(tls.iter().map(|(k, _)| format!("daemon.{k}")));
+        }
+    }
+    for (section, key, protects) in RESET_PROTECTIONS {
+        let value = if section.is_empty() {
+            live.get(key)
+        } else {
+            live.get(section).and_then(|s| s.get(key))
+        };
+        let Some(value) = value.filter(|v| protects(v)) else {
+            continue;
+        };
+        let kv = [(key.to_string(), value.to_string())];
+        if let Some(next) = with_kept_keys(&doc, section, &kv) {
+            doc = next;
+            kept.push(format!("{section}.{key}").trim_start_matches('.').into());
+        }
+    }
+
     // An armed kill switch stays armed. The template is direct mode, where
     // the switch is deduced off, so the reset would otherwise open the way out
     // of the daemon's own requests the moment it is applied. Written
@@ -16828,7 +17432,15 @@ async fn post_settings_reset(
         )
             .into_response();
     }
-    if crate::cfgfile::write_edit(&state.config_path, &doc).is_err() {
+    // `write_edit` compares the folder lists with the file's, and an unreadable
+    // file has none. They come from the running configuration then, which no
+    // route changes either: the rule holds.
+    let written = if parsed.is_some() {
+        crate::cfgfile::write_edit(&state.config_path, &doc)
+    } else {
+        crate::cfgfile::write_atomic(&state.config_path, &doc)
+    };
+    if written.is_err() {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": "cannot write the config"})),
@@ -16840,7 +17452,17 @@ async fn post_settings_reset(
     }
     drop(writer);
 
-    let mut answer = serde_json::json!({"backup": backup, "preserved": kept, "status": "ok"});
+    // Everything else went back to the template: named, so that nothing the
+    // operator relied on goes without a word.
+    let written: toml::Value =
+        toml::from_str(&doc).unwrap_or(toml::Value::Table(Default::default()));
+    let mut answer = serde_json::json!({
+        "backup": backup,
+        "preserved": kept,
+        // An unreadable file: what it set besides is not known.
+        "reset": settings_not_kept(&parsed.unwrap_or_else(empty), &written),
+        "status": "ok",
+    });
     if was_armed {
         answer["note"] = serde_json::json!(
             "The kill switch was armed and stays armed ([daemon] kill_switch = true): the engines and the daemon's own requests stay off the network until the network mode is set again."
@@ -16989,6 +17611,7 @@ fn import_add(state: &AppState) -> crate::importer::AddFn {
             &engine_id,
             true,
             false,
+            r.dates,
         )?;
         let note = placed.isolated_in.as_ref().map(|dir| {
             format!(
@@ -18011,7 +18634,10 @@ fn interface_pin_allowed(supported: bool, body: &serde_json::Value) -> Result<()
             serde_json::Value::Object(m) => {
                 for (k, x) in m {
                     match x.as_str() {
-                        Some(s) if k.ends_with("bind_interface") && !s.trim().is_empty() => {
+                        Some(s)
+                            if k.ends_with("bind_interface")
+                                && !["", crate::config::NO_WAY_OUT].contains(&s.trim()) =>
+                        {
                             out.push(s.trim().to_string())
                         }
                         _ => named(x, out),
@@ -18046,7 +18672,12 @@ async fn post_network_mode(
     guard!(state, headers, query);
     let cfg = state.cfg();
 
-    let mut parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    // A save confirms the mode (`mode_unconfirmed` below): a body that cannot
+    // be read must not pass for one that changes nothing.
+    let mut parsed = match serde_json::from_str::<serde_json::Value>(&body) {
+        Ok(v) if v.is_object() => v,
+        _ => return bad_request("expected {mode, fields, extra_engines}"),
+    };
     if let Err(e) = interface_pin_allowed(typhon_engine::netpin::DEVICE_PIN_SUPPORTED, &parsed) {
         return bad_request(&e);
     }
@@ -18079,9 +18710,7 @@ async fn post_network_mode(
             m.insert(k.clone(), v.clone());
         }
     }
-    if parsed.is_object() || parsed.is_null() {
-        parsed["fields"] = merged;
-    }
+    parsed["fields"] = merged;
     let race_port = parsed
         .get("fields")
         .and_then(|f| f.get("race_listen_port"))
@@ -18346,9 +18975,7 @@ async fn post_network_mode(
                 out = crate::tomledit::delete_toml_key(&out, section, key);
             }
             for id in &extra_ids {
-                if let Some(next) = crate::tomledit::delete_agent_session_key(&out, id, key) {
-                    out = next;
-                }
+                out = crate::config::drop_engine_key(&out, id, key);
             }
         }
         out = crate::tomledit::set_toml_table(
@@ -18374,7 +19001,13 @@ async fn post_network_mode(
                     }
                 }
             }
-            if let Some(i) = e.get("bind_interface").and_then(|v| v.as_str()) {
+            // The stand-in for a way out that cannot be read is sent back by a
+            // save that changed something else: it is nobody's choice.
+            if let Some(i) = e
+                .get("bind_interface")
+                .and_then(|v| v.as_str())
+                .filter(|i| i.trim() != crate::config::NO_WAY_OUT)
+            {
                 if let Some(next) =
                     crate::tomledit::set_agent_session_key(&out, id, "bind_interface", &q(i))
                 {
@@ -20104,8 +20737,18 @@ fn canon_host(authority: &str) -> String {
 
 /// Names that cannot be a public DNS name an attacker controls: the ones a
 /// container, a router or a home network gives out. A name without a dot
-/// (`hydra-go`, `seedbox`) is one too.
-const LOCAL_SUFFIXES: [&str; 4] = [".local", ".lan", ".home.arpa", ".internal"];
+/// (`hydra-go`, `seedbox`) is one too. `.home` and `.localdomain` are given
+/// to nobody; `.ts.net` is Tailscale's, and its users write no record there.
+/// A name under a zone anyone can register (`.box`, so `fritz.box`) is not one.
+const LOCAL_SUFFIXES: [&str; 7] = [
+    ".local",
+    ".lan",
+    ".home.arpa",
+    ".internal",
+    ".home",
+    ".localdomain",
+    ".ts.net",
+];
 
 /// `authority` as a name to judge: lower case, port and brackets removed, one
 /// trailing dot removed (`evil.example.` is still a public name, `hydra-go.`
@@ -20126,8 +20769,8 @@ fn judged_host(authority: &str) -> String {
 ///
 /// Served: an IP literal (v4, or v6 in brackets), `localhost`, the host of
 /// `public_url`, a name in `[daemon] allowed_hosts`, any name without a dot (a
-/// container name) and the suffixes `.local`, `.lan`, `.home.arpa` and
-/// `.internal`. A request that names no host at all is not a browser
+/// container name) and the suffixes `.local`, `.lan`, `.home.arpa`,
+/// `.internal`, `.home`, `.localdomain` and `.ts.net`. A request that names no host at all is not a browser
 /// following a rebound name, and passes. Refused: the host as judged, so the
 /// answer can say what to add to `allowed_hosts`.
 pub(crate) fn host_refusal(
@@ -20174,7 +20817,7 @@ pub(crate) fn host_refused_response(host: &str) -> Response {
         StatusCode::FORBIDDEN,
         Json(serde_json::json!({
             "error": format!(
-                "host not allowed: add \"{host}\" to [daemon] allowed_hosts in the config file to reach the API under this name"
+                "host not allowed: to reach the API under this name, add it to the [daemon] section of the config file, as allowed_hosts = [\"{host}\"] (a list: [\"a\", \"b\"] for several), then restart"
             )
         })),
     )
@@ -20571,6 +21214,10 @@ mod api_fslist_bounds_tests;
 mod api_category_partial_tests;
 
 #[cfg(test)]
+#[path = "api_tag_write_tests.rs"]
+mod api_tag_write_tests;
+
+#[cfg(test)]
 #[path = "api_access_tests.rs"]
 mod api_access_tests;
 
@@ -20740,6 +21387,10 @@ mod api_wireguard_route_tests;
 mod api_release_check_identity_tests;
 
 #[cfg(test)]
+#[path = "api_node_fetch_tests.rs"]
+mod api_node_fetch_tests;
+
+#[cfg(test)]
 #[path = "api_job_view_tests.rs"]
 mod api_job_view_tests;
 
@@ -20749,11 +21400,64 @@ mod api_job_view_tests;
 #[path = "api_detail_panel_tests.rs"]
 mod api_detail_panel_tests;
 
-/// A node's numeric row fields are numbers or absent, never text the browser
-/// could be made to read as markup.
+/// A node's row fields keep their type: text only in the text fields.
 #[cfg(test)]
-mod fleet_row_numeric_fields {
-    use super::merge_pages;
+mod fleet_row_types {
+    use super::{merge_pages, typed_row, with_link_columns, ROW_STATES};
+    use serde_json::json;
+
+    const EVIL: &str = r#"<b class="x">"#;
+
+    #[test]
+    fn a_node_cannot_invent_a_state() {
+        let page = json!({"total": 1, "filtered": 1, "rows": [{"info_hash": "aa", "state": EVIL}]});
+        let merged = merge_pages(vec![page], "name", true, 0, 10);
+        assert_eq!(merged["rows"][0]["state"], "unknown");
+        for s in ROW_STATES {
+            assert_eq!(typed_row(json!({"state": s}))["state"], *s);
+        }
+    }
+
+    #[test]
+    fn text_travels_only_in_the_fields_that_hold_text() {
+        let row = typed_row(json!({
+            "name": EVIL, "injected_peers": EVIL, "a_field_of_tomorrow": EVIL,
+            "total_size": [EVIL], "save_path": {"x": EVIL}, "tags": ["ok", {"x": EVIL}, 3],
+        }));
+        assert_eq!(row["name"], EVIL, "a name is text, escaped by the page");
+        for k in [
+            "injected_peers",
+            "a_field_of_tomorrow",
+            "total_size",
+            "save_path",
+        ] {
+            assert!(row[k].is_null(), "{k} relayed as {}", row[k]);
+        }
+        assert_eq!(row["tags"], json!(["ok"]));
+        assert!(typed_row(json!({"tags": EVIL}))["tags"].is_null());
+    }
+
+    /// A row this build makes goes through untouched: a text field added to
+    /// `row::build` and not listed would otherwise vanish from merged lists.
+    #[test]
+    fn a_row_of_our_own_is_unchanged() {
+        let engine = json!({
+            "info_hash": "aa", "name": "n", "state": "seed_only", "save_path": "/d",
+            "error_msg": "e", "tracker_error": true, "tracker_error_msg": "m",
+            "tracker_error_class": "dead", "tracker_host": "t.example", "progress": 0.5,
+            "checking_progress": 0.25, "dht_swarm_seeds": 4, "dht_swarm_leechers": 5,
+            "dht_swarm_saturated": true, "swarm_counted": false,
+        });
+        let facts = crate::row::StoreFacts {
+            category: "c".into(),
+            tags: vec!["x".into()],
+            content_folder: Some(true),
+            ..Default::default()
+        };
+        let mut row = crate::row::build(&engine, &facts, "local-hoard");
+        with_link_columns(&mut row, None);
+        assert_eq!(typed_row(row.clone()), row);
+    }
 
     #[test]
     fn a_node_supplied_string_never_survives_in_a_numeric_row_field() {

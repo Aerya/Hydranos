@@ -517,6 +517,7 @@ impl EngineHost {
         // One set for the whole daemon: two engines can read the same disk.
         config.daemon.apply_recheck_limits();
         config.daemon.apply_read_cache();
+        config.daemon.apply_verify_on_upload();
         let mut n = 0;
         for local in config.local_engines() {
             if let Some(e) = self.get(&local.id) {
@@ -2057,7 +2058,19 @@ mod network_wiring_tests {
         let mut policy = announce_policy(&Config::default(), &s, &cfg_of(&s));
         let url = "https://tracker.invalid/announce";
         let request = |p: &crate::announce::policy::Policy, event| {
-            crate::announce::policy::prepare(p, url, IH, 16171, 0, 0, 5, event, None, None)
+            crate::announce::policy::prepare(
+                p,
+                url,
+                IH,
+                16171,
+                0,
+                0,
+                5,
+                event,
+                None,
+                None,
+                typhon_engine::tracker::http::Family::V4,
+            )
         };
         for proxy in ["", "i2p://unavailable", "socks5h://127.0.0.1:12345"] {
             policy.proxy = proxy.into();
@@ -2100,6 +2113,7 @@ mod network_wiring_tests {
             "started",
             None,
             None,
+            typhon_engine::tracker::http::Family::V4,
         )
         .expect("request");
         let out = typhon_engine::tracker::http::send_announce_on(
@@ -2143,6 +2157,7 @@ mod network_wiring_tests {
             "",
             None,
             None,
+            typhon_engine::tracker::http::Family::V4,
         )
         .unwrap();
         assert!(!http.url.contains("&ip="), "{}", http.url);
@@ -2157,6 +2172,7 @@ mod network_wiring_tests {
             "",
             None,
             None,
+            typhon_engine::tracker::http::Family::V4,
         )
         .unwrap();
         assert_eq!(udp.udp.unwrap().ip, 0);
@@ -2174,6 +2190,7 @@ mod network_wiring_tests {
             "",
             None,
             None,
+            typhon_engine::tracker::http::Family::V4,
         )
         .unwrap();
         assert_eq!(
@@ -2200,6 +2217,7 @@ mod network_wiring_tests {
             "",
             None,
             None,
+            typhon_engine::tracker::http::Family::V4,
         )
         .unwrap();
         let out = typhon_engine::tracker::udp::send_announce_on(
@@ -2367,9 +2385,20 @@ mod network_wiring_tests {
         });
         let policy = announce_policy(&Config::default(), &s, &c);
         assert_eq!(policy.device, GONE);
-        let req =
-            crate::announce::policy::prepare(&policy, &url, IH, 1, 0, 0, 0, "started", None, None)
-                .unwrap();
+        let req = crate::announce::policy::prepare(
+            &policy,
+            &url,
+            IH,
+            1,
+            0,
+            0,
+            0,
+            "started",
+            None,
+            None,
+            typhon_engine::tracker::http::Family::V4,
+        )
+        .unwrap();
         let pinned = typhon_engine::tracker::http::send_announce_on(
             &req.url,
             &req.user_agent,

@@ -9,6 +9,7 @@
 //! scrape for an announce. It starts nothing and stops nothing.
 //!
 //! It leaves exactly as the announces do: the engine's interface, its proxy,
+//! the address family (`enable_ipv6 = false`, `announce_ip_modes`),
 //! the tracker's passkey override, not at all to a plain-http tracker the
 //! announces refuse for its passkey (`announce_cleartext_passkey`), and not
 //! at all while the engine holds its
@@ -23,11 +24,12 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use typhon_engine::torrent::meta::InfoHash;
 use typhon_engine::torrent::TorrentManager;
+use typhon_engine::tracker::http::IpMode;
 use typhon_engine::tracker::scrape::{self as tscrape, ScrapeEntry, BATCH};
 
 use super::breaker::Breaker;
 use super::cache::Cache;
-use super::policy::{keyed_url, refusal, Policy};
+use super::policy::{ip_mode_for, keyed_url, refusal, Policy};
 
 /// First pass after the engine starts, then between passes.
 const FIRST: Duration = Duration::from_secs(90);
@@ -56,6 +58,15 @@ impl Target {
     fn endpoint(&self) -> String {
         match self {
             Target::Http(u) | Target::Udp(u) => super::breaker::endpoint(u),
+        }
+    }
+
+    /// The address family the announces to this tracker leave from
+    /// (`policy::prepare`).
+    fn ip_mode(&self, policy: &Policy) -> IpMode {
+        match self {
+            _ if policy.no_ipv6 => IpMode::V4,
+            Target::Http(u) | Target::Udp(u) => ip_mode_for(policy, u),
         }
     }
 }
@@ -172,7 +183,8 @@ async fn pass(
     let filled: usize = futures::stream::iter(groups)
         .map(|(target, hashes)| {
             let (device, proxy, ua) = (device.clone(), proxy.clone(), ua.clone());
-            async move { scrape_host(&target, &hashes, &ua, &device, &proxy).await }
+            let mode = target.ip_mode(policy);
+            async move { scrape_host(&target, &hashes, &ua, &device, &proxy, mode).await }
         })
         .buffer_unordered(HOSTS_AT_ONCE)
         .map(|entries| {
@@ -207,6 +219,7 @@ async fn scrape_host(
     ua: &str,
     device: &str,
     proxy: &str,
+    mode: IpMode,
 ) -> Vec<ScrapeEntry> {
     let mut out = Vec::new();
     for (i, batch) in hashes.chunks(BATCH).enumerate() {
@@ -214,9 +227,9 @@ async fn scrape_host(
             tokio::time::sleep(HOST_GAP).await;
         }
         let got = match target {
-            Target::Http(url) => tscrape::http_scrape_on(url, batch, ua, device, proxy).await,
+            Target::Http(url) => tscrape::http_scrape_in(url, batch, ua, device, proxy, mode).await,
             Target::Udp(url) => {
-                typhon_engine::tracker::udp::send_scrape_on(url, batch, device, proxy).await
+                typhon_engine::tracker::udp::send_scrape_on(url, batch, device, proxy, mode).await
             }
         };
         match got {
@@ -452,5 +465,88 @@ mod tests {
             .count(),
             10
         );
+    }
+
+    /// One torrent whose only tracker is `tracker`, scraped once by `policy`.
+    async fn scrape_once(tag: &str, tracker: &str, policy: &Policy) {
+        let root = std::env::temp_dir().join(format!("hydra-scrape-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::create_dir_all(root.join("resume")).unwrap();
+        let mgr = Arc::new(TorrentManager::new(
+            root.join("data").to_string_lossy().into_owned(),
+            root.join("resume").to_string_lossy().into_owned(),
+            Arc::new(typhon_engine::disk::DiskManager::new(16)),
+        ));
+        let mut t = format!("d8:announce{}:{tracker}4:info", tracker.len()).into_bytes();
+        t.extend_from_slice(b"d6:lengthi16384e4:name4:test12:piece lengthi16384e6:pieces20:");
+        t.extend_from_slice(&[0xCD; 20]);
+        t.extend_from_slice(b"ee");
+        mgr.add_torrent_bytes(&t, &root.join("data").to_string_lossy(), true, false)
+            .expect("added");
+        pass(
+            &mgr,
+            policy,
+            &Cache::default(),
+            &Breaker::default(),
+            &mut HashMap::new(),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// With IPv6 off for the engine, or a tracker pinned to IPv4, a scrape
+    /// leaves by IPv4 or not at all, as the announce does.
+    #[tokio::test]
+    async fn a_scrape_uses_the_address_family_of_the_announces() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut ports = Vec::new();
+        for ip in ["::1", "127.0.0.1"] {
+            let l = tokio::net::TcpListener::bind((ip, 0)).await.expect(ip);
+            ports.push(l.local_addr().unwrap().port());
+            let seen = hits.clone();
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = l.accept().await {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let mut b = [0u8; 2048];
+                    let _ = s.read(&mut b).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nd5:filesdee ")
+                        .await;
+                }
+            });
+        }
+        let v6 = format!("http://[::1]:{}/announce", ports[0]);
+        let v4 = format!("http://127.0.0.1:{}/announce", ports[1]);
+        let auto = Policy::default();
+        let off = Policy {
+            no_ipv6: true,
+            ..Default::default()
+        };
+        scrape_once("auto6", &v6, &auto).await;
+        assert_eq!(hits.swap(0, Ordering::SeqCst), 1, "control: IPv6 is on");
+        scrape_once("off6", &v6, &off).await;
+        assert_eq!(hits.swap(0, Ordering::SeqCst), 0, "scraped over IPv6");
+        scrape_once("off4", &v4, &off).await;
+        assert_eq!(hits.swap(0, Ordering::SeqCst), 1, "still scraped over IPv4");
+    }
+
+    /// The same for a `udp://` tracker.
+    #[tokio::test]
+    async fn a_udp_scrape_uses_the_address_family_of_the_announces() {
+        let l = tokio::net::UdpSocket::bind("[::1]:0").await.expect("::1");
+        let url = format!("udp://[::1]:{}/announce", l.local_addr().unwrap().port());
+        let off = Policy {
+            no_ipv6: true,
+            ..Default::default()
+        };
+        let mut b = [0u8; 64];
+        let got = tokio::select! {
+            _ = scrape_once("udp6", &url, &off) => None,
+            r = l.recv_from(&mut b) => Some(r.unwrap().0),
+        };
+        assert_eq!(got, None, "asked over IPv6");
     }
 }

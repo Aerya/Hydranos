@@ -15,49 +15,38 @@
 //!   4. Recv: req1_hash + req2_xor + RC4(VC + crypto_provide + padC + IA)
 //!   5. Send: RC4(VC + crypto_select + padD)
 
-use num_bigint::BigUint;
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use super::dh768;
 use super::rc4::Rc4;
+use super::resync::{read_past, PutBack};
 use crate::peer::transport::PeerTransport;
-
-/// How many inbound handshakes may be inside a Diffie-Hellman modpow at once:
-/// twice the cores. Past that they wait their turn, inside the handshake's
-/// own deadline, instead of all competing for the blocking pool; none is
-/// refused for it.
-fn dh_gate() -> &'static tokio::sync::Semaphore {
-    static GATE: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-    GATE.get_or_init(|| {
-        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-        tokio::sync::Semaphore::new((2 * cores).max(2))
-    })
-}
-
-/// The 768-bit MSE/PE prime, the same value libtorrent ships as its dh_prime.
-/// NOT RFC 2409 / Oakley group 1: the two share a long prefix and differ only in
-/// the last 24 hex digits, and *both* are valid 768-bit primes -- so swapping one
-/// for the other passes every sanity check and silently breaks every handshake,
-/// because S simply stops matching the peer's. Verified against live swarms:
-/// with this value Typhon completes MSE with qBittorrent 4.x/5.x and
-/// Transmission 4.x; with the Oakley value, zero handshakes succeed.
-const P_HEX: &str = "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A63A36210000000000090563";
-const G: u32 = 2;
 
 const VC: [u8; 8] = [0u8; 8];
 const CRYPTO_RC4: u32 = 0x02;
-/// The longest PadC the spec allows.
-const MAX_PAD_C: usize = 512;
+/// The longest padding the spec allows: PadA, PadB, PadC and PadD alike.
+const MAX_PAD: usize = 512;
+/// What always follows HASH('req1') before the initiator waits for us:
+/// HASH('req2') ^ HASH('req3'), VC, crypto_provide, len(PadC), len(IA).
+const AFTER_REQ1: usize = 20 + 8 + 4 + 2 + 2;
+/// What always follows ENCRYPT(VC) before the receiver waits for us:
+/// crypto_select, len(PadD), the BitTorrent handshake.
+const AFTER_VC: usize = 4 + 2 + 68;
 /// The longest initial payload read from an incoming peer. It carries the
-/// 68-byte BitTorrent handshake.
+/// 68-byte BitTorrent handshake, and may go on with its first messages.
 const MAX_IA: usize = 512;
 
-/// Result of MSE handshake — contains the initial payload (IA) if we're the receiver.
+/// Result of MSE handshake: what the peer's BitTorrent handshake said.
 pub struct MseHandshakeResult {
     pub peer_id: [u8; 20],
     pub info_hash: [u8; 20],
     pub fast_extension: bool,
     pub extended_protocol: bool,
+    /// What the initial payload (IA) held past the handshake: the start of the
+    /// peer's messages, already decrypted. To be read before the stream, and
+    /// not through its RC4. Always empty for an initiator.
+    pub early: Vec<u8>,
 }
 
 /// 0-512 random bytes (length uniform, content random), for PadA/PadB/PadC/PadD.
@@ -65,60 +54,39 @@ pub struct MseHandshakeResult {
 fn random_pad() -> Vec<u8> {
     use rand::{Rng, RngCore};
     let mut rng = rand::thread_rng();
-    let mut pad = vec![0u8; rng.gen_range(0..=MAX_PAD_C)];
+    let mut pad = vec![0u8; rng.gen_range(0..=MAX_PAD)];
     rng.fill_bytes(&mut pad);
     pad
 }
 
-fn get_prime() -> BigUint {
-    BigUint::parse_bytes(P_HEX.as_bytes(), 16).unwrap()
-}
+/// Our half of the exchange, made for one connection: 160 random bits.
+pub(crate) type PrivateKey = [u8; dh768::KEY_BYTES];
+/// A public key or a shared secret, as it is on the wire.
+pub(crate) type PublicKey = [u8; dh768::BYTES];
 
-fn gen_keypair() -> (BigUint, Vec<u8>) {
+fn gen_keypair() -> (PrivateKey, PublicKey) {
     use rand::RngCore;
-    // Generate 160-bit private key
-    let mut xa_bytes = [0u8; 20];
-    rand::thread_rng().fill_bytes(&mut xa_bytes);
-    keypair_from(&xa_bytes)
+    let mut key = [0u8; dh768::KEY_BYTES];
+    rand::thread_rng().fill_bytes(&mut key);
+    keypair_from(key)
 }
 
-/// The key pair of a given 160-bit private key.
-pub(crate) fn keypair_from(xa_bytes: &[u8; 20]) -> (BigUint, Vec<u8>) {
-    let p = get_prime();
-    let g = BigUint::from(G);
-    let xa = BigUint::from_bytes_be(xa_bytes);
-
-    // Ya = g^Xa mod P
-    let ya = g.modpow(&xa, &p);
-    let mut ya_bytes = ya.to_bytes_be();
-    // Pad to 96 bytes
-    while ya_bytes.len() < 96 {
-        ya_bytes.insert(0, 0);
-    }
-
-    (xa, ya_bytes)
+/// The key pair of a given private key.
+pub(crate) fn keypair_from(key: PrivateKey) -> (PrivateKey, PublicKey) {
+    (key, dh768::public_key(&key))
 }
 
 /// Whether a peer's public key lies in `2..=p-2`. With 0, 1, p-1 or anything
 /// from p up, the shared secret is a constant anyone can work out.
-fn check_public_key(their_pubkey: &[u8]) -> Result<(), String> {
-    let y = BigUint::from_bytes_be(their_pubkey);
-    let one = BigUint::from(1u32);
-    if y <= one || y >= get_prime() - one {
+pub(crate) fn check_public_key(their_pubkey: &PublicKey) -> Result<(), String> {
+    if dh768::is_degenerate(their_pubkey) {
         return Err("degenerate Diffie-Hellman public key".into());
     }
     Ok(())
 }
 
-pub(crate) fn compute_secret(their_pubkey: &[u8], our_privkey: &BigUint) -> Vec<u8> {
-    let p = get_prime();
-    let yb = BigUint::from_bytes_be(their_pubkey);
-    let s = yb.modpow(our_privkey, &p);
-    let mut s_bytes = s.to_bytes_be();
-    while s_bytes.len() < 96 {
-        s_bytes.insert(0, 0);
-    }
-    s_bytes
+pub(crate) fn compute_secret(their_pubkey: &PublicKey, our_privkey: &PrivateKey) -> PublicKey {
+    dh768::pow(their_pubkey, our_privkey)
 }
 
 // No caller today. Kept, not deleted: clearing lints is not the moment to drop code.
@@ -167,19 +135,14 @@ pub async fn handshake_outgoing_with(
     peer_id: &[u8; 20],
     rc4_only: bool,
 ) -> Result<(Rc4, Rc4, MseHandshakeResult), String> {
-    // DH modpow is ~1-3 ms of CPU. If run directly on a tokio worker thread,
-    // it blocks the reactor — with N concurrent dials we serialize those ms
-    // across workers and starve all other async tasks on those cores.
-    let (xa, ya_bytes) = tokio::task::spawn_blocking(gen_keypair)
-        .await
-        .map_err(|e| format!("spawn_blocking(gen_keypair): {}", e))?;
+    let (xa, ya_bytes) = gen_keypair();
     handshake_outgoing_keyed(stream, info_hash, peer_id, rc4_only, xa, ya_bytes).await
 }
 
 /// A fresh key pair whose public half starts with `first`: what one dial in
 /// 256 sends, made on demand so a test can aim at it.
 #[cfg(test)]
-pub(crate) fn gen_keypair_starting_with(first: u8) -> (BigUint, Vec<u8>) {
+pub(crate) fn gen_keypair_starting_with(first: u8) -> (PrivateKey, PublicKey) {
     loop {
         let (x, y) = gen_keypair();
         if y[0] == first {
@@ -195,11 +158,11 @@ pub(crate) async fn handshake_outgoing_keyed<S: AsyncRead + AsyncWrite + Unpin>(
     info_hash: &[u8; 20],
     peer_id: &[u8; 20],
     _rc4_only: bool,
-    xa: BigUint,
-    ya_bytes: Vec<u8>,
+    xa: PrivateKey,
+    ya_bytes: PublicKey,
 ) -> Result<(Rc4, Rc4, MseHandshakeResult), String> {
     // Step 1: Send Ya + PadA (0-512 random bytes), in one write.
-    let mut first = ya_bytes.clone();
+    let mut first = ya_bytes.to_vec();
     first.extend_from_slice(&random_pad());
     stream
         .write_all(&first)
@@ -214,14 +177,10 @@ pub(crate) async fn handshake_outgoing_keyed<S: AsyncRead + AsyncWrite + Unpin>(
         .map_err(|e| format!("step2 read Yb: {}", e))?;
     check_public_key(&yb_bytes)?;
 
-    // Step 3: Compute shared secret — offload modpow to blocking pool.
-    let s = {
-        let yb_vec = yb_bytes.to_vec();
-        let xa_clone = xa.clone();
-        tokio::task::spawn_blocking(move || compute_secret(&yb_vec, &xa_clone))
-            .await
-            .map_err(|e| format!("spawn_blocking(compute_secret): {}", e))?
-    };
+    // Step 3: Compute shared secret. Here and in the other three places, on the
+    // worker itself: about 0.05 ms, less than handing it to a blocking thread
+    // and being woken again.
+    let s = compute_secret(&yb_bytes, &xa);
     let skey = info_hash;
 
     // Step 4: Send HASH('req1', S)
@@ -283,38 +242,22 @@ pub(crate) async fn handshake_outgoing_keyed<S: AsyncRead + AsyncWrite + Unpin>(
     //
     // VC is eight zero bytes, so its ciphertext is exactly the first eight bytes
     // of our decrypt keystream. Derive that pattern from a throwaway key with
-    // the same inputs, then slide a window over the raw stream until it matches.
+    // the same inputs, then look for it in the raw stream.
     // `dec` is left untouched until the sync point is found, so its keystream
     // stays aligned with the real ciphertext.
-    const MAX_PAD_B: usize = 512;
     let expected_vc = {
         let mut probe = make_rc4_keys(b"keyB", &s, skey);
         let mut buf = VC;
         probe.process(&mut buf);
         buf
     };
-    let mut window = [0u8; 8];
-    stream
-        .read_exact(&mut window)
+    // The spec caps PadB at 512; past that the peer is not speaking MSE at us
+    // and reading further would hang on a hostile or desynced stream.
+    let past = read_past(stream, &expected_vc, MAX_PAD + VC.len(), AFTER_VC)
         .await
-        .map_err(|e| format!("step5 VC sync init: {}", e))?;
-    let mut slid = 0usize;
-    while window != expected_vc {
-        if slid >= MAX_PAD_B {
-            // Spec caps PadB at 512; past that the peer is not speaking MSE at
-            // us and reading further would hang on a hostile or desynced stream.
-            return Err(format!(
-                "VC not found after sliding {} bytes (PadB overrun)",
-                slid
-            ));
-        }
-        window.rotate_left(1);
-        stream
-            .read_exact(&mut window[7..8])
-            .await
-            .map_err(|e| format!("step5 VC slide: {}", e))?;
-        slid += 1;
-    }
+        .map_err(|e| format!("step5 VC sync: {}", e))?
+        .ok_or_else(|| format!("VC not found within {} bytes (PadB overrun)", MAX_PAD))?;
+    let stream = &mut PutBack::new(past, stream);
     // Synced. VC itself consumed eight bytes of keystream — burn them on the
     // real key so the reads below decrypt at the right offset.
     let mut vc_consume = VC;
@@ -343,6 +286,12 @@ pub(crate) async fn handshake_outgoing_keyed<S: AsyncRead + AsyncWrite + Unpin>(
     dec.process(&mut pad_len_buf);
     let pad_d_len = u16::from_be_bytes(pad_len_buf) as usize;
 
+    // The spec bounds PadD at 512 bytes, as it does PadC. A longer one is
+    // refused before it is allocated or read.
+    if pad_d_len > MAX_PAD {
+        return Err(format!("PadD of {pad_d_len} bytes, more than {MAX_PAD}"));
+    }
+
     // Read and discard padD
     if pad_d_len > 0 {
         let mut pad_d = vec![0u8; pad_d_len];
@@ -360,6 +309,8 @@ pub(crate) async fn handshake_outgoing_keyed<S: AsyncRead + AsyncWrite + Unpin>(
         .await
         .map_err(|e| format!("step6 read BT handshake: {}", e))?;
     dec.process(&mut hs_buf);
+    // The caller goes on with the stream itself.
+    stream.check_drained()?;
 
     // Parse BT handshake
     if hs_buf[0] != 19 || &hs_buf[1..20] != b"BitTorrent protocol" {
@@ -387,6 +338,7 @@ pub(crate) async fn handshake_outgoing_keyed<S: AsyncRead + AsyncWrite + Unpin>(
             info_hash: *info_hash,
             fast_extension: fast_ext,
             extended_protocol: ext_proto,
+            early: Vec::new(),
         },
     ))
 }
@@ -423,39 +375,8 @@ pub async fn handshake_incoming_with(
     info_hash_lookup: impl Fn(&[u8; 20]) -> Option<[u8; 20]>,
     rc4_only: bool,
 ) -> Result<(Rc4, Rc4, MseHandshakeResult), String> {
-    handshake_incoming_gated(
-        dh_gate(),
-        stream,
-        first_byte,
-        remaining_ya,
-        our_peer_id,
-        info_hash_lookup,
-        rc4_only,
-    )
-    .await
-}
-
-/// `handshake_incoming_with`, its two modpows taking a permit of `gate`.
-async fn handshake_incoming_gated(
-    gate: &tokio::sync::Semaphore,
-    stream: &mut PeerTransport,
-    first_byte: u8,
-    remaining_ya: &[u8],
-    our_peer_id: &(dyn Fn(&[u8; 20]) -> [u8; 20] + Sync),
-    info_hash_lookup: impl Fn(&[u8; 20]) -> Option<[u8; 20]>,
-    rc4_only: bool,
-) -> Result<(Rc4, Rc4, MseHandshakeResult), String> {
-    let (xb, yb_bytes) = {
-        let _permit = gate
-            .acquire()
-            .await
-            .map_err(|e| format!("dh gate: {}", e))?;
-        tokio::task::spawn_blocking(gen_keypair)
-            .await
-            .map_err(|e| format!("spawn_blocking(gen_keypair): {}", e))?
-    };
-    handshake_incoming_keyed_gated(
-        gate,
+    let (xb, yb_bytes) = gen_keypair();
+    handshake_incoming_ids(
         stream,
         first_byte,
         remaining_ya,
@@ -479,12 +400,11 @@ pub(crate) async fn handshake_incoming_keyed<S: AsyncRead + AsyncWrite + Unpin>(
     our_peer_id: &[u8; 20],
     info_hash_lookup: impl Fn(&[u8; 20]) -> Option<[u8; 20]>,
     rc4_only: bool,
-    xb: BigUint,
-    yb_bytes: Vec<u8>,
+    xb: PrivateKey,
+    yb_bytes: PublicKey,
 ) -> Result<(Rc4, Rc4, MseHandshakeResult), String> {
     let ours = *our_peer_id;
-    handshake_incoming_keyed_gated(
-        dh_gate(),
+    handshake_incoming_ids(
         stream,
         first_byte,
         remaining_ya,
@@ -497,82 +417,45 @@ pub(crate) async fn handshake_incoming_keyed<S: AsyncRead + AsyncWrite + Unpin>(
     .await
 }
 
+/// `handshake_incoming_keyed`, answering with the id `our_peer_id` gives for
+/// the torrent the exchange names.
 #[allow(clippy::too_many_arguments)]
-async fn handshake_incoming_keyed_gated<S: AsyncRead + AsyncWrite + Unpin>(
-    gate: &tokio::sync::Semaphore,
+async fn handshake_incoming_ids<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     first_byte: u8,
     remaining_ya: &[u8],
     our_peer_id: &(dyn Fn(&[u8; 20]) -> [u8; 20] + Sync),
     info_hash_lookup: impl Fn(&[u8; 20]) -> Option<[u8; 20]>,
     _rc4_only: bool,
-    xb: BigUint,
-    yb_bytes: Vec<u8>,
+    xb: PrivateKey,
+    yb_bytes: PublicKey,
 ) -> Result<(Rc4, Rc4, MseHandshakeResult), String> {
     // Reconstruct Ya from first_byte + remaining
-    let mut ya_bytes = vec![first_byte];
-    ya_bytes.extend_from_slice(remaining_ya);
-    if ya_bytes.len() < 96 {
-        let mut more = vec![0u8; 96 - ya_bytes.len()];
-        stream
-            .read_exact(&mut more)
-            .await
-            .map_err(|e| e.to_string())?;
-        ya_bytes.extend_from_slice(&more);
-    }
-    check_public_key(&ya_bytes[..96])?;
+    let mut ya_bytes: PublicKey = [0; dh768::BYTES];
+    ya_bytes[0] = first_byte;
+    let had = 1 + remaining_ya.len().min(dh768::BYTES - 1);
+    ya_bytes[1..had].copy_from_slice(&remaining_ya[..had - 1]);
+    stream
+        .read_exact(&mut ya_bytes[had..])
+        .await
+        .map_err(|e| e.to_string())?;
+    check_public_key(&ya_bytes)?;
 
     // Send Yb + PadB (0-512 random bytes), in one write.
-    let mut first = yb_bytes.clone();
+    let mut first = yb_bytes.to_vec();
     first.extend_from_slice(&random_pad());
     stream.write_all(&first).await.map_err(|e| e.to_string())?;
 
-    // Compute shared secret (offload modpow to blocking pool).
-    let s = {
-        let _permit = gate
-            .acquire()
-            .await
-            .map_err(|e| format!("dh gate: {}", e))?;
-        let ya_vec: Vec<u8> = ya_bytes[..96].to_vec();
-        let xb_clone = xb.clone();
-        tokio::task::spawn_blocking(move || compute_secret(&ya_vec, &xb_clone))
-            .await
-            .map_err(|e| format!("spawn_blocking(compute_secret): {}", e))?
-    };
+    let s = compute_secret(&ya_bytes, &xb);
 
-    // Read HASH('req1', S) - 20 bytes
-    // May need to skip PadA first — but we don't know its length.
-    // Read bytes until we find req1 hash match.
-    // Strategy: read 20 bytes at a time, check if it matches HASH('req1', S).
-    // PadA is 0-512 bytes. We'll buffer and scan.
+    // HASH('req1', S) marks the end of PadA, whose length is never sent. What
+    // is read past it is put back in front for the reads below.
     let expected_req1 = sha1_combine(b"req1", &s);
-
-    let mut scan_buf = Vec::with_capacity(512 + 20);
-    // We may have already consumed Ya (96 bytes). PadA follows.
-    // Read in chunks looking for req1 hash
-    let mut found_req1 = false;
-    let mut attempts = 0;
-    while attempts < 600 {
-        let mut byte = [0u8; 1];
-        stream
-            .read_exact(&mut byte)
-            .await
-            .map_err(|e| e.to_string())?;
-        scan_buf.push(byte[0]);
-        attempts += 1;
-
-        if scan_buf.len() >= 20 {
-            let tail = &scan_buf[scan_buf.len() - 20..];
-            if tail == expected_req1 {
-                found_req1 = true;
-                break;
-            }
-        }
-    }
-
-    if !found_req1 {
-        return Err("could not find req1 hash in MSE handshake".into());
-    }
+    let past = read_past(stream, &expected_req1, 600, AFTER_REQ1)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("could not find req1 hash in MSE handshake")?;
+    let stream = &mut PutBack::new(past, stream);
 
     // Read HASH('req2', SKEY) XOR HASH('req3', S) — 20 bytes
     let mut req2_xor_buf = [0u8; 20];
@@ -626,8 +509,8 @@ async fn handshake_incoming_keyed_gated<S: AsyncRead + AsyncWrite + Unpin>(
     let pad_c_len = u16::from_be_bytes(pad_c_len_buf) as usize;
     // The spec bounds PadC at 512 bytes. A longer one is refused before it is
     // allocated or read: the length field alone would reserve 64 KiB.
-    if pad_c_len > MAX_PAD_C {
-        return Err(format!("PadC of {pad_c_len} bytes, more than {MAX_PAD_C}"));
+    if pad_c_len > MAX_PAD {
+        return Err(format!("PadC of {pad_c_len} bytes, more than {MAX_PAD}"));
     }
 
     if pad_c_len > 0 {
@@ -646,12 +529,13 @@ async fn handshake_incoming_keyed_gated<S: AsyncRead + AsyncWrite + Unpin>(
         .map_err(|e| e.to_string())?;
     dec.process(&mut ia_len_buf);
     let ia_len = u16::from_be_bytes(ia_len_buf) as usize;
-    // IA is the peer's BitTorrent handshake, 68 bytes; at most 512 is read.
+    // IA is the peer's BitTorrent handshake, 68 bytes, and what it chose to
+    // send right behind it; at most 512 is read.
     if ia_len > MAX_IA {
         return Err(format!("IA of {ia_len} bytes, more than {MAX_IA}"));
     }
 
-    // Read IA (Initial Application data = BT handshake)
+    // Read IA (Initial Application data = BT handshake, maybe more)
     let mut ia = vec![0u8; ia_len];
     if ia_len > 0 {
         stream
@@ -692,6 +576,8 @@ async fn handshake_incoming_keyed_gated<S: AsyncRead + AsyncWrite + Unpin>(
         .map_err(|e| e.to_string())?;
 
     let theirs = their_handshake(stream, ia, Some(&mut dec), &skey).await?;
+    // The caller goes on with the stream itself.
+    stream.check_drained()?;
 
     Ok((enc, dec, theirs))
 }
@@ -699,7 +585,7 @@ async fn handshake_incoming_keyed_gated<S: AsyncRead + AsyncWrite + Unpin>(
 /// The peer's BitTorrent handshake: what came as IA, then whatever of it is
 /// still to come. MSE lets an initiator send it all afterwards, but not skip
 /// it: without one for the torrent whose key opened the connection, there is no
-/// peer to talk to.
+/// peer to talk to. What IA holds past it is returned in `early`.
 async fn their_handshake<S: AsyncRead + Unpin>(
     stream: &mut S,
     mut hs: Vec<u8>,
@@ -723,6 +609,7 @@ async fn their_handshake<S: AsyncRead + Unpin>(
     if hs[28..48] != skey[..] {
         return Err("handshake for another torrent than the key exchange".into());
     }
+    let early = hs.split_off(68);
     let mut peer_id = [0u8; 20];
     peer_id.copy_from_slice(&hs[48..68]);
     Ok(MseHandshakeResult {
@@ -730,6 +617,7 @@ async fn their_handshake<S: AsyncRead + Unpin>(
         info_hash: *skey,
         fast_extension: hs[27] & 0x04 != 0,
         extended_protocol: hs[25] & 0x10 != 0,
+        early,
     })
 }
 
@@ -764,17 +652,12 @@ mod crypto_tests {
         assert!(!s_a.is_empty());
     }
 
-    fn wire(y: &BigUint) -> Vec<u8> {
-        let b = y.to_bytes_be();
-        let mut out = vec![0u8; 96 - b.len()];
-        out.extend_from_slice(&b);
-        out
-    }
-
     /// 0, 1, p-1 and p and above give a secret known in advance.
     #[test]
     fn a_degenerate_public_key_is_refused() {
-        let p = get_prime();
+        use dh768::oracle::{prime, wire};
+        use num_bigint::BigUint;
+        let p = prime();
         let one = BigUint::from(1u32);
         for y in [
             BigUint::from(0u32),
@@ -954,7 +837,7 @@ mod crypto_tests {
 
     #[test]
     fn the_prime_is_the_one_every_client_uses() {
-        let p = get_prime();
+        let p = dh768::oracle::prime();
         // The MSE/PE modulus is 768 bits.
         assert_eq!(p.bits(), 768, "the shared modulus is the 768-bit MSE prime");
     }
@@ -988,7 +871,7 @@ mod crypto_tests {
             }
             dial.abort();
             assert!(
-                (96..=96 + MAX_PAD_C).contains(&n),
+                (96..=96 + MAX_PAD).contains(&n),
                 "Ya + PadA is 96..=608 bytes, got {n}"
             );
             lens.insert(n);
@@ -1142,6 +1025,23 @@ mod initial_handshake_tests {
         assert_eq!(got.peer_id, [9; 20]);
     }
 
+    /// ⭐ What IA carries past the handshake comes back as it was, and nothing
+    /// more is read from the stream for it.
+    #[tokio::test]
+    async fn what_ia_holds_past_the_handshake_is_returned() {
+        let hs = build_bt_handshake(&HASH, &[9; 20]);
+        for extra in [&b""[..], b"\0", b"\0\0\0\x01\x02"] {
+            let ia = [&hs[..], extra].concat();
+            let mut rest = &b"later"[..];
+            let got = their_handshake(&mut rest, ia, None, &HASH)
+                .await
+                .expect("accepted");
+            assert_eq!(got.peer_id, [9; 20]);
+            assert_eq!(got.early, extra);
+            assert_eq!(rest, b"later", "the stream was read");
+        }
+    }
+
     #[tokio::test]
     async fn a_missing_or_foreign_handshake_is_refused() {
         let nothing: &[u8] = &[];
@@ -1164,10 +1064,15 @@ mod crypto_method_tests {
 
     const SKEY: [u8; 20] = [0x42; 20];
 
-    /// A peer that answers the initiator by selecting `select`, then sends its
-    /// BitTorrent handshake as the method it picked would: RC4 only for the RC4
-    /// bit. What it was offered is sent back through `offered`.
     async fn answering_with(select: u32) -> Result<Vec<u32>, String> {
+        answering(select, 0).await
+    }
+
+    /// A peer that answers the initiator by selecting `select` and announcing
+    /// `pad_d` bytes of PadD, which it does not send, then sends its BitTorrent
+    /// handshake as the method it picked would: RC4 only for the RC4 bit. What
+    /// it was offered is sent back through `offered`.
+    async fn answering(select: u32, pad_d: u16) -> Result<Vec<u32>, String> {
         let (mut a, mut b) = tokio::io::duplex(8192);
         let (tx, rx) = tokio::sync::oneshot::channel();
         let peer = tokio::spawn(async move {
@@ -1194,7 +1099,7 @@ mod crypto_method_tests {
             let _ = tx.send(offered);
             let mut reply = VC.to_vec();
             reply.extend_from_slice(&select.to_be_bytes());
-            reply.extend_from_slice(&0u16.to_be_bytes());
+            reply.extend_from_slice(&pad_d.to_be_bytes());
             enc.process(&mut reply);
             b.write_all(&reply).await.unwrap();
             let mut hs = build_bt_handshake(&SKEY, &[9; 20]);
@@ -1225,6 +1130,20 @@ mod crypto_method_tests {
     #[tokio::test]
     async fn the_initiator_offers_rc4_alone_and_takes_it() {
         assert_eq!(answering_with(CRYPTO_RC4).await.unwrap(), vec![CRYPTO_RC4]);
+    }
+
+    /// A PadD longer than the spec's 512 bytes is refused on its length,
+    /// without waiting for a byte of it.
+    #[tokio::test]
+    async fn a_padd_longer_than_512_is_refused_on_its_length() {
+        for pad_d in [513, u16::MAX] {
+            let wait = std::time::Duration::from_secs(5);
+            let e = tokio::time::timeout(wait, answering(CRYPTO_RC4, pad_d))
+                .await
+                .expect("waited for the padding")
+                .expect_err("refused");
+            assert!(e.contains("PadD"), "refused for its PadD: {e}");
+        }
     }
 
     /// An initiator that offers only the plaintext method.
@@ -1282,59 +1201,158 @@ mod crypto_method_tests {
     }
 }
 
+/// Handshakes against a peer whose key exchange is worked out by `num-bigint`.
+/// With our own arithmetic at both ends, a fault in it would cancel out: both
+/// would agree on the same wrong secret, and no real client would.
 #[cfg(test)]
-mod n4_dh_gate_tests {
+mod foreign_arithmetic_tests {
     use super::*;
-    use std::time::Duration;
+    use dh768::oracle;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
 
-    /// With no permit free, an inbound handshake waits instead of computing;
-    /// once one is free it goes through (and is refused only by the usual
-    /// unknown-skey rule, not for having waited).
+    const SKEY: [u8; 20] = [0x5A; 20];
+    const US: [u8; 20] = [1; 20];
+    const THEM: [u8; 20] = [2; 20];
+
+    fn xor(a: [u8; 20], b: [u8; 20]) -> [u8; 20] {
+        std::array::from_fn(|i| a[i] ^ b[i])
+    }
+
+    /// The stream left after the handshake must start at the first byte of
+    /// what follows it, in both directions, or every message is garbage.
+    async fn both_ways<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: &mut S,
+        (mut enc, mut dec): (Rc4, Rc4),
+        say: &[u8],
+        hear: &[u8],
+    ) {
+        let mut out = say.to_vec();
+        enc.process(&mut out);
+        stream.write_all(&out).await.unwrap();
+        let mut got = vec![0; hear.len()];
+        stream.read_exact(&mut got).await.unwrap();
+        dec.process(&mut got);
+        assert_eq!(got, hear);
+    }
+
     #[tokio::test]
-    async fn n4_inbound_dh_waits_for_a_permit_and_is_not_refused() {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let at = l.local_addr().unwrap();
-        let dial = tokio::spawn(async move {
-            let s = tokio::net::TcpStream::connect(at).await.unwrap();
-            let mut t = PeerTransport::Tcp(s);
-            let _ = handshake_outgoing(&mut t, &[0x11; 20], &[7u8; 20]).await;
-        });
-        let (s, _) = l.accept().await.unwrap();
-        let mut t = PeerTransport::Tcp(s);
-        let mut ya = [0u8; 96];
-        t.read_exact(&mut ya).await.unwrap();
-        let gate = tokio::sync::Semaphore::new(0);
-        let waiting = tokio::time::timeout(
-            Duration::from_millis(300),
-            handshake_incoming_gated(
-                &gate,
-                &mut t,
+    async fn we_accept_a_peer_with_its_own_arithmetic() {
+        let mut rng = StdRng::seed_from_u64(4);
+        for (pad_a, pad_c) in [(0, 0), (1, 1), (19, 512), (20, 2), (256, 0), (512, 512)] {
+            let (mut ours, mut theirs) = tokio::io::duplex(8192);
+            let xa: PrivateKey = rng.gen();
+            let peer = tokio::spawn(async move {
+                let mut wire = oracle::public_key(&xa).to_vec();
+                wire.extend(vec![0xAA; pad_a]);
+                theirs.write_all(&wire).await.unwrap();
+                let mut yb = [0; 96];
+                theirs.read_exact(&mut yb).await.unwrap();
+                let s = oracle::pow(&yb, &xa);
+                let mut enc = make_rc4_keys(b"keyA", &s, &SKEY);
+                let mut dec = make_rc4_keys(b"keyB", &s, &SKEY);
+                let mut tail = VC.to_vec();
+                tail.extend(CRYPTO_RC4.to_be_bytes());
+                tail.extend((pad_c as u16).to_be_bytes());
+                tail.extend(vec![0; pad_c]);
+                tail.extend(68u16.to_be_bytes());
+                tail.extend(build_bt_handshake(&SKEY, &THEM));
+                // Said at once behind the handshake, as clients do.
+                tail.extend(b"first message");
+                enc.process(&mut tail);
+                let mut wire = sha1_combine(b"req1", &s).to_vec();
+                wire.extend(xor(sha1_combine(b"req2", &SKEY), sha1_combine(b"req3", &s)));
+                wire.extend(tail);
+                theirs.write_all(&wire).await.unwrap();
+                // PadB, then the encrypted VC.
+                let mut vc = VC;
+                dec.process(&mut vc);
+                let mut seen = Vec::new();
+                while !seen.ends_with(&vc) {
+                    seen.push(theirs.read_u8().await.unwrap());
+                }
+                let mut head = [0; 6];
+                theirs.read_exact(&mut head).await.unwrap();
+                dec.process(&mut head);
+                assert_eq!(head[..4], CRYPTO_RC4.to_be_bytes());
+                let mut rest = vec![0; u16::from_be_bytes([head[4], head[5]]) as usize + 68];
+                theirs.read_exact(&mut rest).await.unwrap();
+                dec.process(&mut rest);
+                assert_eq!(rest[rest.len() - 68..], build_bt_handshake(&SKEY, &US));
+                both_ways(&mut theirs, (enc, dec), b"", b"and ours").await;
+            });
+            let mut ya = [0; 96];
+            ours.read_exact(&mut ya).await.unwrap();
+            let (xb, yb) = gen_keypair();
+            let known = sha1_combine(b"req2", &SKEY);
+            let (enc, dec, hs) = handshake_incoming_keyed(
+                &mut ours,
                 ya[0],
                 &ya[1..],
-                &|_: &[u8; 20]| [2u8; 20],
-                |_| None,
+                &US,
+                |h| (*h == known).then_some(SKEY),
                 false,
-            ),
-        )
-        .await;
-        assert!(waiting.is_err(), "no permit free: the handshake must wait");
-        gate.add_permits(1);
-        let done = tokio::time::timeout(
-            Duration::from_secs(20),
-            handshake_incoming_gated(
-                &gate,
-                &mut t,
-                ya[0],
-                &ya[1..],
-                &|_: &[u8; 20]| [2u8; 20],
-                |_| None,
-                false,
-            ),
-        )
-        .await
-        .expect("a permit is free: the handshake proceeds");
-        let err = done.err().expect("unknown skey is refused");
-        assert!(err.contains("info_hash"), "refused for the skey: {err}");
-        dial.abort();
+                xb,
+                yb,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("PadA {pad_a}, PadC {pad_c}: {e}"));
+            assert_eq!((hs.peer_id, hs.info_hash), (THEM, SKEY));
+            both_ways(&mut ours, (enc, dec), b"and ours", b"first message").await;
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn we_dial_a_peer_with_its_own_arithmetic() {
+        let mut rng = StdRng::seed_from_u64(5);
+        for (pad_b, pad_d) in [(0, 0), (1, 1), (7, 512), (8, 2), (256, 0), (512, 512)] {
+            let (mut ours, mut theirs) = tokio::io::duplex(8192);
+            let xb: PrivateKey = rng.gen();
+            let peer = tokio::spawn(async move {
+                let mut ya = [0; 96];
+                theirs.read_exact(&mut ya).await.unwrap();
+                let mut wire = oracle::public_key(&xb).to_vec();
+                wire.extend(vec![0xBB; pad_b]);
+                theirs.write_all(&wire).await.unwrap();
+                let s = oracle::pow(&ya, &xb);
+                let mut enc = make_rc4_keys(b"keyB", &s, &SKEY);
+                let mut dec = make_rc4_keys(b"keyA", &s, &SKEY);
+                // PadA, then HASH('req1', S).
+                let mut seen = Vec::new();
+                while !seen.ends_with(&sha1_combine(b"req1", &s)) {
+                    seen.push(theirs.read_u8().await.unwrap());
+                }
+                let mut named = [0; 20];
+                theirs.read_exact(&mut named).await.unwrap();
+                assert_eq!(
+                    xor(named, sha1_combine(b"req3", &s)),
+                    sha1_combine(b"req2", &SKEY)
+                );
+                let mut head = [0; 14];
+                theirs.read_exact(&mut head).await.unwrap();
+                dec.process(&mut head);
+                assert_eq!(head[..8], VC);
+                let mut rest = vec![0; u16::from_be_bytes([head[12], head[13]]) as usize + 70];
+                theirs.read_exact(&mut rest).await.unwrap();
+                dec.process(&mut rest);
+                assert_eq!(rest[rest.len() - 68..], build_bt_handshake(&SKEY, &US));
+                let mut tail = VC.to_vec();
+                tail.extend(CRYPTO_RC4.to_be_bytes());
+                tail.extend((pad_d as u16).to_be_bytes());
+                tail.extend(vec![0; pad_d]);
+                tail.extend(build_bt_handshake(&SKEY, &THEM));
+                tail.extend(b"first message");
+                enc.process(&mut tail);
+                theirs.write_all(&tail).await.unwrap();
+                both_ways(&mut theirs, (enc, dec), b"", b"and ours").await;
+            });
+            let (xa, ya) = gen_keypair();
+            let (enc, dec, hs) = handshake_outgoing_keyed(&mut ours, &SKEY, &US, false, xa, ya)
+                .await
+                .unwrap_or_else(|e| panic!("PadB {pad_b}, PadD {pad_d}: {e}"));
+            assert_eq!((hs.peer_id, hs.info_hash), (THEM, SKEY));
+            both_ways(&mut ours, (enc, dec), b"and ours", b"first message").await;
+            peer.await.unwrap();
+        }
     }
 }

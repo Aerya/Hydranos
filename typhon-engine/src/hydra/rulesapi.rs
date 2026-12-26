@@ -561,7 +561,7 @@ pub async fn preview(
 /// and the convergence check exactly as the event will run them, minus the
 /// cap, which an event of one torrent never reaches.
 fn preview_completion(state: &AppState, w: &Workflow) -> Result<serde_json::Value, String> {
-    let mut facts = gather_all(state, rulesrun::Want::of(w));
+    let mut facts = gather_all(state, rulesrun::Want::of(w))?;
     facts.retain(|f| f.progress < 100.0);
     let unbounded = Workflow {
         cap: usize::MAX,
@@ -593,7 +593,7 @@ fn preview_completion(state: &AppState, w: &Workflow) -> Result<serde_json::Valu
 /// the closest stand-in for what keeps arriving, judged by the filter and the
 /// convergence check exactly as the event will judge each new one.
 fn preview_added(state: &AppState, w: &Workflow) -> Result<serde_json::Value, String> {
-    let mut facts = gather_all(state, rulesrun::Want::of(w));
+    let mut facts = gather_all(state, rulesrun::Want::of(w))?;
     facts.retain(|f| f.added_age < RECENT_ADD_SECS);
     let unbounded = Workflow {
         cap: usize::MAX,
@@ -622,8 +622,8 @@ fn preview_added(state: &AppState, w: &Workflow) -> Result<serde_json::Value, St
 /// The window `preview_added` samples: a day of arrivals.
 const RECENT_ADD_SECS: f64 = 86400.0;
 
-/// Facts for every engine this node runs.
-fn gather_all(state: &AppState, want: rulesrun::Want) -> Vec<rules::Facts> {
+/// Facts for every engine this node runs, or why they cannot be read.
+fn gather_all(state: &AppState, want: rulesrun::Want) -> Result<Vec<rules::Facts>, String> {
     gather_all_with(state, &std::collections::HashMap::new(), want)
 }
 
@@ -666,7 +666,7 @@ const PENDING_SAMPLE: usize = 200;
 fn decide(state: &AppState, w: &Workflow, persist: bool) -> Result<Decision, String> {
     let now = crate::store::now_secs();
     if !rules::needs_link_scan(&w.when) {
-        let mut facts = gather_all(state, rulesrun::Want::of(w));
+        let mut facts = gather_all(state, rulesrun::Want::of(w))?;
         rulesrun::fill_tag_ages(&state.store, &w.when, &mut facts, now)?;
         let timed = rulesrun::track_since(&state.store, w, &facts, now, persist)?;
         let (matches, report) = rulesrun::evaluate_with(w, &facts, timed.as_ref())?;
@@ -696,7 +696,7 @@ fn decide(state: &AppState, w: &Workflow, persist: bool) -> Result<Decision, Str
         mut measured_at,
         links,
     } = rulesrun::links_from_measured(&cat, measured);
-    let mut facts = gather_all_with(state, &links, rulesrun::Want::of(w));
+    let mut facts = gather_all_with(state, &links, rulesrun::Want::of(w))?;
     rulesrun::fill_tag_ages(&state.store, &w.when, &mut facts, now)?;
     let timed = rulesrun::track_since(&state.store, w, &facts, now, persist)?;
     let (first, _) = rulesrun::evaluate_with(w, &facts, timed.as_ref())?;
@@ -766,11 +766,17 @@ fn pending_of(
     }
 }
 
+/// `gather_all`, with the link facts of a pass that has them.
+///
+/// ⭐ What the store could not say is not "no tag, no category, not paused",
+/// which a condition such as "does not have the tag keep" would take: a read
+/// that fails is an error, and a torrent the store has no readable row for is
+/// left out. It is judged again at the next pass.
 fn gather_all_with(
     state: &AppState,
     links: &std::collections::HashMap<String, crate::linkindex::LinkFacts>,
     want: rulesrun::Want,
-) -> Vec<rules::Facts> {
+) -> Result<Vec<rules::Facts>, String> {
     let ids: Vec<String> = state
         .engines
         .engines()
@@ -784,10 +790,17 @@ fn gather_all_with(
     // `gather` takes no connection: nothing after the rows needs one.
     let mut out = Vec::new();
     for id in ids {
-        let stored = state.store.workflow_facts(&id).unwrap_or_default();
-        out.extend(rulesrun::gather(&state.engines, &stored, &id, links, want));
+        let stored = state
+            .store
+            .workflow_facts(&id)
+            .map_err(|e| format!("the torrents of {id} cannot be read: {e}"))?;
+        out.extend(
+            rulesrun::gather(&state.engines, &stored, &id, links, want)
+                .into_iter()
+                .filter(|f| stored.contains_key(&f.info_hash)),
+        );
     }
-    out
+    Ok(out)
 }
 
 /// Whether the query asks for a dry run.
@@ -960,8 +973,8 @@ fn apply_matches(
         matches,
         links,
         report,
-        &|engine: &str, hash: &str, category: &str, allow: bool| {
-            crate::api::queue_category_graduation(state, engine, hash, category, allow)
+        &|engine: &str, hash: &str, category: &str, to: &str, allow: bool| {
+            crate::api::queue_category_graduation(state, engine, hash, category, to, allow)
         },
         timed,
     );
@@ -970,8 +983,9 @@ fn apply_matches(
 /// Is this torrent still one the rule deletes, judged on its facts as they are
 /// NOW and on the pass's own record of its `for` conditions? The decision may
 /// be minutes old when the action comes; a torrent that no longer matches is
-/// left alone. `None` when its facts cannot be read (it is gone from its
-/// engine): the action goes the way it always did.
+/// left alone. `None` when its facts cannot be read (the store does not
+/// answer, or the torrent is gone from its engine): nothing says it still
+/// matches, so it is left alone too.
 fn still_deletes(
     state: &AppState,
     w: &Workflow,
@@ -1007,9 +1021,10 @@ fn still_deletes(
     )
 }
 
-/// How a graduation is queued (engine, hash, category, allow breaking
-/// hardlinks): `api::queue_category_graduation`, or a stand-in in a test.
-type QueueGraduation<'a> = dyn Fn(&str, &str, &str, bool) -> Result<(), String> + 'a;
+/// How a graduation is queued (engine, hash, category, target engine or empty,
+/// allow breaking hardlinks): `api::queue_category_graduation`, or a stand-in
+/// in a test.
+type QueueGraduation<'a> = dyn Fn(&str, &str, &str, &str, bool) -> Result<(), String> + 'a;
 
 /// `apply_matches`, with the way a graduation is queued given.
 ///
@@ -1075,8 +1090,8 @@ fn apply_matches_inner(
     // A label is only what it says when the engine holds torrents of that mode.
     let category_hook =
         |engine: &str, category: &str| crate::api::check_category_label(state, engine, category);
-    let graduate_hook = |engine: &str, hash: &str, category: &str, allow: bool| {
-        let queued = queue_graduation(engine, hash, category, allow);
+    let graduate_hook = |engine: &str, hash: &str, category: &str, to: &str, allow: bool| {
+        let queued = queue_graduation(engine, hash, category, to, allow);
         budget.record(queued.is_ok());
         queued
     };
@@ -1108,21 +1123,21 @@ fn apply_matches_inner(
 
         // The last look: a delete is acted on only if the torrent still
         // matches on facts read now, not on those of the scan.
-        if m.actions.iter().any(rules::Action::is_delete)
-            && still_deletes(state, w, m, timed) == Some(false)
-        {
-            report.skipped += 1;
-            report.stale += 1;
-            let store = state.store.lock().unwrap();
-            rulesrun::log(
-                &store,
-                w,
-                m,
-                &action_name,
-                "skipped",
-                "no longer matches the rule: its facts changed since the decision",
-            );
-            continue;
+        if m.actions.iter().any(rules::Action::is_delete) {
+            let why = match still_deletes(state, w, m, timed) {
+                Some(true) => None,
+                Some(false) => {
+                    report.stale += 1;
+                    Some("no longer matches the rule: its facts changed since the decision")
+                }
+                None => Some("not deleted: its facts cannot be read now"),
+            };
+            if let Some(why) = why {
+                report.skipped += 1;
+                let store = state.store.lock().unwrap();
+                rulesrun::log(&store, w, m, &action_name, "skipped", why);
+                continue;
+            }
         }
 
         match rulesrun::apply(
@@ -1316,6 +1331,13 @@ async fn tick(state: &AppState, now: i64) {
 /// removed in the meantime does not keep a row alive.
 const EVENT_PATIENCE_SECS: i64 = 3600;
 
+/// How long an event waits for a webhook receiver or a tracker list that has
+/// just failed (`rulesrun::must_wait`). An event is run once: without the wait,
+/// every torrent of that minute would lose its notification, and the actions
+/// after it, to a receiver that was only restarting. Bounded, because the
+/// event's other workflows wait with it.
+const EVENT_RECEIVER_PATIENCE_SECS: i64 = 600;
+
 /// One at a time. The listener and the timer both drain the queue, and two
 /// drains reading the same rows would run the same completion twice.
 static EVENT_DRAIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1450,15 +1472,27 @@ fn run_events_at(state: &AppState, now: i64) -> usize {
             None
         };
         if let Some(f) = facts {
+            // Everything is decided before anything is done: an event that
+            // waits is run again whole.
+            let mut decided = Vec::new();
             for w in listening {
                 match rulesrun::evaluate(w, std::slice::from_ref(&f)) {
-                    Ok((matches, mut report)) => {
-                        apply_matches(state, w, &matches, &Default::default(), &mut report, None)
-                    }
+                    Ok((matches, report)) => decided.push((w, matches, report)),
                     Err(e) => {
                         tracing::warn!(workflow = %w.name, error = %e, "event workflow will not compile, skipped")
                     }
                 }
+            }
+            let waits = decided
+                .iter()
+                .flat_map(|(_, matches, _)| matches)
+                .flat_map(|m| &m.actions)
+                .any(rulesrun::must_wait);
+            if waits && now - ev.at < EVENT_RECEIVER_PATIENCE_SECS {
+                continue;
+            }
+            for (w, matches, mut report) in decided {
+                apply_matches(state, w, &matches, &Default::default(), &mut report, None);
             }
         }
         if let Ok(store) = state.store.lock() {
@@ -2305,6 +2339,7 @@ mod event_tests {
             "hoard",
             true,
             false,
+            Default::default(),
         )
         .expect("added");
         assert_eq!(waiting(&s), 0);
@@ -2648,8 +2683,8 @@ mod event_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A graduation moves a torrent to the engine of the OTHER mode. A
-    /// category of the mode the torrent is already in, or one that does not
+    /// With no engine named, a graduation moves a torrent to the engine of the
+    /// OTHER mode. A category of the mode the torrent is already in, or one that does not
     /// exist, is refused for that torrent with the reason, and queues nothing.
     #[tokio::test]
     async fn a_graduate_action_into_the_same_mode_or_no_category_queues_nothing() {
@@ -3130,6 +3165,65 @@ mod event_tests {
         );
     }
 
+    /// An event is run once, so one that comes while its webhook receiver is
+    /// left alone after a failure waits for it, instead of being used up on a
+    /// notification nobody tries to send. Not for ever: past the patience it is
+    /// run all the same, and the activity says the webhook was not sent.
+    #[tokio::test]
+    async fn an_event_waits_for_a_receiver_that_has_just_failed() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/hook",
+            listener.local_addr().unwrap().port()
+        );
+        std::thread::spawn(move || {
+            while let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 16384];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let s = st("wf-ev-receiver");
+        save_wf_then(
+            &s,
+            "added",
+            serde_json::json!([{"type": "webhook", "url": url}]),
+        )
+        .await;
+        // Off the runtime's thread: the webhook client is a blocking one.
+        async fn drain(s: &TestState, at: i64) -> usize {
+            let state = s.state.clone();
+            tokio::task::spawn_blocking(move || run_events_at(&state, at))
+                .await
+                .unwrap()
+        }
+        let last = |s: &TestState| {
+            let act = s.state.store.lock().unwrap().workflow_activity(10).unwrap();
+            act.first().map(|a| a.outcome.clone())
+        };
+        let now = crate::store::now_secs();
+
+        add(&s, "while-resting");
+        rulesrun::rest_webhook(&url);
+        assert_eq!(drain(&s, now).await, 0, "it waits");
+        assert_eq!((waiting(&s), last(&s)), (1, None));
+
+        rulesrun::wake_webhook(&url);
+        assert_eq!(drain(&s, now).await, 1);
+        assert_eq!((waiting(&s), last(&s)), (0, Some("applied".into())));
+
+        add(&s, "still-resting");
+        rulesrun::rest_webhook(&url);
+        let late = crate::store::now_secs() + EVENT_RECEIVER_PATIENCE_SECS + 1;
+        assert_eq!(drain(&s, late).await, 1, "past the patience");
+        assert_eq!(waiting(&s), 0);
+        let act = s.state.store.lock().unwrap().workflow_activity(10).unwrap();
+        assert_eq!(act.iter().filter(|a| a.outcome == "failed").count(), 1);
+    }
+
     /// With no completion workflow the queue must not grow: every event is
     /// cleared, not kept for a workflow that may never exist.
     #[tokio::test]
@@ -3501,7 +3595,7 @@ mod one_number_tests {
         assert_eq!(order, vec![xseed.as_str(), two.as_str(), one.as_str()]);
 
         // The workflow facts.
-        let facts = gather_all(&s.state, Default::default());
+        let facts = gather_all(&s.state, Default::default()).unwrap();
         let ratio_of = |h: &str| {
             facts
                 .iter()
@@ -3516,7 +3610,7 @@ mod one_number_tests {
         // And the qBittorrent API, since 4.4: it answered 0 for every torrent
         // until then (the 3.x key spelling it reproduced, see qbitrow.rs).
         // *arr acts on this number, so it is the same one as everywhere else.
-        let qbit = serde_json::Value::Array(crate::api::engine_qbit_rows(
+        let qbit = serde_json::json!(crate::api::engine_qbit_rows(
             &s.state, "hoard", 0, None, None,
         ));
         let qbit = by_hash(&qbit, "hash");
@@ -3851,3 +3945,11 @@ mod graduate_cap_tests;
 #[cfg(test)]
 #[path = "rulesapi_delete_files_tests.rs"]
 mod delete_files_tests;
+
+#[cfg(test)]
+#[path = "rulesapi_unreadable_tests.rs"]
+mod unreadable_tests;
+
+#[cfg(test)]
+#[path = "rulesapi_graduate_engine_tests.rs"]
+mod graduate_engine_tests;

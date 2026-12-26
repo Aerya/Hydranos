@@ -569,9 +569,22 @@ impl RoutingTable {
         }
         res
     }
+    /// The node known under this id AT this address. Any host can be listed
+    /// under any id: what one does at another address says nothing about the
+    /// node of the table.
+    fn get_at(&mut self, id: &Id20, addr: SocketAddr, refresh: bool) -> Option<&mut RoutingTableNode> {
+        if self.buckets.get_mut(id, false)?.addr != addr {
+            return None;
+        }
+        self.buckets.get_mut(id, refresh)
+    }
+
     /// Forgets a node, e.g. one that answered with another id than the one
     /// it was listed under.
-    pub fn remove_node(&mut self, id: &Id20) -> bool {
+    pub fn remove_node(&mut self, id: &Id20, addr: SocketAddr) -> bool {
+        if self.get_at(id, addr, false).is_none() {
+            return false;
+        }
         let removed = self.buckets.remove(id);
         if removed {
             self.size = self.size.saturating_sub(1);
@@ -579,8 +592,8 @@ impl RoutingTable {
         removed
     }
 
-    pub fn mark_outgoing_request(&mut self, id: &Id20) -> bool {
-        let r = match self.buckets.get_mut(id, false) {
+    pub fn mark_outgoing_request(&mut self, id: &Id20, addr: SocketAddr) -> bool {
+        let r = match self.get_at(id, addr, false) {
             Some(r) => r,
             None => return false,
         };
@@ -588,8 +601,8 @@ impl RoutingTable {
         true
     }
 
-    pub fn mark_response(&mut self, id: &Id20) -> bool {
-        let r = match self.buckets.get_mut(id, true) {
+    pub fn mark_response(&mut self, id: &Id20, addr: SocketAddr) -> bool {
+        let r = match self.get_at(id, addr, true) {
             Some(r) => r,
             None => return false,
         };
@@ -597,8 +610,8 @@ impl RoutingTable {
         true
     }
 
-    pub fn mark_error(&mut self, id: &Id20) -> bool {
-        let r = match self.buckets.get_mut(id, false) {
+    pub fn mark_error(&mut self, id: &Id20, addr: SocketAddr) -> bool {
+        let r = match self.get_at(id, addr, false) {
             Some(r) => r,
             None => return false,
         };
@@ -777,9 +790,10 @@ mod tests {
         let mut table = RoutingTable::new(random_id_20(), None);
         let (a, b) = (random_id_20(), random_id_20());
         table.add_node(a, addr([192, 0, 2, 7], 1000));
-        table.mark_outgoing_request(&a);
-        table.mark_error(&a);
-        table.mark_error(&a);
+        let at = addr([192, 0, 2, 7], 1000);
+        table.mark_outgoing_request(&a, at);
+        table.mark_error(&a, at);
+        table.mark_error(&a, at);
         table.add_node(b, addr([192, 0, 2, 7], 2000));
         assert!(table.iter().any(|n| n.id() == b));
     }
@@ -789,8 +803,10 @@ mod tests {
         let mut table = RoutingTable::new(random_id_20(), None);
         let a = random_id_20();
         table.add_node(a, addr([192, 0, 2, 7], 1000));
-        assert!(table.remove_node(&a));
-        assert!(!table.remove_node(&a));
+        let at = addr([192, 0, 2, 7], 1000);
+        assert!(!table.remove_node(&a, addr([192, 0, 2, 8], 1000)));
+        assert!(table.remove_node(&a, at));
+        assert!(!table.remove_node(&a, at));
         assert_eq!(table.len(), 0);
         assert_eq!(table.iter().count(), 0);
     }

@@ -134,29 +134,58 @@ impl RateBucket {
         self.generation.load(Ordering::Relaxed)
     }
 
-    /// Book `n` bytes no earlier than `not_before` (ns since `BASE`), and
-    /// answer when they may go. Unlimited answers `not_before`.
+    /// Book `n` bytes at `now` (ns since `BASE`), and answer when they may go.
+    /// Unlimited answers `now`.
     ///
-    /// GCRA: the bytes may go at `max(not_before, TAT - tau)`, and the TAT then
-    /// moves `n / rate` past whichever is later of itself and that instant.
-    /// `tau` is the burst, in time.
-    fn reserve(&self, n: u64, not_before: u64) -> u64 {
+    /// GCRA: the bytes may go at `max(now, TAT - tau)`, and the TAT then moves
+    /// `n / rate` past whichever is later of itself and that instant. `tau` is
+    /// the burst, in time.
+    fn reserve(&self, n: u64, now: u64) -> u64 {
         let rate = self.rate() as u128;
         if rate == 0 {
-            return not_before;
+            return now;
         }
         let cost = (n as u128 * 1_000_000_000 / rate) as u64;
         let burst = (rate * BURST_WINDOW_NS / 1_000_000_000).max(MIN_BURST_BYTES);
         let tau = (burst * 1_000_000_000 / rate) as u64;
-        let mut send = not_before;
+        let mut send = now;
         let _ = self
             .tat
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |tat| {
-                let s = not_before.max(tat.saturating_sub(tau));
+                let s = now.max(tat.saturating_sub(tau));
                 send = s;
                 Some(tat.max(s).saturating_add(cost))
             });
         send
+    }
+
+    /// Put back `n` bytes that were booked and will not move. No more than an
+    /// idle bucket ever comes of it: a TAT in the past is worth one burst.
+    fn give_back(&self, n: u64) {
+        let rate = self.rate() as u128;
+        if rate == 0 {
+            return;
+        }
+        let cost = u64::try_from(n as u128 * 1_000_000_000 / rate).unwrap_or(u64::MAX);
+        let _ = self
+            .tat
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |tat| {
+                Some(tat.saturating_sub(cost))
+            });
+    }
+
+    /// How long after `now` a block booked now would go, in ns.
+    fn behind(&self, now: u64) -> u64 {
+        let rate = self.rate() as u128;
+        if rate == 0 {
+            return 0;
+        }
+        let burst = (rate * BURST_WINDOW_NS / 1_000_000_000).max(MIN_BURST_BYTES);
+        let tau = (burst * 1_000_000_000 / rate) as u64;
+        self.tat
+            .load(Ordering::Relaxed)
+            .saturating_sub(tau)
+            .saturating_sub(now)
     }
 }
 
@@ -235,17 +264,47 @@ impl<'a> Chain<'a> {
 
     /// Book `n` bytes through every limited level, and answer when they may go.
     ///
-    /// Each level books no earlier than the one before it allows: a block held
-    /// by its torrent's cap must not take an engine slot NOW and use it later,
-    /// or the engine would see bytes arrive in a bunch it believes it spread.
+    /// Each level books at `now`, and the latest answer holds. A bucket is one
+    /// date: booked at the end of its torrent's queue, a block would move the
+    /// engine's past everything the other torrents could send until then. Its
+    /// bytes are paid early instead, and go at their torrent's pace.
     fn reserve(&self, n: u64, now: u64) -> u64 {
-        let mut at = now;
-        for b in self.buckets() {
-            if b.is_limited() {
-                at = b.reserve(n, at);
+        self.buckets()
+            .filter(|b| b.is_limited())
+            .map(|b| b.reserve(n, now))
+            .max()
+            .unwrap_or(now)
+    }
+
+    /// Put back `n` booked bytes that will not move, on every limited level:
+    /// requests a peer refused or let go would otherwise be paid by the others.
+    pub fn give_back(&self, n: u64) {
+        if n > 0 {
+            for b in self.buckets() {
+                b.give_back(n);
             }
         }
-        at
+    }
+
+    /// Correct a booking of `booked` bytes to the `used` that did move.
+    pub fn settle(&self, booked: u64, used: u64) {
+        if used > booked {
+            self.reserve(used - booked, now_ns());
+        } else {
+            self.give_back(booked - used);
+        }
+    }
+
+    /// How long a block booked now would wait.
+    pub fn behind(&self) -> Duration {
+        let now = now_ns();
+        let ns = self.buckets().map(|b| b.behind(now)).max().unwrap_or(0);
+        Duration::from_nanos(ns)
+    }
+
+    /// The bytes per second of the narrowest limited level, `None` without one.
+    pub fn narrowest(&self) -> Option<u64> {
+        self.buckets().map(|b| b.rate()).filter(|r| *r != 0).min()
     }
 }
 
@@ -305,6 +364,15 @@ impl Gate {
         self.credit -= n;
         Admit::Now
     }
+
+    /// The session is over: put back what it booked and never spent.
+    pub fn close(&mut self, chain: &Chain<'_>) {
+        // Booked under a rate that no longer holds: the bucket forgot it.
+        if self.generation == chain.generation() {
+            chain.give_back(self.credit);
+        }
+        *self = Gate::default();
+    }
 }
 
 fn capped(due: u64, now: u64) -> Instant {
@@ -313,15 +381,12 @@ fn capped(due: u64, now: u64) -> Instant {
 
 /// Reserve `n` bytes through `chain` and sleep until they may go. For the paths
 /// that are a single transfer in their own task -- the BEP 19 webseed fetches --
-/// where waiting holds up nothing else.
+/// where waiting holds up nothing else. Through a `Gate`, so a cap lifted or
+/// changed meanwhile is noticed.
 pub async fn acquire(n: u64, chain: &Chain<'_>) {
-    if !chain.is_limited() {
-        return;
-    }
-    let now = now_ns();
-    let at = chain.reserve(n, now);
-    if at > now {
-        tokio::time::sleep_until(instant_of(at)).await;
+    let mut gate = Gate::default();
+    while let Admit::Wait(at) = gate.admit(n, chain) {
+        tokio::time::sleep_until(at).await;
     }
 }
 
@@ -456,6 +521,32 @@ mod tests {
         );
     }
 
+    /// A torrent far behind its own cap does not hold the others back: what it
+    /// books is taken from the engine and the client now, not when its turn
+    /// comes.
+    #[tokio::test]
+    async fn a_torrent_behind_its_cap_leaves_the_engine_to_the_others() {
+        let engine = EngineRates::default();
+        let client = Arc::new(RatePair::default());
+        engine.set_client(client.clone());
+        engine.engine.down.set_rate(10 * 1024 * 1024);
+        client.down.set_rate(10 * 1024 * 1024);
+        let (slow, other) = (RatePair::default(), RatePair::default());
+        slow.down.set_rate(100 * 1024);
+        let chain = Chain::new(Some(&slow), &engine, Dir::Down);
+        // Two minutes of its own cap, one and a quarter second of the engine's.
+        chain.settle(0, 12 * 1024 * 1024);
+        assert!(matches!(
+            Gate::default().admit(16384, &chain),
+            Admit::Wait(_)
+        ));
+        let behind = Chain::new(Some(&other), &engine, Dir::Down).behind();
+        assert!(
+            behind < Duration::from_secs(2),
+            "another torrent of the engine would wait {behind:?}"
+        );
+    }
+
     /// The client level is shared by every engine under it: two engines each
     /// pumping 256 KiB under a 256 KiB/s client cap take two seconds together,
     /// not one each.
@@ -509,6 +600,48 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+    }
+
+    /// What was booked and will not move is given back on every level, and
+    /// never makes a bucket worth more than an idle one.
+    #[tokio::test(start_paused = true)]
+    async fn what_does_not_move_is_given_back() {
+        let engine = EngineRates::default();
+        let own = RatePair::default();
+        engine.engine.down.set_rate(64 * 1024);
+        own.down.set_rate(32 * 1024);
+        let chain = Chain::new(Some(&own), &engine, Dir::Down);
+        assert_eq!(chain.narrowest(), Some(32 * 1024));
+        acquire(1024 * 1024, &chain).await;
+        assert!(chain.behind() > Duration::from_secs(20));
+        chain.settle(1024 * 1024, 0);
+        assert_eq!(chain.behind(), Duration::ZERO);
+
+        chain.give_back(1 << 40);
+        let mut gate = Gate::default();
+        for _ in 0..2 {
+            assert_eq!(gate.admit(16384, &chain), Admit::Now);
+        }
+        let mut waited = 0;
+        for _ in 0..4 {
+            if gate.admit(16384, &chain) != Admit::Now {
+                waited += 1;
+            }
+        }
+        assert!(waited > 0, "a refund is not a free pass");
+    }
+
+    /// A session that ends while it waits for a slot leaves the slot.
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_gate_leaves_its_slot() {
+        let engine = EngineRates::default();
+        engine.engine.down.set_rate(1024);
+        let chain = Chain::new(None, &engine, Dir::Down);
+        let mut gate = Gate::default();
+        while gate.admit(16384, &chain) == Admit::Now {}
+        let before = chain.behind();
+        gate.close(&chain);
+        assert_eq!(before - chain.behind(), Duration::from_secs(16));
     }
 
     #[test]

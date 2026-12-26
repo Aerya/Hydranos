@@ -83,11 +83,14 @@ and `interop`).
 | 47 | Padding files | Implemented: a pad file is alignment in the stream, never a file on disk |
 | 19 | WebSeed (`url-list`) | Implemented. Used by private torrents too unless `webseed_private = false`, see [Private torrents](#private-torrents) |
 | 20 | Peer id conventions | Implemented |
+| 21 | Partial seeds (`upload_only`) | A seed-only torrent that is incomplete says so in its extension handshake, public or private. What a peer says of itself is read and recorded |
 | 23 | Compact peer lists | Implemented |
 | 27 | Private torrents | Implemented, on what we send *and* on what we receive |
 | 31 | Tracker returns `retry in` | Implemented |
+| 33 | DHT scrape | Implemented: an estimate shown when no tracker gave a count. Display only, never for a private torrent |
 | 48 | Scrape | Only for torrents no tracker has answered an announce for (queued, stopped): counts only, at most 5000 per engine every 5 min |
 | 52 | BitTorrent v2 | Implemented for `.torrent` files: v2-only (SHA-256 merkle checks, truncated SHA-256 as the identity) and hybrid (checked through its v1 hashes). A magnet with only a v2 hash is refused by name |
+| 54 | Lost pieces (`lt_donthave`) | Implemented, sent and read. One session is heard for as many losses as the torrent has pieces, and the rest are ignored. Never for a private torrent, which offers no extension |
 | 55 | Hole punching (`ut_holepunch`) | Implemented. Never for a private torrent |
 | — | MSE/PE encrypted connections | Implemented, both directions |
 
@@ -106,7 +109,7 @@ GET /announce?passkey=<PASSKEY>
   &left=<bytes still needed>      from the pieces held; 0 means seeding   (BEP 3)
   &compact=1                                                             (BEP 23)
   &numwant=0                      a seeder has nothing to dial
-  &key=1f4a9c02                   stable for the process, secret          (convention)
+  &key=1f4a9c02                   one per torrent, both families, secret  (BEP 7)
   [&event=started|completed|stopped]                                     (BEP 3)
   [&ip=<public address>]          only when the source address is wrong   (BEP 7)
   [&trackerid=<id>]               only if this tracker handed us one      (BEP 3)
@@ -122,16 +125,17 @@ A periodic announce carries **no `event` key at all**, not an empty one.
 | `failure reason` | The announce failed, whatever else the dictionary holds and whatever type the value is. The tracker's own wording reaches the operator verbatim, with the passkey redacted out of any URL. |
 | `retry in` (BEP 31) | Read from a refusal: that many minutes before this tracker is asked again, or `never` for the rest of the session. |
 | `warning message` | The announce counted; the warning is logged for the operator. |
-| `interval` | Honoured as the delay before the next announce. A value of zero or below falls back to 1800 s. |
-| `min interval` | A floor per tracker. The periodic schedule, races and internal re-announces never cross it. Two things do, as in qBittorrent: a `completed` or `stopped` event, each sent once, and a re-announce a person forces (the button or the API), at most once a minute per torrent. |
+| `interval` | Honoured as the delay before the next announce. A value of zero or below falls back to 1800 s. Counted per tracker and per address family from the last announce it accepted, whatever was refused in between; the next pass comes back for the soonest one due. |
+| `min interval` | A floor per tracker and per address family. The periodic schedule, races and internal re-announces never cross it. Two things do, as in qBittorrent: a `completed` or `stopped` event, each sent once, and a re-announce a person forces (the button or the API), at most once a minute per torrent. |
 | `tracker id` | Kept for the session and echoed back as `trackerid=`. |
 | `complete` / `incomplete` | Recorded and displayed as the swarm counts. A negative count reads as zero. |
 | `peers` (byte string) | Compact, 6 bytes per peer (BEP 23). A truncated last entry is dropped, the others kept; port 0 is dropped. |
 | `peers` (list of dicts) | Non-compact form, also accepted. A port outside 1–65535 is dropped rather than wrapped. |
 | `peers6` | Compact IPv6, 18 bytes per peer (BEP 7). |
 
-An HTTP error status is an error, not an empty swarm. A `Retry-After` header
-in seconds is honoured like `retry in`. A body that is not bencode (a captive
+An HTTP error status is an error, not an empty swarm. A `Retry-After` header,
+in seconds or as an HTTP date, is honoured like `retry in`, on the family that
+received it even when the other family answered. A body that is not bencode (a captive
 portal, a CDN error page) is an error, not a panic.
 
 ## Events and counters
@@ -145,7 +149,9 @@ session (`TrackerSlot`), and derives every event from it:
   fail-over tracker, or one added while the torrent runs, gets its own
   `started` before anything else.
 - **`completed`** is sent once to every tracker that saw us leeching, when the
-  last piece verifies. It is retried if the tracker is down, and never sent
+  last piece verifies. It is retried if the tracker is down -- at a later
+  visit, once `retry in` or `Retry-After` has passed, and with the other address
+  family when that one still has us -- and never sent
   for a torrent that was already complete when its session began: a cross-seed
   or a re-added torrent is a seed, not a snatch.
 - **`stopped`** is sent to every tracker that heard `started`, when the torrent
@@ -184,9 +190,8 @@ session (`TrackerSlot`), and derives every event from it:
   While a race still downloading gets only such refusals, it re-announces every
   5 seconds for 6 minutes at most (`[race] registration_retry_minutes`), and
   stops at the first tracker that registers it; from then on the tracker's own
-  interval applies. This is the cadence trackers already see from every racing
-  qBittorrent driven by autobrr. No `min interval` is crossed,
-  because a tracker that refuses a torrent has set none for it. A 429, a
+  interval applies. No `min interval` is crossed, because a tracker that
+  refuses a torrent has set none for it. A 429, a
   timeout or a tracker that does not answer at all is never retried this way.
 - **Tier order is respected** (BEP 12). Within a tier, the first tracker that
   answers ends the attempt. For a private torrent the next tier is only for
@@ -199,6 +204,18 @@ session (`TrackerSlot`), and derives every event from it:
   is skipped until it has passed.
   A race, a torrent being downloaded now, announces to every tracker it
   carries, as libtorrent's `announce_to_all_trackers` does.
+- **Each address family has its own schedule** (BEP 7: one announce per local
+  address). A dual-stack announce sends one request over IPv4 and one over
+  IPv6, both with the same peer id and `key`, as libtorrent does: one
+  peer at two addresses. Each family keeps its own events, `min interval`,
+  interval, `retry in`, `Retry-After` and tracker id, and is not sent while its
+  own floor holds. A family the tracker has not registered -- no AAAA record,
+  no IPv6 route -- is never sent alone: it goes with the family the tracker
+  has registered, at that family's time, so it neither asks for a session at
+  every pass nor charges its failures to a tracker that answers over the other
+  family. A family that fails while the tracker has us over the other one waits
+  for that one's time, and so does one whose other family was told to wait
+  before it could register. Through a proxy, or with IPv6 off, there is one request, over IPv4.
 - **The catalogue joins gradually.** At startup, torrents enter the schedule
   spread over one default interval, so that every torrent does not fall due at
   the same instant.
@@ -245,8 +262,11 @@ whose info dict carries `private = 1` gets its peers from its trackers and from
 nowhere else.** For such a torrent:
 
 - no DHT registration or lookup;
-- no BEP 10 extension handshake, so no `ut_pex`, `ut_holepunch` or
-  `ut_metadata` is advertised;
+- a BEP 10 extension handshake with an empty extension list, so no `ut_pex`,
+  `ut_holepunch` or `ut_metadata` is advertised. It carries the client's name,
+  its listen port and how many requests it takes (`reqq`); a seed-only torrent
+  that is incomplete adds BEP 21's `upload_only`, so peers do not wait on it for
+  pieces it will never have. With no listen port, that last one is all it says;
 - **and nothing a peer sends unasked is acted on.** A PEX message or a
   hole-punch `connect` naming a peer is ignored. Not advertising an extension
   does not stop a peer from sending its messages anyway, so the guard sits on
@@ -268,16 +288,19 @@ on.
 
 ## Identity: peer id, key and User-Agent
 
-Hydranos presents **one identity**, the same to every tracker and every peer:
+Each torrent presents **one identity**, the same to its trackers and to every
+peer:
 
 - **Peer id** `-HY####-` followed by 12 random alphanumerics, drawn once per
-  process. The id a tracker lists is the id that connects to you. The four
+  torrent and kept across restarts and moves between engines. The id a tracker
+  lists is the id that connects to you. Two torrents have two ids. The four
   version characters are base 36, one per component (4.2.4 → `-HY4240-`), so a
-  minor version past 9 still fits the field.
+  minor version past 9 still fits the field. A magnet has its id from its
+  first announce, and the torrent it becomes keeps it.
 - **User-Agent** `Hydranos/<version>`, on announces and on every other HTTP
   request the client makes.
-- **`key`**: 8 hex characters, stable for the life of the process, derived from
-  the peer id and a secret drawn at startup. It cannot be computed from the
+- **`key`**: 8 hex characters per torrent, stable for the life of the process,
+  derived from the peer id, the info hash and a secret drawn at startup. It cannot be computed from the
   peer id alone, which every peer reads in the handshake.
 
 An optional process-wide [identity override](CLIENT-IDENTITY.md) can replace
@@ -416,7 +439,10 @@ interoperability suite, which needs Docker.
 
 | Rule | Spec | Test |
 |---|---|---|
-| Every listener and the announcer present the same peer id | BEP 20 | `every_caller_gets_the_same_peer_id` |
+| Each torrent has its own peer id, under the client's fingerprint | BEP 20 | `each_torrent_has_its_own_peer_id_under_the_clients_fingerprint`, `two_torrents_announce_two_peer_ids` |
+| Its trackers and its peers see the same one, on every binding | BEP 20 | `a_torrent_announces_the_id_it_presents_on_every_binding`, `a_torrent_presents_one_id_on_every_binding`, `the_handshake_answers_with_the_torrents_own_peer_id` |
+| It keeps that id across a restart | BEP 20 | `a_torrent_keeps_its_peer_id_across_a_restart`, `an_old_record_presents_its_own_id_from_its_first_use` |
+| Every listener and the announcer start from the same engine id | BEP 20 | `every_caller_gets_the_same_peer_id` |
 | Two engines in one process are two peers | BEP 20 | `two_engines_have_two_identities` |
 | The fingerprint, then twelve alphanumerics | BEP 20 | `the_peer_id_is_the_fingerprint_then_twelve_alphanumerics` |
 | The fingerprint carries the real version | BEP 20 | `the_fingerprint_carries_the_real_version` |
@@ -448,6 +474,9 @@ interoperability suite, which needs Docker.
 | A complete seed opens with `have all` when fast is on | BEP 6 | `a_complete_seed_opens_with_have_all_when_fast_is_on` |
 | …and with a full bitfield when it is off | BEP 3 | `the_same_seed_opens_with_a_bitfield_when_fast_is_off` |
 | An extended message is id 20 then the sub id | BEP 10 | `bep10_an_extended_message_is_id_twenty_then_the_sub_id` |
+| A lost piece is told to the peers that speak `lt_donthave`, and a Have follows once it is back | BEP 54 | `bep54_a_seed_that_loses_a_piece_tells_its_peer_and_says_when_it_is_back` |
+| A peer cannot repeat a loss forever | BEP 54 | `bep54_a_peer_cannot_repeat_a_loss_forever` |
+| `lt_donthave` carries the piece index, big-endian | BEP 54 | `bep54_a_dont_have_is_the_piece_index_big_endian` |
 | A 4-byte big-endian length prefix | BEP 3 | `bep3_the_length_prefix_is_four_bytes_big_endian` |
 | A keepalive is a length of zero | BEP 3 | `bep3_a_keepalive_is_a_length_of_zero_and_no_payload` |
 | An oversized frame is refused on its header | — | `an_oversized_frame_is_refused_on_its_header` |
@@ -466,6 +495,10 @@ interoperability suite, which needs Docker.
 | A public torrent does allow it | BEP 27 | `bep27_a_public_torrent_allows_peer_discovery` |
 | A private torrent learns no peer from PEX, even unasked | BEP 27 | `bep27_a_private_torrent_learns_no_peer_from_pex_even_unasked` |
 | A private torrent dials no peer a hole punch names | BEP 27, 55 | `bep27_a_private_torrent_dials_no_peer_a_hole_punch_names` |
+| A private torrent's handshake names no extension | BEP 10, 27 | `a_private_torrents_handshake_names_no_extension`, `bep21_a_private_torrent_says_what_it_is_and_offers_no_extension` |
+| A private torrent sends no extended message after its handshake | BEP 27 | `a_private_session_sends_its_handshake_and_no_other_extended_message` |
+| A private torrent says `upload_only` while it is a partial seed, and only then | BEP 21 | `bep21_a_private_torrent_says_upload_only_while_it_is_a_partial_seed` |
+| A private torrent neither says nor hears a lost piece | BEP 27, 54 | `bep54_a_private_torrent_neither_says_nor_hears_a_lost_piece` |
 
 The two "unasked" tests each run a public control first. It proves the probe
 does see a learned or dialled peer, so the zero measured on the private torrent
@@ -551,13 +584,13 @@ that failed was fixed, and the tests that caught them are the ones above.
 | Defect | Consequence for a tracker | Status |
 |---|---|---|
 | `uploaded`/`downloaded` were **lifetime totals**, persisted across restarts | Every restart sent `started` claiming the whole history, the anti-cheat signature; a tracker crediting a new peer's first report counted it twice | Fixed: session counters |
-| The tracker was told one peer id and every peer handshake carried another | The peer a tracker listed never matched the peer that connected | Fixed: one id per process |
+| The tracker was told one peer id and every peer handshake carried another | The peer a tracker listed never matched the peer that connected | Fixed: one id per process, then one per torrent since 4.14.0 |
 | Events were per torrent and spent on the first tracker | A fail-over tracker heard a periodic announce without `started`; other trackers never heard `completed` | Fixed: per-tracker book |
 | An event was consumed before it was sent | A tracker that was down lost the `completed`, and with it the snatch | Fixed: retried |
 | A stop overwrote an owed `completed` | Finished-then-stopped lost the snatch | Fixed |
 | A resume sent no `started` | The tracker had dropped us at `stopped` and saw a periodic announce from an unknown peer | Fixed |
 | `min interval` did not hold back races | A floor the tracker stated could be crossed on our own initiative | Fixed: enforced per tracker. A re-announce a person forces crosses it, as qBittorrent's does |
-| A race refused as "unregistered" was retried 30 minutes later, and five refusals opened the breaker | Races lost to clients running autobrr's 7-second reannounce | Fixed: retried every 5 s for 6 minutes (`registration_retry_minutes`, autobrr's window), and a refusal counts as the answer it is |
+| A race refused as "unregistered" was retried 30 minutes later, and five refusals opened the breaker | Races lost to clients running autobrr's 7-second reannounce | Fixed: retried every 5 s for 6 minutes (`registration_retry_minutes`), and a refusal counts as the answer it is |
 | `left` was `size − downloaded` | Data already on disk was reported as missing; a 90 % torrent announced as 0 % | Fixed: from the piece map |
 | `tracker id` was ignored | BEP 3 asks for it to be echoed back | Fixed |
 | BEP 31 `retry in` and HTTP `Retry-After` were ignored | A tracker asking for quiet was asked again on schedule | Fixed |
