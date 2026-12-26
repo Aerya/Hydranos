@@ -34,15 +34,19 @@ const AFTER_REQ1: usize = 20 + 8 + 4 + 2 + 2;
 /// crypto_select, len(PadD), the BitTorrent handshake.
 const AFTER_VC: usize = 4 + 2 + 68;
 /// The longest initial payload read from an incoming peer. It carries the
-/// 68-byte BitTorrent handshake.
+/// 68-byte BitTorrent handshake, and may go on with its first messages.
 const MAX_IA: usize = 512;
 
-/// Result of MSE handshake — contains the initial payload (IA) if we're the receiver.
+/// Result of MSE handshake: what the peer's BitTorrent handshake said.
 pub struct MseHandshakeResult {
     pub peer_id: [u8; 20],
     pub info_hash: [u8; 20],
     pub fast_extension: bool,
     pub extended_protocol: bool,
+    /// What the initial payload (IA) held past the handshake: the start of the
+    /// peer's messages, already decrypted. To be read before the stream, and
+    /// not through its RC4. Always empty for an initiator.
+    pub early: Vec<u8>,
 }
 
 /// 0-512 random bytes (length uniform, content random), for PadA/PadB/PadC/PadD.
@@ -334,6 +338,7 @@ pub(crate) async fn handshake_outgoing_keyed<S: AsyncRead + AsyncWrite + Unpin>(
             info_hash: *info_hash,
             fast_extension: fast_ext,
             extended_protocol: ext_proto,
+            early: Vec::new(),
         },
     ))
 }
@@ -524,12 +529,13 @@ async fn handshake_incoming_ids<S: AsyncRead + AsyncWrite + Unpin>(
         .map_err(|e| e.to_string())?;
     dec.process(&mut ia_len_buf);
     let ia_len = u16::from_be_bytes(ia_len_buf) as usize;
-    // IA is the peer's BitTorrent handshake, 68 bytes; at most 512 is read.
+    // IA is the peer's BitTorrent handshake, 68 bytes, and what it chose to
+    // send right behind it; at most 512 is read.
     if ia_len > MAX_IA {
         return Err(format!("IA of {ia_len} bytes, more than {MAX_IA}"));
     }
 
-    // Read IA (Initial Application data = BT handshake)
+    // Read IA (Initial Application data = BT handshake, maybe more)
     let mut ia = vec![0u8; ia_len];
     if ia_len > 0 {
         stream
@@ -579,7 +585,7 @@ async fn handshake_incoming_ids<S: AsyncRead + AsyncWrite + Unpin>(
 /// The peer's BitTorrent handshake: what came as IA, then whatever of it is
 /// still to come. MSE lets an initiator send it all afterwards, but not skip
 /// it: without one for the torrent whose key opened the connection, there is no
-/// peer to talk to.
+/// peer to talk to. What IA holds past it is returned in `early`.
 async fn their_handshake<S: AsyncRead + Unpin>(
     stream: &mut S,
     mut hs: Vec<u8>,
@@ -603,6 +609,7 @@ async fn their_handshake<S: AsyncRead + Unpin>(
     if hs[28..48] != skey[..] {
         return Err("handshake for another torrent than the key exchange".into());
     }
+    let early = hs.split_off(68);
     let mut peer_id = [0u8; 20];
     peer_id.copy_from_slice(&hs[48..68]);
     Ok(MseHandshakeResult {
@@ -610,6 +617,7 @@ async fn their_handshake<S: AsyncRead + Unpin>(
         info_hash: *skey,
         fast_extension: hs[27] & 0x04 != 0,
         extended_protocol: hs[25] & 0x10 != 0,
+        early,
     })
 }
 
@@ -1015,6 +1023,23 @@ mod initial_handshake_tests {
             .await
             .expect("accepted");
         assert_eq!(got.peer_id, [9; 20]);
+    }
+
+    /// ⭐ What IA carries past the handshake comes back as it was, and nothing
+    /// more is read from the stream for it.
+    #[tokio::test]
+    async fn what_ia_holds_past_the_handshake_is_returned() {
+        let hs = build_bt_handshake(&HASH, &[9; 20]);
+        for extra in [&b""[..], b"\0", b"\0\0\0\x01\x02"] {
+            let ia = [&hs[..], extra].concat();
+            let mut rest = &b"later"[..];
+            let got = their_handshake(&mut rest, ia, None, &HASH)
+                .await
+                .expect("accepted");
+            assert_eq!(got.peer_id, [9; 20]);
+            assert_eq!(got.early, extra);
+            assert_eq!(rest, b"later", "the stream was read");
+        }
     }
 
     #[tokio::test]

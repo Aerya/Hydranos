@@ -1361,7 +1361,7 @@ pub(crate) async fn handle_incoming(
     use crate::crypto::stream::CryptoStream;
     use crate::wire::codec::BtCodec;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio_util::codec::Framed;
+    use tokio_util::codec::{Framed, FramedParts};
 
     let i2p_transport = matches!(&stream, PeerTransport::I2p(_));
     // Before anything costs: no handshake, no MSE, no log line per attempt
@@ -1418,7 +1418,7 @@ pub(crate) async fn handle_incoming(
         }
     }
 
-    let (crypto_stream, torrent, fast_ext, lt_ext, remote_peer_id, is_encrypted) = if head
+    let (crypto_stream, early, torrent, fast_ext, lt_ext, remote_peer_id, is_encrypted) = if head
         == PLAIN_HANDSHAKE_HEAD
     {
         // Plaintext BT handshake — 20 bytes read, 48 to go. `rest` is what
@@ -1491,6 +1491,7 @@ pub(crate) async fn handle_incoming(
 
         (
             CryptoStream::plain(stream),
+            Vec::new(),
             torrent,
             fast_ext,
             ext_proto,
@@ -1586,6 +1587,7 @@ pub(crate) async fn handle_incoming(
                 }
                 (
                     CryptoStream::new(stream, Some(enc), Some(dec)),
+                    hs.early,
                     torrent,
                     hs.fast_extension,
                     hs.extended_protocol,
@@ -1625,7 +1627,12 @@ pub(crate) async fn handle_incoming(
 
     drop(slot);
     let _established = EstablishedSlot::take_for(addr.ip(), i2p_transport);
-    let framed = Framed::new(crypto_stream, BtCodec::new());
+    // The messages that came with an encrypted handshake go straight into the
+    // read buffer: decoded before the stream is read, and past its RC4, which
+    // they have already been through.
+    let mut parts = FramedParts::new(crypto_stream, BtCodec::new());
+    parts.read_buf.extend_from_slice(&early);
+    let framed = Framed::from_parts(parts);
     // What the peer is told to call back on (BEP 10 `p`): read now, so it is
     // the public port behind a translating NAT and the new one after a rebind.
     let advertised = torrent_mgr.announced_port(listen_port);
@@ -2469,6 +2476,107 @@ mod paused_inbound_tests {
         }
         server.abort();
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An MSE initiator whose initial payload is its BitTorrent handshake, then
+    /// `in_ia`; `after` follows on the encrypted stream. The session must read
+    /// both as one run of bytes that says "interested", and still be in step
+    /// with the cipher for what comes next.
+    async fn interested_across_ia(tag: &str, in_ia: &[u8], after: &[u8]) {
+        use crate::crypto::mse::{compute_secret, keypair_from, make_rc4_keys, sha1_combine};
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mgr, disk, root) = manager(tag);
+        let (ih, _) = mgr
+            .add_torrent_bytes(
+                &torrent_bytes(),
+                root.join("data").to_str().unwrap(),
+                false,
+                false,
+            )
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let server = tokio::spawn({
+            let mgr = mgr.clone();
+            async move {
+                let (s, addr) = listener.accept().await.unwrap();
+                handle_incoming(
+                    super::PeerTransport::Tcp(s),
+                    addr,
+                    mgr,
+                    disk,
+                    [7u8; 20],
+                    None,
+                    at.port(),
+                )
+                .await;
+            }
+        });
+
+        let mut c = tokio::net::TcpStream::connect(at).await.unwrap();
+        let (xa, ya) = keypair_from([5u8; 20]);
+        c.write_all(&ya).await.unwrap();
+        let mut yb = [0u8; 96];
+        c.read_exact(&mut yb).await.unwrap();
+        let s = compute_secret(&yb, &xa);
+        let mut enc = make_rc4_keys(b"keyA", &s, &ih);
+
+        let mut ia = b"\x13BitTorrent protocol\0\0\0\0\0\0\0\x04".to_vec();
+        ia.extend_from_slice(&ih);
+        ia.extend_from_slice(b"-TY0001-initiator000");
+        ia.extend_from_slice(in_ia);
+        // VC, RC4 offered, no PadC, then IA behind its length.
+        let mut sealed = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0];
+        sealed.extend_from_slice(&(ia.len() as u16).to_be_bytes());
+        sealed.extend_from_slice(&ia);
+        sealed.extend_from_slice(after);
+        enc.process(&mut sealed);
+
+        let mut wire = sha1_combine(b"req1", &s).to_vec();
+        let (req2, req3) = (sha1_combine(b"req2", &ih), sha1_combine(b"req3", &s));
+        wire.extend(req2.iter().zip(req3).map(|(a, b)| a ^ b));
+        wire.extend_from_slice(&sealed);
+        c.write_all(&wire).await.unwrap();
+
+        let torrent = mgr.get(&ih).unwrap();
+        let wait_for = |interested: bool, why: &'static str| {
+            let torrent = torrent.clone();
+            async move {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !torrent
+                    .peers
+                    .snapshot()
+                    .iter()
+                    .any(|p| p.interested.load(Ordering::Relaxed) == interested)
+                {
+                    assert!(tokio::time::Instant::now() < deadline, "{why}");
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            }
+        };
+        wait_for(true, "the message begun in the initial payload was lost").await;
+        let mut not_interested = [0, 0, 0, 1, 3];
+        enc.process(&mut not_interested);
+        c.write_all(&not_interested).await.unwrap();
+        wait_for(false, "the stream no longer decrypts after it").await;
+        server.abort();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// ⭐ A peer may put its first messages behind its handshake in the MSE
+    /// initial payload. The session reads them.
+    #[tokio::test]
+    async fn a_message_in_the_mse_initial_payload_reaches_the_session() {
+        interested_across_ia("mse-ia-whole", &[0, 0, 0, 1, 2], &[]).await;
+    }
+
+    /// ⭐ Nothing makes the payload end on a message boundary: one begun there
+    /// and finished on the stream is whole again.
+    #[tokio::test]
+    async fn a_message_split_between_ia_and_the_stream_reaches_the_session() {
+        interested_across_ia("mse-ia-split", &[0, 0, 0], &[1, 2]).await;
     }
 
     /// A stopped torrent does not answer an encrypted handshake either: the
