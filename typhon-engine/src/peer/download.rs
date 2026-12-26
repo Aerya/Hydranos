@@ -414,6 +414,7 @@ impl DownloadState {
             picker.lock().unwrap().remove_have(piece);
         }
         if self.started.contains_key(&piece) {
+            self.unbook(|r| r.0 == piece);
             self.release(&[piece]);
         }
         true
@@ -3006,6 +3007,21 @@ mod release_tests {
     #[tokio::test(start_paused = true)]
     async fn a_reject_gives_its_bytes_back_to_the_cap() {
         lost_requests_cost_nobody(|a, asked| {
+            for r in asked {
+                a.on_reject(r.0, r.1, r.2);
+            }
+        });
+    }
+
+    /// The Reject a peer may send behind `lt_donthave` finds nothing left to
+    /// give back: the bytes are not returned twice.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_piece_gives_its_bytes_back_to_the_cap() {
+        lost_requests_cost_nobody(|a, asked| {
+            for r in asked {
+                a.on_dont_have(r.0);
+            }
+            assert!(a.inflight.is_empty(), "{:?}", a.inflight);
             for r in asked {
                 a.on_reject(r.0, r.1, r.2);
             }
